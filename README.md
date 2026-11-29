@@ -75,3 +75,5 @@ SAGE работает на этом Mac. Если модель не готова
 Keyboop — форк проекта [Ivan Smetanin / iffuno/keyboop](https://github.com/iffuno/keyboop), который развивает [Maxim Marchuk](https://github.com/maximmarch). Условия использования исходного кода и компонентов приведены в [LICENSE](LICENSE) и [THIRD_PARTY.md](THIRD_PARTY.md). Фид автообновлений исходного проекта в форке отключён по умолчанию.
 
 [Техническое ревью от 28 ноября 2026 года](docs/reviews/2026-11-28-keyboop-review.md) · [Исправления и результаты проверок](docs/reviews/2026-11-28-fixes.md)
+
+[Предложения по голосовому вводу и записи звонков — GigaAM, Hex и VibeHex](docs/reviews/2026-11-29-voice-roadmap.md)
