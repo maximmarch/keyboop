@@ -147,9 +147,7 @@ final class AppBanner {
         titleL.lineBreakMode = .byTruncatingTail
         let bodyL = NSTextField(labelWithString: body)
         bodyL.font = .systemFont(ofSize: 12.5); bodyL.textColor = .secondaryLabelColor
-        // В action-баннере русский вопрос про исключение занимает три строки при минимальной
-        // ширине 340 pt. Лимит в две строки обрывал смысл ровно перед «переключал?».
-        bodyL.lineBreakMode = .byWordWrapping; bodyL.maximumNumberOfLines = compact ? 2 : 3
+        bodyL.lineBreakMode = .byWordWrapping; bodyL.maximumNumberOfLines = compact ? 2 : 0
         bodyL.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let textCol = NSStackView(views: [titleL, bodyL]); textCol.orientation = .vertical
         textCol.alignment = .leading; textCol.spacing = 3
@@ -157,11 +155,23 @@ final class AppBanner {
         var colRows: [NSView] = [textCol]
         if !actions.isEmpty {
             actionHandlers = actions.map { $0.handler }
-            let btns: [NSView] = actions.enumerated().map { (i, a) in pillButton(a.title, coral: a.coral, tag: i) }
-            let spacer = NSView(); spacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
-            let btnRow = NSStackView(views: btns + [spacer]); btnRow.orientation = .horizontal
-            btnRow.spacing = 10; btnRow.alignment = .centerY
-            colRows.append(btnRow)
+            let buttons = actions.enumerated().map { (index, action) in
+                pillButton(action.title, coral: action.coral, tag: index)
+            }
+            let buttonSpacing: CGFloat = 10
+            let availableWidth = maxW - pad - iconSize - gap - rightPad
+            let rowWidth = buttons.reduce(CGFloat.zero) { $0 + $1.fittingSize.width }
+                + CGFloat(buttons.count - 1) * buttonSpacing
+            let stack = NSStackView(views: buttons)
+            if rowWidth <= availableWidth {
+                stack.orientation = .horizontal
+                stack.alignment = .centerY
+            } else {
+                stack.orientation = .vertical
+                stack.alignment = .leading
+            }
+            stack.spacing = buttonSpacing
+            colRows.append(stack)
         }
         let rightCol = NSStackView(views: colRows); rightCol.orientation = .vertical
         rightCol.alignment = .leading; rightCol.spacing = 12
@@ -180,18 +190,12 @@ final class AppBanner {
             row.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -pad),
         ])
 
-        // Ширина: с кнопками — фиксированные 420 (тексту есть где переноситься); тост — по контенту (до maxW).
-        // ⚠️ ШИРИНА ПО СОДЕРЖИМОМУ И ДЛЯ БАННЕРА С КНОПКАМИ (30.07). Раньше она была прибита к 420
-        // независимо от текста, и на коротких строках справа зияла пустота — заметно на английском,
-        // где всё короче русского («Either button installs it now»). Теперь ширину диктует контент,
-        // но в рамках: не шире maxW (иначе плашка растёт на пол-экрана и текст перестаёт переноситься)
-        // и не у́же minW (иначе две кнопки в ряд начинают тесниться и лепиться друг к другу).
         let minW: CGFloat = compact ? 0 : 340
-        var widthC: NSLayoutConstraint? = nil
         content.layoutSubtreeIfNeeded()
-        var w = min(max(content.fittingSize.width, minW), maxW)
-        if content.fittingSize.width > maxW || content.fittingSize.width < minW {
-            widthC = content.widthAnchor.constraint(equalToConstant: w); widthC!.isActive = true
+        let fittingWidth = content.fittingSize.width
+        let width = min(max(fittingWidth, minW), maxW)
+        if width != fittingWidth {
+            content.widthAnchor.constraint(equalToConstant: width).isActive = true
             content.layoutSubtreeIfNeeded()
         }
 
@@ -212,7 +216,7 @@ final class AppBanner {
         ])
 
         content.layoutSubtreeIfNeeded()
-        return (content, w, content.fittingSize.height)
+        return (content, width, content.fittingSize.height)
     }
 
     /// Кнопка-«пилюля» с гарантированным цветом (layer-фон). FirstMouseButton — первый клик срабатывает.

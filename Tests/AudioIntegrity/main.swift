@@ -58,6 +58,7 @@ actor StubASR {
         let missedResult = await missed.finishAndAssemble(expectedSamples: input.count + 1)
         precondition(missedResult == nil)
         try await MediaTests.run()
+        try await RecognitionSelectionTests.run()
         print("PASS audio coverage, split boundaries and interrupted transcription")
     }
 }

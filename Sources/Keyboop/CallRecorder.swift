@@ -302,7 +302,7 @@ final class CallRecorder {
             kbLog("звонок: не начинаю, история выключена")
             VoiceIndicator.shared.showToast(L10n.t("hist.importNoHistory")); return
         }
-        guard VoiceController.shared.hasUsableModel else {
+        guard let recognition = VoiceController.shared.importRecognitionConfiguration() else {
             kbLog("звонок: не начинаю, нет модели распознавания")
             VoiceController.shared.onNeedModel?(); return
         }
@@ -311,7 +311,7 @@ final class CallRecorder {
             VoiceIndicator.shared.showToast(L10n.t("call.noSpace")); return
         }
         let app = NSWorkspace.shared.frontmostApplication?.localizedName ?? "Mac"
-        let s = CallSession.fresh(app: app)
+        let s = CallSession.fresh(app: app, recognition: recognition)
         let dir = Self.callsDir.appendingPathComponent(s.id, isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
@@ -480,13 +480,13 @@ final class CallRecorder {
     /// Never block the audio queue. Slower-than-real-time inference can catch up from the AAC spool.
     private func schedule(_ chunk: AudioChunk) {
         guard !replayFromDisk else { return }
-        guard pendingChunkSlots.wait(timeout: .now()) == .success else {
+        guard let recognition = session?.recognition, pendingChunkSlots.wait(timeout: .now()) == .success else {
             replayFromDisk = true
             return
         }
         transcribing.async { [self] in
             defer { pendingChunkSlots.signal() }
-            transcribe(chunk)
+            transcribe(chunk, using: recognition)
         }
     }
 
@@ -523,8 +523,8 @@ final class CallRecorder {
 
     // MARK: расшифровка (очередь transcribing)
 
-    private func transcribe(_ chunk: AudioChunk) {
-        guard let raw = Self.transcribeSync(chunk.samples, timeout: chunkTimeout) else {
+    private func transcribe(_ chunk: AudioChunk, using recognition: AudioRecognitionConfiguration) {
+        guard let raw = Self.transcribeSync(chunk.samples, using: recognition, timeout: chunkTimeout) else {
             recognitionFailed = true
             kbLog("звонок: кусок \(chunksDone + 1) не расшифрован (движок молчит)"); return
         }
@@ -534,10 +534,10 @@ final class CallRecorder {
         if chunksDone % 10 == 0 { kbLog("звонок: расшифровано кусков \(chunksDone)") }
     }
 
-    private static func transcribeSync(_ samples: [Float], timeout: TimeInterval) -> String? {
+    private static func transcribeSync(_ samples: [Float], using recognition: AudioRecognitionConfiguration, timeout: TimeInterval) -> String? {
         let done = DispatchSemaphore(value: 0)
         var result: String? = nil
-        let task = Task { result = await VoiceController.shared.transcribeImported(samples); done.signal() }
+        let task = Task { result = await VoiceController.shared.transcribeImported(samples, using: recognition); done.signal() }
         if done.wait(timeout: .now() + timeout) == .timedOut { task.cancel(); return nil }
         return result
     }
@@ -563,10 +563,11 @@ final class CallRecorder {
             }
             if needsReplay, let dir, let s, s.audioIncomplete == true, !text.isEmpty {
                 let title = String(format: L10n.t("call.partialSource"), s.app)
-                VoiceHistory.shared.addImported(text, fileName: title, audio: nil, wave: nil, kind: .call, sessionID: s.id) { result in
+                VoiceHistory.shared.addImported(text, fileName: title, audio: nil, wave: nil, kind: .call,
+                                                sessionID: s.id, recoveredSegments: []) { result in
                     finish(removeSession: false)
                     if result != .saved { VoiceHistory.reportFailure(result) }
-                    Self.offerRecovery(dir)
+                    Self.offerRecovery(dir, damagedSegments: true)
                 }
                 return
             }
@@ -609,13 +610,14 @@ final class CallRecorder {
                 if retain, let dir { Self.offerRecovery(dir) }
                 return
             }
-            VoiceHistory.shared.addImported(text, fileName: CallSession.title(app: s.app, recovered: false),
-                                            audio: clip?.id, wave: clip?.wave, kind: .call, sessionID: s.id) { result in
-                let complete = result == .saved && (!wantsAudio || clip != nil)
+            let title = s.audioIncomplete == true ? String(format: L10n.t("call.partialSource"), s.app) : s.app
+            VoiceHistory.shared.addImported(text, fileName: title, audio: clip?.id, wave: clip?.wave, kind: .call,
+                                            sessionID: s.id, recoveredSegments: s.audioIncomplete == true ? [] : nil) { result in
+                let complete = result == .saved && s.audioIncomplete != true && (!wantsAudio || clip != nil)
                 finish(removeSession: complete)
                 guard complete else {
                     if result != .saved { VoiceHistory.reportFailure(result) }
-                    if let dir { Self.offerRecovery(dir) }
+                    if let dir { Self.offerRecovery(dir, damagedSegments: s.audioIncomplete == true) }
                     return
                 }
                 if !text.isEmpty {
@@ -648,25 +650,35 @@ final class CallRecorder {
         guard !names.isEmpty, names.count == segments.count, Set(names) == Set(segments) else {
             throw CocoaError(.fileReadCorruptFile)
         }
+        try writeSegments(in: dir, names: names, to: output, minimumFrames: minimumFrames)
+    }
+
+    private static func readSegment(_ url: URL, consume: (AVAudioPCMBuffer) throws -> Void) throws -> Int64 {
+        guard try FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType == .typeRegular else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let file = try AVAudioFile(forReading: url)
+        guard file.length > 0, file.processingFormat.sampleRate == Double(AudioImportPolicy.sampleRate),
+              file.processingFormat.channelCount == 1,
+              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 32_768) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        var frames: Int64 = 0
+        while file.framePosition < file.length {
+            try file.read(into: buffer)
+            guard buffer.frameLength > 0 else { throw CocoaError(.fileReadCorruptFile) }
+            try consume(buffer)
+            frames += Int64(buffer.frameLength)
+        }
+        return frames
+    }
+
+    private static func writeSegments(in dir: URL, names: [String], to output: URL, minimumFrames: Int64) throws {
         var frames: Int64 = 0
         do {
             let out = try AVAudioFile(forWriting: output, settings: VoiceClips.encoderSettings)
             for name in names {
-                let url = dir.appendingPathComponent(name)
-                guard try fm.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType == .typeRegular else {
-                    throw CocoaError(.fileReadCorruptFile)
-                }
-                let file = try AVAudioFile(forReading: url)
-                guard file.length > 0,
-                      let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 32_768) else {
-                    throw CocoaError(.fileReadCorruptFile)
-                }
-                while file.framePosition < file.length {
-                    try file.read(into: buffer)
-                    guard buffer.frameLength > 0 else { throw CocoaError(.fileReadCorruptFile) }
-                    try out.write(from: buffer)
-                    frames += Int64(buffer.frameLength)
-                }
+                frames += try readSegment(dir.appendingPathComponent(name)) { try out.write(from: $0) }
             }
         }
         guard frames >= minimumFrames, AudioImporter.hasCompleteAudio(at: output, frames: frames) else {
@@ -675,6 +687,20 @@ final class CallRecorder {
     }
 
     // MARK: тишина и сторож (главный поток)
+
+    /// Validate each input before including any of its samples. A late read failure in a segment
+    /// must not leak its prefix into the merged audio, or hide valid segments that follow it.
+    private static func mergeAvailable(in dir: URL, names: [String], to output: URL) throws -> [String] {
+        let onDisk = Set(try FileManager.default.contentsOfDirectory(atPath: dir.path))
+        guard Set(names).count == names.count else { throw CocoaError(.fileReadCorruptFile) }
+        let available = names.filter { name in
+            guard onDisk.contains(name), name.hasPrefix("seg-"), name.hasSuffix(".m4a") else { return false }
+            return (try? readSegment(dir.appendingPathComponent(name), consume: { _ in })) != nil
+        }
+        guard !available.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+        try writeSegments(in: dir, names: available, to: output, minimumFrames: 0)
+        return available
+    }
 
     private func promptSilence() {
         guard isRecording else { return }
@@ -733,10 +759,13 @@ final class CallRecorder {
 
     // MARK: восстановление после крэша или выключения
 
-    private static var recoveryQueue: [URL] = []
+    private static var recoveryQueue: [(dir: URL, availableOnly: Bool)] = []
     private static var activeRecovery: URL?
     private static var recoveryLease: CallDirectoryLease?
     private static var pendingManualRecovery: [URL] = []
+    private static var partialRecoveryOffered = Set<URL>()
+    private static var missingRecoveryModels: [URL: String] = [:]
+    private static let segmentFailure = Data("segments".utf8)
 
     private static func removeCommittedSession(_ dir: URL, session: CallSession?) {
         // If cleanup fails, the next launch can retry it without duplicating the history record.
@@ -749,24 +778,60 @@ final class CallRecorder {
         try? FileManager.default.removeItem(at: dir)
     }
 
-    private static func offerRecovery(_ dir: URL, remaining: Double? = nil) {
+    private static func recoveryManifest(in dir: URL) -> CallSession? {
+        guard let data = try? Data(contentsOf: dir.appendingPathComponent("session.json")),
+              let manifest = try? JSONDecoder().decode(CallSession.self, from: data),
+              manifest.id == dir.lastPathComponent else { return nil }
+        return manifest
+    }
+
+    private static func missingModelName(_ recognition: AudioRecognitionConfiguration?) -> String? {
+        guard let modelID = recognition?.modelID, !ModelDownloader.shared.isInstalled(modelID) else { return nil }
+        return ModelDownloader.model(id: modelID)?.name ?? modelID
+    }
+
+    private static func offerRecovery(_ dir: URL, remaining: Double? = nil, damagedSegments: Bool = false,
+                                      missingModel: String? = nil) {
         let marker = dir.appendingPathComponent(".retry-manually")
-        if !FileManager.default.fileExists(atPath: marker.path) { try? Data().write(to: marker, options: .atomic) }
+        if damagedSegments {
+            try? segmentFailure.write(to: marker, options: .atomic)
+            partialRecoveryOffered.insert(dir)
+        } else if !FileManager.default.fileExists(atPath: marker.path) {
+            try? Data().write(to: marker, options: .atomic)
+        }
         if !pendingManualRecovery.contains(dir) { pendingManualRecovery.append(dir) }
+        missingRecoveryModels[dir] = missingModel ?? missingModelName(recoveryManifest(in: dir)?.recognition)
         var body = L10n.t("call.retryBody")
         if let remaining {
             body += " " + String(format: L10n.t("hist.unprocessedAudio"), ImportProgressFormat.clock(remaining))
         }
-        AppBanner.shared.show(title: L10n.t("call.retryTitle"), body: body, actions: [
-            AppBanner.Action(title: L10n.t("call.retry"), coral: true) {
-                let requested = pendingManualRecovery
-                pendingManualRecovery.removeAll()
-                for directory in requested { enqueueRecovery(directory) }
-            },
-            AppBanner.Action(title: L10n.t("call.reveal"), coral: false) {
-                NSWorkspace.shared.activateFileViewerSelecting(pendingManualRecovery)
+        func request(_ directories: [URL], availableOnly: Bool) {
+            pendingManualRecovery.removeAll { directories.contains($0) }
+            for directory in directories {
+                missingRecoveryModels.removeValue(forKey: directory)
+                enqueueRecovery(directory, availableOnly: availableOnly)
             }
-        ], autoDismiss: 30)
+        }
+        var actions = [AppBanner.Action(title: L10n.t("call.retry"), coral: true) {
+            request(pendingManualRecovery, availableOnly: false)
+        }]
+        let damaged = pendingManualRecovery.filter { partialRecoveryOffered.contains($0) && missingRecoveryModels[$0] == nil }
+        if !damaged.isEmpty {
+            body = L10n.t("call.salvageBody")
+            actions.append(AppBanner.Action(title: L10n.t("call.salvage"), coral: false) {
+                request(damaged, availableOnly: true)
+            })
+        }
+        let unavailable = pendingManualRecovery.compactMap { missingRecoveryModels[$0] }
+        if !unavailable.isEmpty {
+            let names = Set(unavailable).sorted().joined(separator: ", ")
+            let instruction = String(format: L10n.t("call.downloadRecoveryModel"), names)
+            body = unavailable.count == pendingManualRecovery.count ? instruction : body + " " + instruction
+        }
+        actions.append(AppBanner.Action(title: L10n.t("call.reveal"), coral: false) {
+            NSWorkspace.shared.activateFileViewerSelecting(pendingManualRecovery)
+        })
+        AppBanner.shared.show(title: L10n.t("call.retryTitle"), body: body, actions: actions, autoDismiss: 0)
     }
 
     static func recoverUnfinishedSessions(in root: URL? = nil) {
@@ -774,7 +839,9 @@ final class CallRecorder {
         guard let dirs = try? fm.contentsOfDirectory(at: root ?? callsDir, includingPropertiesForKeys: nil) else { return }
         for dir in dirs where UUID(uuidString: dir.lastPathComponent) != nil {
             guard (try? fm.attributesOfItem(atPath: dir.path)[.type]) as? FileAttributeType == .typeDirectory else { continue }
-            if fm.fileExists(atPath: dir.appendingPathComponent(".retry-manually").path) {
+            let marker = dir.appendingPathComponent(".retry-manually")
+            if fm.fileExists(atPath: marker.path) {
+                if (try? Data(contentsOf: marker)) == segmentFailure { partialRecoveryOffered.insert(dir) }
                 offerRecovery(dir)
             } else {
                 enqueueRecovery(dir)
@@ -782,15 +849,15 @@ final class CallRecorder {
         }
     }
 
-    private static func enqueueRecovery(_ dir: URL) {
-        guard activeRecovery != dir, !recoveryQueue.contains(dir) else { return }
-        recoveryQueue.append(dir)
+    private static func enqueueRecovery(_ dir: URL, availableOnly: Bool = false) {
+        guard activeRecovery != dir, !recoveryQueue.contains(where: { $0.dir == dir }) else { return }
+        recoveryQueue.append((dir, availableOnly))
         if activeRecovery == nil { recoverNext() }
     }
 
     private static func recoverNext() {
         guard activeRecovery == nil, !recoveryQueue.isEmpty else { return }
-        let dir = recoveryQueue.removeFirst()
+        let (dir, availableOnly) = recoveryQueue.removeFirst()
         guard let lease = CallDirectoryLease(dir) else {
             DispatchQueue.main.async { recoverNext() }
             return
@@ -798,41 +865,63 @@ final class CallRecorder {
         recoveryLease = lease
         activeRecovery = dir
         let tmp = dir.appendingPathComponent(".recovery.m4a")
-        func finish(_ removeSession: Bool, _ session: CallSession? = nil, remaining: Double? = nil) {
+        func finish(_ removeSession: Bool, _ session: CallSession? = nil, remaining: Double? = nil,
+                    damagedSegments: Bool = false, missingModel: String? = nil) {
             try? FileManager.default.removeItem(at: tmp)
-            if removeSession { removeCommittedSession(dir, session: session) }
+            if removeSession {
+                removeCommittedSession(dir, session: session)
+                pendingManualRecovery.removeAll { $0 == dir }
+                partialRecoveryOffered.remove(dir)
+                missingRecoveryModels.removeValue(forKey: dir)
+            }
             activeRecovery = nil
-            if !removeSession { offerRecovery(dir, remaining: remaining) }
+            if !removeSession { offerRecovery(dir, remaining: remaining, damagedSegments: damagedSegments, missingModel: missingModel) }
             recoveryLease = nil
             DispatchQueue.main.async { recoverNext() }
         }
-        guard let data = try? Data(contentsOf: dir.appendingPathComponent("session.json")),
-              let s = try? JSONDecoder().decode(CallSession.self, from: data),
-              s.id == dir.lastPathComponent else { finish(false); return }
-        if s.state == .done { finish(true, s); return }
-        guard s.needsRecovery else {
+        let manifestURL = dir.appendingPathComponent("session.json")
+        guard var manifest = recoveryManifest(in: dir) else { finish(false); return }
+        if manifest.state == .done { finish(true, manifest); return }
+        guard manifest.needsRecovery else {
             // Only an empty directory with an intact manifest represents an empty session.
             let files = try? FileManager.default.contentsOfDirectory(atPath: dir.path)
-            finish(files?.allSatisfy { ["session.json", ".retry-manually"].contains($0) } == true, s)
+            finish(files?.allSatisfy { ["session.json", ".retry-manually"].contains($0) } == true, manifest)
             return
         }
+        if manifest.recognition == nil {
+            guard let recognition = VoiceController.shared.importRecognitionConfiguration() else { finish(false); return }
+            manifest.recognition = recognition
+            do { try JSONEncoder().encode(manifest).write(to: manifestURL, options: .atomic) }
+            catch { finish(false); return }
+        }
+        if let name = missingModelName(manifest.recognition) {
+            finish(false, missingModel: name)
+            return
+        }
+        let s = manifest
         DispatchQueue.global(qos: .userInitiated).async {
+            let covered: [String]?
             do {
                 if FileManager.default.fileExists(atPath: tmp.path) { try FileManager.default.removeItem(at: tmp) }
                 let duration = s.recordedSeconds * Double(AudioImportPolicy.sampleRate)
                 guard duration.isFinite, duration >= 0, duration < Double(Int64.max) else {
                     throw CocoaError(.fileReadCorruptFile)
                 }
-                let minimum = s.audioIncomplete == true ? 0 : Int64(duration.rounded())
-                try mergeSegments(in: dir, names: s.segments, to: tmp, minimumFrames: minimum)
+                if availableOnly {
+                    covered = try mergeAvailable(in: dir, names: s.segments, to: tmp)
+                } else {
+                    guard s.audioIncomplete != true else { throw CocoaError(.fileReadCorruptFile) }
+                    try mergeSegments(in: dir, names: s.segments, to: tmp, minimumFrames: Int64(duration.rounded()))
+                    covered = nil
+                }
             } catch {
-                DispatchQueue.main.async { finish(false) }
+                DispatchQueue.main.async { finish(false, damagedSegments: true) }
                 return
             }
             DispatchQueue.main.async {
                 VoiceIndicator.shared.showToast(L10n.t("call.recovering"))
-                let started = AudioImporter.shared.start(url: tmp, recoveredCall: s) { outcome in
-                    if case .done = outcome, s.audioIncomplete != true {
+                let started = AudioImporter.shared.start(url: tmp, recoveredCall: s, recoveredSegments: covered) { outcome in
+                    if case .done = outcome, covered == nil {
                         finish(true, s)
                     } else if case let .recoveryPartial(processed, total) = outcome {
                         finish(false, remaining: total - processed)

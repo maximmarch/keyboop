@@ -37,6 +37,7 @@ final class AudioImporter {
         case done(chars: Int)
         case partial(chars: Int, processed: Double, total: Double)
         case recoveryPartial(processed: Double, total: Double)
+        case availableSegmentsSaved
         case audioNotSaved         // полный текст сохранён без запрошенного звука
         case cancelled             // отменили до первого куска
         case empty                 // речи не нашлось
@@ -72,15 +73,24 @@ final class AudioImporter {
 
     /// Запустить импорт. false — импорт уже идёт (один за раз: движок и так общий).
     @discardableResult
-    func start(url: URL, recoveredCall: CallSession? = nil, completion: ((Outcome) -> Void)? = nil) -> Bool {
+    func start(url: URL, recoveredCall: CallSession? = nil, recoveredSegments: [String]? = nil,
+               completion: ((Outcome) -> Void)? = nil) -> Bool {
         lock.lock()
         if running { lock.unlock(); return false }
         running = true; cancelRequested = false
         self.completion = completion
-        let name = recoveredCall.map { CallSession.title(app: $0.app, recovered: true) } ?? url.lastPathComponent
+        let name = recoveredCall.map {
+            String(format: L10n.t(recoveredSegments == nil ? "call.recoveredSource" : "call.partialSource"), $0.app)
+        } ?? url.lastPathComponent
         progress = Progress(fileName: name, processed: 0, total: 0, remaining: nil)
         lock.unlock()
-        queue.async { [weak self] in self?.run(url: url, name: name, recoveredCall: recoveredCall) }
+        guard let recognition = recoveredCall?.recognition ?? VoiceController.shared.importRecognitionConfiguration() else {
+            finish(.engineFailed, tmp: nil)
+            return true
+        }
+        queue.async { [self] in
+            run(url: url, name: name, recoveredCall: recoveredCall, recoveredSegments: recoveredSegments, recognition: recognition)
+        }
         return true
     }
 
@@ -174,7 +184,8 @@ final class AudioImporter {
         })
     }
 
-    private func run(url: URL, name: String, recoveredCall: CallSession?) {
+    private func run(url: URL, name: String, recoveredCall: CallSession?, recoveredSegments: [String]?,
+                     recognition: AudioRecognitionConfiguration) {
         let t0 = Date()
         let source: Source
         do { source = try openSource(url, { self.isCancelled }) }
@@ -188,14 +199,14 @@ final class AudioImporter {
         let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32,
                                       sampleRate: Double(AudioImportPolicy.sampleRate), channels: 1, interleaved: false)
         let saveAudio = AppSettings.shared.voiceSaveAudio
-        if saveAudio, pcmFormat != nil {
+        if saveAudio, recoveredCall?.audioIncomplete != true || recoveredSegments != nil, pcmFormat != nil {
             let u = FileManager.default.temporaryDirectory.appendingPathComponent("kb-import-\(UUID().uuidString).m4a")
             if let f = try? AVAudioFile(forWriting: u, settings: VoiceClips.encoderSettings) { aac = f; tmp = u }
             else { kbLog("импорт: клип писать не удалось, продолжаю без него") }
         }
 
         let chunker = AudioChunker()
-        var envelope = EnvelopeAccumulator(totalSamples: Int(totalSeconds * Double(AudioImportPolicy.sampleRate)))
+        var envelope = aac.map { _ in EnvelopeAccumulator(totalSamples: Int(totalSeconds * Double(AudioImportPolicy.sampleRate))) }
         var pieces: [TranscriptAssembler.Piece] = []
         var processed = 0.0
         var capturedFrames: Int64 = 0
@@ -203,7 +214,7 @@ final class AudioImporter {
 
         func handle(_ chunk: AudioChunk) -> Bool {   // false = остановиться
             if isCancelled { return false }
-            guard let raw = transcribe(chunk.samples) else { engineFailed = true; return false }
+            guard let raw = transcribe(chunk.samples, using: recognition) else { engineFailed = true; return false }
             let text = VoiceDictionary.shared.apply(WhisperGhosts.clean(raw).trimmingCharacters(in: .whitespacesAndNewlines))
             pieces.append(.init(text: text, gapBefore: chunk.gapBefore))
             processed = chunk.startSeconds + chunk.seconds
@@ -226,14 +237,16 @@ final class AudioImporter {
                 break
             }
             capturedFrames += Int64(floats.count)
-            envelope.feed(floats)
             if let file = aac {
                 if let fmt = pcmFormat,
                    let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(floats.count)),
                    let dst = buf.floatChannelData?[0] {
                     buf.frameLength = AVAudioFrameCount(floats.count)
                     floats.withUnsafeBufferPointer { dst.update(from: $0.baseAddress!, count: floats.count) }
-                    do { try file.write(from: buf) } catch { aac = nil }
+                    do {
+                        try file.write(from: buf)
+                        envelope?.feed(floats)
+                    } catch { aac = nil }
                 } else {
                     aac = nil
                 }
@@ -259,9 +272,9 @@ final class AudioImporter {
         if cancelled && text.isEmpty { finish(.cancelled, tmp: tmp); return }
         if engineFailed && text.isEmpty { finish(.engineFailed, tmp: tmp); return }
         if readFailed && text.isEmpty { finish(.unreadable, tmp: tmp); return }
-        if text.isEmpty && (recoveredCall == nil || !saveAudio) {
+        if text.isEmpty && recoveredCall == nil {
             kbLog("импорт: речи не нашлось (\(pieces.count) кусков)")
-            finish(recoveredCall == nil ? .empty : .done(chars: 0), tmp: tmp); return
+            finish(.empty, tmp: tmp); return
         }
 
         let partial = cancelled || engineFailed || readFailed
@@ -272,23 +285,33 @@ final class AudioImporter {
             return
         }
         var clip: (id: String, wave: [UInt8])?
-        if hasCompleteAudio, recoveredCall?.audioIncomplete != true, let u = tmp,
-           Self.hasCompleteAudio(at: u, frames: capturedFrames), let raw = try? Data(contentsOf: u) {
+        if hasCompleteAudio, recoveredCall?.audioIncomplete != true || recoveredSegments != nil, let u = tmp,
+           Self.hasCompleteAudio(at: u, frames: capturedFrames), let raw = try? Data(contentsOf: u), let envelope {
             clip = VoiceClips.saveEncoded(raw, wave: envelope.finish())
         }
         let missingAudio = saveAudio && clip == nil
         if text.isEmpty && missingAudio { finish(.audioNotSaved, tmp: tmp); return }
+        let historyText: String
+        if let recoveredCall, let recoveredSegments {
+            let available = Set(recoveredSegments)
+            let missing = recoveredCall.segments.enumerated().compactMap { available.contains($0.element) ? nil : String($0.offset + 1) }
+            let note = missing.isEmpty ? L10n.t("call.salvageGap")
+                : String(format: L10n.t("call.salvageMissing"), missing.joined(separator: ", "))
+            historyText = text.isEmpty ? note : note + "\n\n" + text
+        } else { historyText = text }
         let title = partial
             ? String(format: L10n.t("hist.importPartialSource"), name, ImportProgressFormat.clock(processed), ImportProgressFormat.clock(totalSeconds))
-            : (recoveredCall?.audioIncomplete == true ? String(format: L10n.t("call.partialSource"), name) : name)
-        VoiceHistory.shared.addImported(text, fileName: title, audio: clip?.id, wave: clip?.wave,
+            : (recoveredCall?.audioIncomplete == true && recoveredSegments == nil ? String(format: L10n.t("call.partialSource"), name) : name)
+        VoiceHistory.shared.addImported(historyText, fileName: title, audio: clip?.id, wave: clip?.wave,
                                         kind: recoveredCall == nil ? .imported : .call,
-                                        sessionID: recoveredCall?.id) { result in
+                                        sessionID: recoveredCall?.id, recoveredSegments: recoveredSegments) { result in
             let outcome: Outcome
             if result != .saved {
                 outcome = .historyNotSaved(result)
             } else if partial {
                 outcome = .partial(chars: text.count, processed: processed, total: totalSeconds)
+            } else if recoveredSegments != nil, !missingAudio {
+                outcome = .availableSegmentsSaved
             } else {
                 outcome = missingAudio ? .audioNotSaved : .done(chars: text.count)
             }
@@ -308,11 +331,11 @@ final class AudioImporter {
     }
 
     /// Расшифровка куска через общий движок, синхронно для конвейера. nil — отказ или таймаут.
-    private func transcribe(_ samples: [Float]) -> String? {
+    private func transcribe(_ samples: [Float], using recognition: AudioRecognitionConfiguration) -> String? {
         let done = DispatchSemaphore(value: 0)
         var result: String? = nil
         let task = Task {
-            result = await VoiceController.shared.transcribeImported(samples)
+            result = await VoiceController.shared.transcribeImported(samples, using: recognition)
             done.signal()
         }
         let deadline = DispatchTime.now() + chunkTimeout

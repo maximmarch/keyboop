@@ -4,7 +4,18 @@ import AVFoundation
 // Exercise the media pipeline on synthetic files. Hardware, Keychain, application settings,
 // alerts and the archive use in-memory stand-ins.
 func kbLog(_ text: String) { FileHandle.standardError.write(Data((text + "\n").utf8)) }
-enum L10n { static func t(_ key: String) -> String { key == "hist.importPartialSource" ? "%@ (%@/%@)" : key } }
+enum L10n {
+    static func t(_ key: String) -> String {
+        switch key {
+        case "hist.importPartialSource": return "%@ (%@/%@)"
+        case "call.downloadRecoveryModel": return "Download %@ again to recover the recording."
+        case "call.partialSource": return "%@ (partial)"
+        case "call.recoveredSource": return "%@ (recovered)"
+        case "call.salvageMissing": return "[Missing parts: %@.]"
+        default: return key
+        }
+    }
+}
 final class AppSettings {
     static let shared = AppSettings()
     var voiceHistoryEnabled = true
@@ -13,11 +24,24 @@ final class AppSettings {
 }
 final class VoiceController {
     static let shared = VoiceController()
-    var hasUsableModel = true
+    var selected = AudioRecognitionConfiguration(modelID: "fixture", language: "auto")
+    var unavailableModels: Set<String> = []
     var onNeedModel: (() -> Void)?
-    var transcriber: ([Float]) async -> String? = { _ in "speech" }
+    var transcriber: ([Float], AudioRecognitionConfiguration) async -> String? = { _, _ in "speech" }
     func importFinished() {}
-    func transcribeImported(_ samples: [Float]) async -> String? { await transcriber(samples) }
+    func importRecognitionConfiguration() -> AudioRecognitionConfiguration? {
+        unavailableModels.contains(selected.modelID) ? nil : selected
+    }
+    func transcribeImported(_ samples: [Float], using recognition: AudioRecognitionConfiguration) async -> String? {
+        guard !unavailableModels.contains(recognition.modelID) else { return nil }
+        return await transcriber(samples, recognition)
+    }
+}
+final class ModelDownloader {
+    struct Model { let name: String }
+    static let shared = ModelDownloader()
+    static func model(id: String) -> Model? { id == "multilingual" ? Model(name: "GigaAM Multilingual v2") : nil }
+    func isInstalled(_ id: String) -> Bool { !VoiceController.shared.unavailableModels.contains(id) }
 }
 enum AudioDevices {
     static func nominalSampleRate(_ id: AudioObjectID) -> Double? { nil }
@@ -38,12 +62,12 @@ enum VoiceHistorySaveResult { case saved, writeFailed }
 final class VoiceHistory {
     static let shared = VoiceHistory()
     var result = VoiceHistorySaveResult.saved
-    var added: [(text: String, title: String, audio: String?, callID: String?)] = []
+    var added: [(text: String, title: String, audio: String?, callID: String?, segments: [String]?)] = []
     static func reportFailure(_ r: VoiceHistorySaveResult) {}
     func addImported(_ text: String, fileName: String, audio: String?, wave: [UInt8]?, kind: HistoryKind = .imported,
-                     sessionID: String? = nil, completion: @escaping (VoiceHistorySaveResult) -> Void) {
+                     sessionID: String? = nil, recoveredSegments: [String]? = nil, completion: @escaping (VoiceHistorySaveResult) -> Void) {
         DispatchQueue.main.async {
-            self.added.append((text,fileName,audio,sessionID))
+            self.added.append((text,fileName,audio,sessionID,recoveredSegments))
             completion(self.result)
         }
     }
@@ -53,7 +77,8 @@ final class AppBanner {
     struct Action { let title: String; let coral: Bool; let handler: () -> Void }
     static let shared = AppBanner()
     var actions: [Action] = []
-    func show(title: String, body: String, actions: [Action] = [], autoDismiss: TimeInterval = 0) { self.actions = actions }
+    private(set) var body = ""
+    func show(title: String, body: String, actions: [Action] = [], autoDismiss: TimeInterval = 0) { self.actions = actions; self.body = body }
     func dismiss() {}
 }
 final class MenuBarController { static var shared: MenuBarController?; func setCallRecording(_ active: Bool) {} }

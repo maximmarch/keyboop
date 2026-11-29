@@ -249,15 +249,15 @@ struct CallSession: Codable, Equatable {
     /// A capture-side write failed; the surviving segments can only recover part of the audio.
     var audioIncomplete: Bool? = nil
 
-    static func fresh(app: String, now: Date = Date()) -> CallSession {
-        CallSession(id: UUID().uuidString, startedAt: now, app: app, state: .recording, segments: [], recordedSeconds: 0)
+    /// Older manifests acquire a selection on their first recovery attempt.
+    var recognition: AudioRecognitionConfiguration? = nil
+
+    static func fresh(app: String, recognition: AudioRecognitionConfiguration? = nil, now: Date = Date()) -> CallSession {
+        CallSession(id: UUID().uuidString, startedAt: now, app: app, state: .recording,
+                    segments: [], recordedSeconds: 0, recognition: recognition)
     }
 
     /// Незавершённую сессию имеет смысл добирать, только если от неё остались сегменты.
     var needsRecovery: Bool { state != .done && !segments.isEmpty }
 
-    /// Подпись записи в истории.
-    static func title(app: String, recovered: Bool) -> String {
-        recovered ? "\(app) (восстановлено)" : app
-    }
 }

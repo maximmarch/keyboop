@@ -30,6 +30,17 @@ struct HistoryEntry: Codable, Equatable {
     var app: String? = nil
     /// Stable identity for deferred dictation audio and recorded-call recovery.
     var sessionID: String? = nil
+    /// Manifest-order segments represented by an explicitly partial call. Nil for complete and legacy recordings.
+    var recoveredSegments: [String]? = nil
+    /// Live ASR may have heard words that never reached disk. Keep them across subsequent disk retries.
+    var earlierCallText: String? = nil
+
+    var callCoverage: [String]? {
+        if let recoveredSegments { return recoveredSegments }
+        // Historical releases recorded a live partial with a localized source label only.
+        guard kind == .call, let app, app.hasSuffix(" (неполная запись)") || app.hasSuffix(" (partial recording)") else { return nil }
+        return []
+    }
 
     var resolvedKind: HistoryKind { kind ?? .dictation }
     var isClipboard: Bool { resolvedKind == .clipboard }
@@ -39,7 +50,7 @@ struct HistoryEntry: Codable, Equatable {
 }
 
 extension HistoryEntry {
-    private enum CodingKeys: String, CodingKey { case date, text, audio, wave, kind, app, sessionID }
+    private enum CodingKeys: String, CodingKey { case date, text, audio, wave, kind, app, sessionID, recoveredSegments, earlierCallText }
 
     /// Чтение написано руками ради одного: неизвестное значение `kind` из более новой версии
     /// читается как nil (диктовка), а не роняет ВСЮ историю. `VoiceHistory.load()` оборачивает
@@ -54,6 +65,8 @@ extension HistoryEntry {
         kind = (try? c.decodeIfPresent(HistoryKind.self, forKey: .kind)) ?? nil
         app = try c.decodeIfPresent(String.self, forKey: .app)
         sessionID = try c.decodeIfPresent(String.self, forKey: .sessionID)
+        recoveredSegments = try c.decodeIfPresent([String].self, forKey: .recoveredSegments)
+        earlierCallText = try c.decodeIfPresent(String.self, forKey: .earlierCallText)
     }
 }
 
@@ -126,13 +139,44 @@ enum HistoryPolicy {
     }
 
     /// A restarted recorder may finish a session whose card was already committed.
-    static func replayCall(_ entry: HistoryEntry, in entries: [HistoryEntry], allowAudio: Bool) -> [HistoryEntry]? {
+    static func replayCall(_ entry: HistoryEntry, in entries: [HistoryEntry], allowAudio: Bool,
+                           earlierTextLabel: String = "") -> [HistoryEntry]? {
         guard entry.kind == .call, let id = entry.sessionID,
               let index = entries.firstIndex(where: { $0.kind == .call && $0.sessionID == id }) else { return nil }
         let existing = entries[index]
+        if let coverage = entry.recoveredSegments {
+            // Never downgrade a complete card or discard earlier (disjoint) salvaged segments.
+            guard let previous = existing.callCoverage, Set(previous).isSubset(of: Set(coverage)) else { return entries }
+            if Set(previous) == Set(coverage), existing.audio != nil || entry.audio == nil { return entries }
+        }
+        if let previous = existing.callCoverage {
+            // Do not relabel an older, shorter clip as complete if encoding its replacement failed.
+            if allowAudio, existing.audio != nil, entry.audio == nil { return entries }
+            let earlier = existing.earlierCallText ?? (previous.isEmpty ? existing.text : nil)
+            var text = entry.text
+            if text.isEmpty, entry.recoveredSegments == nil {
+                // A salvaged transcript starts with a generated gap notice on its own paragraph.
+                // Preserve any previously recognized speech when a full pass yields silence.
+                if previous.isEmpty { text = existing.text }
+                else if let separator = existing.text.range(of: "\n\n") { text = String(existing.text[separator.upperBound...]) }
+            }
+            if let earlier, !earlier.isEmpty, !text.contains(earlier) {
+                text = text.isEmpty ? earlier : text + "\n\n" + earlierTextLabel + "\n" + earlier
+            }
+            var updated = entries
+            if text.isEmpty, entry.audio == nil, entry.recoveredSegments == nil {
+                updated.remove(at: index)
+                return updated
+            }
+            updated[index] = HistoryEntry(date: existing.date, text: text,
+                                          audio: allowAudio ? entry.audio : nil, wave: allowAudio ? entry.wave : nil,
+                                          kind: .call, app: entry.app, sessionID: id, recoveredSegments: entry.recoveredSegments,
+                                          earlierCallText: entry.recoveredSegments == nil ? nil : earlier)
+            return updated
+        }
         guard allowAudio, existing.audio == nil, entry.audio != nil else { return entries }
         var updated = entries
-        updated[index] = HistoryEntry(date: existing.date, text: entry.text, audio: entry.audio, wave: entry.wave,
+        updated[index] = HistoryEntry(date: existing.date, text: entry.text.isEmpty ? existing.text : entry.text, audio: entry.audio, wave: entry.wave,
                                       kind: .call, app: existing.app, sessionID: id)
         return updated
     }

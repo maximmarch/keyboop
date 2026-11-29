@@ -794,6 +794,7 @@ final class VoiceHistoryWindowController: NSWindowController, NSWindowDelegate, 
         var changed = false
         switch o {
         case .done:         key = "hist.importDone"; changed = true
+        case .availableSegmentsSaved: key = "call.salvageSaved"; changed = true
         case let .partial(_, processed, total):
             key = "hist.importPartial"; changed = true
             remaining = total - processed

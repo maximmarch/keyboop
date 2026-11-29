@@ -8,6 +8,9 @@
 - Insert the transcript before encoding its optional audio attachment. The recording appears on its history entry once encoding and encryption finish.
 - Reduce repeated recognition of overlapping audio in GigaAM live previews while preserving the first draft and the final transcript.
 - Use agreement between the bundled Russian word-frequency lists to rank competing completions and suppress ambiguous suggestions.
+- Exclude time spent waiting behind other speech jobs from the dictation timeout. Active recognition and post-processing still have a time limit.
+- Keep the starting speech model and language for every chunk of a file import or call, including recovery after a restart. Skip waveform generation when importing without an audio attachment.
+- Let users recover the readable segments of a damaged call, see which segments are missing, and retry the original recording to complete the same history entry.
 
 - Preserve audio at file boundaries, distinguish incomplete recognition, and recover interrupted calls using a stable session identifier.
 - Validate the target before deferred text insertion, release hold-to-talk when the input hook loses state, and preserve unrelated Caps Lock mappings.

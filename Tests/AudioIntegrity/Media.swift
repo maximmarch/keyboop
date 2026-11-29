@@ -4,14 +4,14 @@ import Foundation
 /// Real AVAssetReader/AVAudioFile processing in a private temporary directory.
 @MainActor
 enum MediaTests {
-    static func fixture(_ file: URL, seconds: Int, silent: Bool = false) throws {
+    static func fixture(_ file: URL, seconds: Int, silent: Bool = false, frequency: Float = 440) throws {
         let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
         let settings = file.pathExtension == "m4a" ? VoiceClips.encoderSettings : format.settings
         let audio = try AVAudioFile(forWriting: file, settings: settings)
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16_000)!
         buffer.frameLength = 16_000
         for i in 0..<16_000 {
-            buffer.floatChannelData![0][i] = silent ? 0 : 0.3 * sin(2 * .pi * 440 * Float(i) / 16_000)
+            buffer.floatChannelData![0][i] = silent ? 0 : 0.3 * sin(2 * .pi * frequency * Float(i) / 16_000)
         }
         for _ in 0..<seconds { try audio.write(from: buffer) }
     }
@@ -40,7 +40,7 @@ enum MediaTests {
         try fixture(wav, seconds: 47)
         AppSettings.shared.voiceSaveAudio = true
         let answers = StubASR(["first", nil])
-        VoiceController.shared.transcriber = { _ in await answers.next() }
+        VoiceController.shared.transcriber = { _, _ in await answers.next() }
         let outcome = await load(wav)
         guard case let .partial(chars, processed, total) = outcome else { fatalError("Incomplete import reported as \(outcome)") }
         precondition(chars == 5 && processed > 0 && processed < total)
@@ -50,21 +50,21 @@ enum MediaTests {
 
         let call = CallSession.fresh(app: "Synthetic")
         let retryAnswers = StubASR(["first", nil])
-        VoiceController.shared.transcriber = { _ in await retryAnswers.next() }
+        VoiceController.shared.transcriber = { _, _ in await retryAnswers.next() }
         let failed = await load(wav, call: call)
         guard case .recoveryPartial = failed else { fatalError("Broken recovery returned \(failed)") }
         precondition(VoiceHistory.shared.added.count == 1)
 
         let shortWav = root.appendingPathComponent("short.wav")
         try fixture(shortWav, seconds: 2)
-        VoiceController.shared.transcriber = { _ in "complete" }
+        VoiceController.shared.transcriber = { _, _ in "complete" }
         VoiceClips.accept = false
         let withoutClip = await load(shortWav)
         guard case .audioNotSaved = withoutClip else { fatalError("Missing attachment returned \(withoutClip)") }
         precondition(VoiceHistory.shared.added.last?.text == "complete")
         VoiceClips.accept = true
 
-        VoiceController.shared.transcriber = { _ in
+        VoiceController.shared.transcriber = { _, _ in
             AudioImporter.shared.cancel()
             try? await Task.sleep(nanoseconds: 10_000_000_000)
             return nil
@@ -92,7 +92,7 @@ enum MediaTests {
                 return next
             }, cancel: source.cancel)
         }
-        VoiceController.shared.transcriber = { _ in "part" }
+        VoiceController.shared.transcriber = { _, _ in "part" }
         let interrupted = await load(wav, importer: brokenReader)
         guard case let .partial(_, consumed, duration) = interrupted else {
             fatalError("Read error treated as a complete file: \(interrupted)")
@@ -126,9 +126,47 @@ enum MediaTests {
         precondition(VoiceHistory.shared.added.last?.callID != s.id)
         print("PASS missing segment retains source, schedules manual retry")
 
-        s.segments.removeLast()
+        // The user explicitly salvages an interrupted call with a missing middle segment and
+        // an unreadable file. Recognition receives the two intact segments in manifest order.
+        let third = dir.appendingPathComponent("seg-0003.m4a")
+        let corrupt = dir.appendingPathComponent("seg-0004.m4a")
+        try fixture(third, seconds: 2, frequency: 800)
+        try Data([0x01, 0x02, 0x03]).write(to: corrupt)
+        s.segments += [third.lastPathComponent, corrupt.lastPathComponent]
         try JSONEncoder().encode(s).write(to: manifest, options: .atomic)
-        VoiceController.shared.transcriber = { _ in "retry" }
+        VoiceController.shared.transcriber = { samples, _ in
+            func crosses(_ window: ArraySlice<Float>) -> Int {
+                zip(window, window.dropFirst()).filter { $0 <= 0 && $1 > 0 }.count
+            }
+            guard samples.count >= 48_000 else { return nil }
+            let firstTone = crosses(samples[8000..<24_000])
+            let lastTone = crosses(samples[32_000..<48_000])
+            precondition((400...470).contains(firstTone) && (750...840).contains(lastTone))
+            return "first then third"
+        }
+        AppBanner.shared.actions.first { $0.title == "call.salvage" }!.handler()
+        await waitFor { VoiceHistory.shared.added.last?.callID == s.id && !AudioImporter.shared.isRunning }
+        let salvaged = VoiceHistory.shared.added.last!
+        let afterSalvage = try Data(contentsOf: segment)
+        precondition(salvaged.segments == ["seg-0001.m4a", "seg-0003.m4a"] && salvaged.audio != nil &&
+                     salvaged.text == "[Missing parts: 2, 4.]\n\nfirst then third" && afterSalvage == original &&
+                     fm.fileExists(atPath: corrupt.path))
+        // Repair all the original segments, then perform a normal full retry. An attachment or
+        // archive failure must leave the source available until a successful complete commit.
+        try fixture(dir.appendingPathComponent("seg-0002.m4a"), seconds: 2)
+        try fm.removeItem(at: corrupt)
+        try fixture(corrupt, seconds: 2)
+        VoiceController.shared.transcriber = { _, _ in "full fixed call" }
+        VoiceClips.accept = false
+        let partialCount = VoiceHistory.shared.added.count
+        AppBanner.shared.actions.first!.handler()
+        await waitFor { VoiceHistory.shared.added.count > partialCount && !AudioImporter.shared.isRunning }
+        precondition(VoiceHistory.shared.added.last?.audio == nil && fm.fileExists(atPath: dir.path))
+        VoiceClips.accept = true
+        print("PASS explicit salvage marks holes, retains sources, preserves audio order and retries missing attachment")
+
+        try JSONEncoder().encode(s).write(to: manifest, options: .atomic)
+        VoiceController.shared.transcriber = { _, _ in "retry" }
         VoiceHistory.shared.result = .writeFailed
         let before = VoiceHistory.shared.added.count
         CallRecorder.recoverUnfinishedSessions(in: calls)

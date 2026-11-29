@@ -69,9 +69,10 @@ final class VoiceHistory {
     }
 
     func addImported(_ text: String, fileName: String, audio: String?, wave: [UInt8]?,
-                     kind: HistoryKind = .imported, sessionID: String? = nil,
+                     kind: HistoryKind = .imported, sessionID: String? = nil, recoveredSegments: [String]? = nil,
                      completion: @escaping (VoiceHistorySaveResult) -> Void) {
-        enqueue(Entry(date: Date(), text: text, audio: audio, wave: wave, kind: kind, app: fileName, sessionID: sessionID),
+        enqueue(Entry(date: Date(), text: text, audio: audio, wave: wave, kind: kind, app: fileName,
+                      sessionID: sessionID, recoveredSegments: recoveredSegments),
                 completion: completion)
     }
 
@@ -80,13 +81,21 @@ final class VoiceHistory {
             _ = didLoad
             let result: VoiceHistorySaveResult
             if let replay = HistoryPolicy.replayCall(entry, in: archive.entries,
-                                                     allowAudio: settings.voiceHistoryEnabled && settings.voiceSaveAudio) {
-                result = commit(replay)
+                                                     allowAudio: settings.voiceHistoryEnabled && settings.voiceSaveAudio,
+                                                     earlierTextLabel: L10n.t("call.earlierText")) {
+                if !settings.voiceHistoryEnabled { result = .disabled }
+                else if let retained = replay.first(where: { $0.kind == .call && $0.sessionID == entry.sessionID })?.callCoverage,
+                        entry.callCoverage.map({ !Set($0).isSubset(of: Set(retained)) }) ?? true {
+                    result = .partialCallRetained
+                }
+                else { result = commit(replay) }
             } else if settings.voiceHistoryEnabled {
                 var proposed = archive.entries
                 var entry = entry
                 if !settings.voiceSaveAudio { entry.audio = nil; entry.wave = nil }
-                proposed.append(entry)
+                // A verified silent full call needs no empty card. A prior partial card was
+                // reconciled above. Commit still verifies the on-disk snapshot before cleanup.
+                if entry.kind != .call || !entry.text.isEmpty || entry.audio != nil { proposed.append(entry) }
                 result = commit(HistoryPolicy.capped(retained(proposed)).kept)
             } else {
                 result = .disabled

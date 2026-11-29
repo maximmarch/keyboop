@@ -147,6 +147,35 @@ check("duplicate and disabled audio do not replace existing data",
 let newFormat = try JSONEncoder().encode(complete)
 let restoredCall = try JSONDecoder().decode(HistoryEntry.self, from: newFormat)
 check("recorded call session ID survives restart", restoredCall.sessionID == complete.sessionID)
+let partialCall = HistoryEntry(date: date, text: "[Missing 2]\n\nfirst and last", audio: "short", kind: .call,
+                               app: "Call (partial)", sessionID: "session", recoveredSegments: ["1", "3"])
+var fullNoAudio = complete
+fullNoAudio.audio = nil
+let withSoundOff = HistoryPolicy.replayCall(fullNoAudio, in: [partialCall], allowAudio: false)!
+check("full text replaces partial with sound saving off", withSoundOff.count == 1 &&
+      withSoundOff[0].text == "full" && withSoundOff[0].audio == nil && withSoundOff[0].callCoverage == nil)
+check("failed requested audio leaves previous text and clip intact",
+      HistoryPolicy.replayCall(fullNoAudio, in: [partialCall], allowAudio: true) == [partialCall])
+let fullUpgrade = HistoryPolicy.replayCall(complete, in: [partialCall], allowAudio: true)!
+check("complete retry replaces partial clip on the same card",
+      fullUpgrade.count == 1 && fullUpgrade[0].audio == "new" && fullUpgrade[0].date == date && fullUpgrade[0].callCoverage == nil)
+let subset = HistoryEntry(date: date, text: "shorter", kind: .call, sessionID: "session", recoveredSegments: ["1"])
+check("a partial retry cannot downgrade a complete or more complete card",
+      HistoryPolicy.replayCall(subset, in: fullUpgrade, allowAudio: true) == fullUpgrade &&
+      HistoryPolicy.replayCall(subset, in: [partialCall], allowAudio: true) == [partialCall])
+let silentCall = HistoryEntry(date: date, text: "", kind: .call, sessionID: "session")
+let noticeOnly = HistoryEntry(date: date, text: "[Missing 2]", kind: .call, sessionID: "session", recoveredSegments: ["1"])
+check("complete silent retry removes stale notice, retains any recognized speech",
+      HistoryPolicy.replayCall(silentCall, in: [noticeOnly], allowAudio: false) == [] &&
+      HistoryPolicy.replayCall(silentCall, in: [partialCall], allowAudio: false)?.first?.text == "first and last")
+for legacyLabel in ["Zoom (неполная запись)", "Zoom (partial recording)", "new"] {
+    let live = HistoryEntry(date: date, text: "live missing on disk", kind: .call, app: legacyLabel, sessionID: "session",
+                            recoveredSegments: legacyLabel == "new" ? [] : nil)
+    let salvage = HistoryPolicy.replayCall(partialCall, in: [live], allowAudio: true, earlierTextLabel: "Earlier")!
+    let repaired = HistoryPolicy.replayCall(complete, in: salvage, allowAudio: true, earlierTextLabel: "Earlier")!
+    check("legacy and new live speech survive disk recovery \(legacyLabel)", salvage.count == 1 &&
+          salvage[0].text.contains("first and last") && repaired[0].text == "full\n\nEarlier\nlive missing on disk")
+}
 let confirmed = HistoryPolicy.visibleVoiceEntries(initial)
 check("confirmed clear preserves legacy clipboard",
       HistoryPolicy.clearingVoice(in: initial, confirmed: confirmed) == [clipboard])
@@ -233,4 +262,5 @@ check("restart removes unpublished attachment and keeps its text", cleaned == .s
       afterAttachmentFailure.entries == [plain] && !fs.fileExists(atPath: attachmentFile.path))
 
 try checkDeferredDictation(in: directory, key: key)
+try checkRecoveredCallStore(in: directory, key: key)
 print("\(checks) voice-history checks passed")

@@ -23,12 +23,92 @@ final class VoiceRecognitionJob: @unchecked Sendable {
     private var cancelled = false
     private var interrupt: (() -> Void)?
 
+    private let uptime: () -> TimeInterval
+    private var timer: DispatchSourceTimer?
+    private var onTimeout: (() -> Void)?
+    private var remaining: TimeInterval = 0
+    private var activeSince: TimeInterval?
+    private var activeWork = 0
+
+    init(uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.uptime = uptime
+    }
+
     var isCancelled: Bool { lock.withLock { cancelled } }
+
+    /// Measure only work owned by this job after hotkey release. A live chunk may already
+    /// be running, or several chunks and a batch retry may wait behind other dictations.
+    func watchActiveTime(_ budget: TimeInterval, onTimeout: @escaping () -> Void) {
+        lock.withLock {
+            guard !cancelled, timer == nil else { return }
+            let source = DispatchSource.makeTimerSource(queue: .main)
+            source.setEventHandler { [weak self] in self?.checkDeadline() }
+            timer = source
+            self.onTimeout = onTimeout
+            remaining = budget
+            updateDeadline()
+            source.activate()
+        }
+    }
+
+    func enqueue(on queue: DispatchQueue, _ work: @escaping @Sendable () -> Void) {
+        queue.async {
+            self.beginWork()
+            defer { self.endWork() }
+            work()
+        }
+    }
+
+    func beginWork() {
+        lock.withLock {
+            activeWork += 1
+            if activeWork == 1 { updateDeadline() }
+        }
+    }
+
+    func endWork() {
+        lock.withLock {
+            activeWork -= 1
+            if activeWork == 0 { updateDeadline() }
+        }
+    }
+
+    // All timer state is protected by lock. A callback already submitted before a pause
+    // must recheck the actual budget before it can cancel the current native invocation.
+    private func updateDeadline() {
+        guard let timer else { return }
+        let now = uptime()
+        if let activeSince { remaining = max(0, remaining - (now - activeSince)) }
+        activeSince = activeWork > 0 ? now : nil
+        timer.schedule(deadline: activeWork > 0 || remaining <= 0 ? .now() + remaining : .distantFuture)
+    }
+
+    func checkDeadline() {
+        let action = lock.withLock { () -> (() -> Void)? in
+            guard timer != nil else { return nil }
+            updateDeadline()
+            guard remaining <= 0 else { return nil }
+            let action = onTimeout
+            stopTimer()
+            return action
+        }
+        action?()
+    }
+
+    func stopWatching() { lock.withLock { stopTimer() } }
+
+    private func stopTimer() {
+        timer?.cancel()
+        timer = nil
+        activeSince = nil
+        onTimeout = nil
+    }
 
     func cancel() {
         lock.withLock {
             guard !cancelled else { return }
             cancelled = true
+            stopTimer()
             interrupt?()
         }
     }

@@ -3,13 +3,14 @@ import Darwin
 import Foundation
 
 enum VoiceHistorySaveResult: Equatable {
-    case saved, disabled, unavailable, encryptionFailed, writeFailed, changed
+    case saved, disabled, unavailable, encryptionFailed, writeFailed, changed, partialCallRetained
 
     var messageKey: String {
         switch self {
         case .disabled: return "hist.saveDisabled"
         case .unavailable: return "hist.saveUnavailable"
         case .changed: return "hist.clearChanged"
+        case .partialCallRetained: return "call.partialKept"
         case .encryptionFailed, .writeFailed: return "hist.saveFailed"
         case .saved: return "hist.saveDone"
         }

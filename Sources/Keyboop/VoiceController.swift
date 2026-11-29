@@ -163,15 +163,15 @@ final class VoiceController {
     static func modelPath(_ name: String) -> String {
         ModelDownloader.resolvedModelPath(for: name)
     }
+    private func installedModelID(preferring preferred: String) -> String? {
+        ModelDownloader.shared.isInstalled(preferred) ? preferred : ModelDownloader.firstInstalledModelId()
+    }
     private func effectiveModelId() -> String {
-        if ModelDownloader.shared.isInstalled(settings.voiceModel) { return settings.voiceModel }
-        if let installed = ModelDownloader.firstInstalledModelId() { return installed }
-        return settings.voiceModel
+        let preferred = settings.voiceModel
+        return installedModelID(preferring: preferred) ?? preferred
     }
     var modelInstalled: Bool { ModelDownloader.shared.isInstalled(settings.voiceModel) }
-    var hasUsableModel: Bool {
-        modelInstalled || ModelDownloader.firstInstalledModelId() != nil
-    }
+    var hasUsableModel: Bool { installedModelID(preferring: settings.voiceModel) != nil }
     /// Зовётся, когда диктовку нажали, а модели нет — UI предложит скачать.
     var onNeedModel: (() -> Void)?
 
@@ -218,7 +218,10 @@ final class VoiceController {
             let activeId = effectiveModelId()
             sessionModelID = activeId
             sessionLanguage = languageForTranscribe(modelID: activeId)
-            transcribeQueue.async { [weak self] in self?.loadModelIfNeeded(activeId) }
+            let job = sessionRecognition
+            job.enqueue(on: transcribeQueue) { [weak self] in
+                if !job.isCancelled { self?.loadModelIfNeeded(activeId) }
+            }
             if abortStart { VoiceGate.set(false); sessionForcePostProcess = false; setState(.idle); return }
             MicVolume.raiseIfEnabled()
             do {
@@ -358,6 +361,7 @@ final class VoiceController {
 
         kbLog("voice: transcribe.cpp · модель=\(activeId) язык=\(lang) cold=\(cold) stream=\(usedNativeStream) aiPost=\(wantPostProcess)")
         finalTasks[gen] = Task { [weak self] in
+            defer { job.stopWatching() }
             guard let self else { return }
             let text: String?
             if let activePauseSession, let assembled = await activePauseSession.finishAndAssemble(expectedSamples: samples.count) {
@@ -374,17 +378,18 @@ final class VoiceController {
                 text = await self.transcribeWithEngine(samples: samples, language: lang, modelId: activeId, job: job)
             }
 
-            guard let text else {
+            // Model work has left the shared queue (also true when pause chunks supplied
+            // the entire text). Continue the same budget through cleanup, SAGE and AI.
+            job.beginWork()
+            defer { job.endWork() }
+            guard let text, !Task.isCancelled, !job.isCancelled else {
                 await MainActor.run {
-                    guard self.endTranscription(gen) else { return }
-                    self.historyOnlyGens.remove(gen)
-                    self.refreshIndicator()
-                    self.scheduleModelRelease()
+                    job.checkDeadline()
+                    guard self.discardTranscription(gen), !Task.isCancelled, !job.isCancelled else { return }
                     VoiceIndicator.shared.showToast(L10n.t("voice.recognitionFailed"))
                 }
                 return
             }
-            guard !Task.isCancelled, !job.isCancelled else { return }
             let ghostsCleaned = WhisperGhosts.clean(text).trimmingCharacters(in: .whitespacesAndNewlines)
             let cleaned = VoiceTextCleaner.clean(
                 ghostsCleaned,
@@ -430,10 +435,15 @@ final class VoiceController {
                 }
             }
 
-            guard !Task.isCancelled, !job.isCancelled else { return }
             let deliveredText = finalText
             let triggerFallbackToast = showFallbackToast
             await MainActor.run {
+                // The main queue may have received a finished result and a timer event together.
+                job.checkDeadline()
+                if Task.isCancelled || job.isCancelled {
+                    _ = self.discardTranscription(gen)
+                    return
+                }
                 guard self.endTranscription(gen) else { return }
                 let historyOnly = self.historyOnlyGens.remove(gen) != nil
                 self.deliver(
@@ -463,7 +473,7 @@ final class VoiceController {
                                       job: VoiceRecognitionJob) async -> String? {
         await withTaskCancellationHandler(operation: {
             await withCheckedContinuation { continuation in
-                transcribeQueue.async { [weak self] in
+                job.enqueue(on: transcribeQueue) { [weak self] in
                     guard let self, !job.isCancelled else { return continuation.resume(returning: nil) }
                     self.loadModelIfNeeded(modelId)
                     guard let bridge = self.engine else { return continuation.resume(returning: nil) }
@@ -483,18 +493,16 @@ final class VoiceController {
         transcribeGen += 1
         let gen = transcribeGen
         liveTranscriptions.insert(gen)
-        var timeout = min(90, max(15, duration * 1.5)) + extraBudget
-        if coldLoad { timeout += 60 }
-        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self, weak pause] in
-            guard let self, self.liveTranscriptions.remove(gen) != nil else { return }
-            self.transcribing -= 1
-            self.historyOnlyGens.remove(gen)
+        let timeout = min(90, max(15, duration * 1.5)) + extraBudget + (coldLoad ? 60 : 0)
+        job.watchActiveTime(timeout) { [weak self, weak pause, weak job] in
+            guard let self else { return }
+            let task = self.finalTasks[gen]
+            guard self.discardTranscription(gen) else { return }
             kbLog("voice: транскрипция №\(gen) висит >\(Int(timeout))с — бросаю (поздний результат отброшу)")
             VoiceIndicator.shared.showToast(L10n.t("voice.stuck"))
-            self.refreshIndicator()
-            job.cancel()
+            job?.cancel()
             pause?.cancel()
-            self.finalTasks.removeValue(forKey: gen)?.cancel()
+            task?.cancel()
         }
         return gen
     }
@@ -504,6 +512,14 @@ final class VoiceController {
         guard liveTranscriptions.remove(gen) != nil else { return false }
         transcribing -= 1
         finalTasks.removeValue(forKey: gen)
+        return true
+    }
+
+    private func discardTranscription(_ gen: Int) -> Bool {
+        guard endTranscription(gen) else { return false }
+        historyOnlyGens.remove(gen)
+        refreshIndicator()
+        scheduleModelRelease()
         return true
     }
 
@@ -903,16 +919,22 @@ final class VoiceController {
 
     // MARK: - Импорт файла (задача 229)
 
-    func transcribeImported(_ samples: [Float]) async -> String? {
-        let selected: (String, String)? = await MainActor.run {
-            guard self.hasUsableModel else { return nil }
+    func importRecognitionConfiguration() -> AudioRecognitionConfiguration? {
+        guard let modelID = installedModelID(preferring: settings.voiceModel) else { return nil }
+        return .init(modelID: modelID, language: languageForTranscribe(modelID: modelID))
+    }
+
+    func transcribeImported(_ samples: [Float], using recognition: AudioRecognitionConfiguration) async -> String? {
+        guard ModelDownloader.shared.isInstalled(recognition.modelID) else {
+            kbLog("voice: модель записи недоступна (\(recognition.modelID))")
+            return nil
+        }
+        await MainActor.run {
             self.lastVoiceUseAt = Date()
             self.modelIdleRelease?.cancel(); self.modelIdleRelease = nil
-            let activeId = self.effectiveModelId()
-            return (activeId, self.languageForTranscribe(modelID: activeId))
         }
-        guard let (activeId, lang) = selected else { return nil }
-        return await transcribeWithEngine(samples: samples, language: lang, modelId: activeId, job: VoiceRecognitionJob())
+        return await transcribeWithEngine(samples: samples, language: recognition.language,
+                                          modelId: recognition.modelID, job: VoiceRecognitionJob())
     }
 
     /// Импорт закончился: вернуть модели обычный режим выгрузки по простою.
@@ -983,22 +1005,28 @@ final class VoiceController {
                 nativeStreamStarted = false
                 nativeStreamDrainScheduled = false
             }
-            transcribeQueue.async { [weak self] in
-                guard let self else { return }
+            job.enqueue(on: transcribeQueue) { [weak self] in
+                guard let self, !job.isCancelled else { return }
                 let stillSame = self.liveLock.withLock { self.nativeStreamSessionId == sessionToken }
                 guard stillSame else { return }
                 self.loadModelIfNeeded(modelId)
                 guard let bridge = self.engine, bridge.supportsStreaming else { return }
-                if bridge.beginStream(language: language) {
+                let started = job.run(prepare: bridge.clearAbort, interrupt: bridge.requestAbort) {
+                    guard bridge.beginStream(language: language) else { return false }
                     self.streamOwner = sessionToken
                     self.streamSampleCount = 0
-                    self.liveLock.withLock {
-                        if self.nativeStreamSessionId == sessionToken {
-                            self.nativeStreamStarted = true
-                        }
-                    }
-                    self.drainNativeStreamOnQueue(sessionId: sessionToken, job: job)
+                    return true
                 }
+                guard started == true else {
+                    if self.streamOwner == sessionToken { self.resetStreamOnQueue() }
+                    return
+                }
+                self.liveLock.withLock {
+                    if self.nativeStreamSessionId == sessionToken {
+                        self.nativeStreamStarted = true
+                    }
+                }
+                self.drainNativeStreamOnQueue(sessionId: sessionToken, job: job)
             }
             recorder.setChunkHook { [weak self] buf in
                 guard let self, !buf.isEmpty else { return }
@@ -1014,7 +1042,7 @@ final class VoiceController {
                     return false
                 }
                 if shouldSchedule {
-                    self.transcribeQueue.async { [weak self] in
+                    job.enqueue(on: self.transcribeQueue) { [weak self] in
                         self?.drainNativeStreamOnQueue(sessionId: sessionToken, job: job)
                     }
                 }
@@ -1094,7 +1122,7 @@ final class VoiceController {
                                            expectedCount: Int, job: VoiceRecognitionJob,
                                            modelId: String) async -> String? {
         await withCheckedContinuation { continuation in
-            transcribeQueue.async { [weak self] in
+            job.enqueue(on: transcribeQueue) { [weak self] in
                 guard let self, self.streamOwner == sessionID, self.loadedModelId == modelId, let bridge = self.engine else {
                     return continuation.resume(returning: nil)
                 }

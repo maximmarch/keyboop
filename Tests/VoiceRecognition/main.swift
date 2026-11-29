@@ -4,6 +4,8 @@ func wait(_ event: DispatchSemaphore) {
     precondition(event.wait(timeout: .now() + 5) == .success)
 }
 
+testRecognitionDeadlines()
+
 let queue = DispatchQueue(label: "test.recognition")
 
 // A queued or completed operation can be cancelled while a different one owns the engine.

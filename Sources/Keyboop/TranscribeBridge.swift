@@ -213,7 +213,6 @@ final class TranscribeBridge {
 
     func beginStream(language: String) -> Bool {
         guard let session, supportsStreaming else { return false }
-        clearAbort()
         if streamActive {
             transcribe_stream_reset(session)
             streamActive = false

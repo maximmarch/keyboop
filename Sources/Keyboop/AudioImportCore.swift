@@ -19,6 +19,12 @@ import Foundation
 // пауз), режем в самом тихом кадре последних секунд. Паузы длиннее полутора секунд становятся
 // абзацами: расшифровка часового разговора без абзацев нечитаема.
 
+/// One file or call uses the same effective ASR model and language for every chunk.
+struct AudioRecognitionConfiguration: Codable, Equatable, Sendable {
+    let modelID: String
+    let language: String
+}
+
 /// Пороги резки и сборки. Числа подобраны под речь и звонки, а не под музыку.
 enum AudioImportPolicy {
     static let sampleRate = 16_000
