@@ -4214,8 +4214,11 @@ final class DetailVC: NSViewController {
             if !model.englishDescription.isEmpty {
                 lines.append(model.englishDescription)
             }
-            if let files = model.gigaAMFiles {
-                lines.append(L10n.t(files.coreML == nil ? "voice.gigaamONNXHelp" : "voice.gigaamCoreMLHelp"))
+            if model.streamingFiles != nil {
+                lines.append(L10n.t("voice.gigaamStreamingHelp"))
+            }
+            if model.hasModelDirectory {
+                lines.append(L10n.t(model.usesCoreML ? "voice.gigaamCoreMLHelp" : "voice.gigaamONNXHelp"))
             }
             var bench: [String] = []
             if let wer = model.ruErrorPercent {
@@ -4747,7 +4750,12 @@ final class DetailVC: NSViewController {
         let languages = ModelDownloader.model(id: active)?.languages ?? []
         for code in codes {
             let displayCode = languages.count == 1 ? languages[0] : code
-            let title = displayCode == "auto" ? L10n.t("voice.langAuto") : (locale.localizedString(forIdentifier: displayCode) ?? displayCode)
+            let title: String
+            switch displayCode {
+            case "auto": title = L10n.t("voice.langAuto")
+            case VoiceRecognitionLanguage.russianEnglish: title = L10n.t("voice.langRussianEnglish")
+            default: title = locale.localizedString(forIdentifier: displayCode) ?? displayCode
+            }
             pop.addItem(withTitle: title)
             pop.lastItem?.representedObject = code
         }

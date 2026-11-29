@@ -57,6 +57,7 @@ final class VoiceController {
     private var nativeStreamStarted = false
     private var nativeStreamSamples: [Float] = []
     private var nativeStreamDrainScheduled = false
+    private var nativeStreamOverrun = false
     private var previewSessionId = 0
     private var preview: VoicePreview?
     private var previewCommittedPrefix = ""
@@ -225,16 +226,14 @@ final class VoiceController {
             if abortStart { VoiceGate.set(false); sessionForcePostProcess = false; setState(.idle); return }
             MicVolume.raiseIfEnabled()
             do {
-                try recorder.start()
-                if abortStart {        // отпустили ровно в момент старта — стоп немедленно
-                    _ = recorder.stop(); VoiceGate.set(false); sessionForcePostProcess = false; setState(.idle); return
-                }
                 self.recordingSessionToken &+= 1
                 let sessionToken = self.recordingSessionToken
                 let streamLang = self.sessionLanguage
                 let wantStreamingHUD = self.settings.voiceStreaming
-                let nativeStreamCapable = wantStreamingHUD
-                    && (ModelDownloader.model(id: activeId)?.capabilities.streaming == true)
+                let model = ModelDownloader.model(id: activeId)
+                let nativeStreamCapable = wantStreamingHUD && (model?.streamingFiles != nil
+                    ? model?.installedStreamingFiles(in: Self.modelsDir) != nil
+                    : model?.capabilities.streaming == true)
 
                 self.configureLiveSession(
                     sessionToken: sessionToken,
@@ -243,10 +242,14 @@ final class VoiceController {
                     wantStreamingHUD: wantStreamingHUD,
                     nativeStreamCapable: nativeStreamCapable
                 )
+                // The stream and recorder must start at the same sample, including warm microphone starts.
+                try recorder.start()
+                if abortStart { abortHold(); return }
                 setState(.recording)
                 playCue(startSound)    // восходящее «тук-тук» — пошла запись
             } catch {
                 kbLog("voice: старт записи не удался: \(error)")
+                job.cancel()
                 self.invalidateLiveSession()
                 self.recorder.setChunkHook(nil)
                 self.recorder.setDraftHook(nil)
@@ -280,7 +283,7 @@ final class VoiceController {
         sessionForcePostProcess = false
         let targetBundleID = sessionTargetBundleID
         recordingSessionToken &+= 1
-        let (usedNativeStream, trailingStreamSamples) = consumeNativeStreamTrailing()
+        let usedNativeStream = liveLock.withLock { nativeStreamSessionId == sessionID }
         invalidateLiveSession()
         recorder.setChunkHook(nil)
         recorder.setDraftHook(nil)
@@ -368,8 +371,7 @@ final class VoiceController {
                 text = assembled
                 kbLog("voice: pause-chunking собрал \(assembled.count) симв.")
             } else if usedNativeStream,
-                      let streamed = await self.finishNativeStreamOnQueue(sessionID: sessionID, trailingSamples: trailingStreamSamples,
-                                                                          expectedCount: samples.count, job: job,
+                      let streamed = await self.finishNativeStreamOnQueue(sessionID: sessionID, samples: samples, job: job,
                                                                           modelId: activeId),
                       !streamed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 text = streamed
@@ -971,6 +973,7 @@ final class VoiceController {
             nativeStreamStarted = false
             nativeStreamSamples.removeAll()
             nativeStreamDrainScheduled = false
+            nativeStreamOverrun = false
             previewSessionId = 0
             preview = nil
             previewCommittedPrefix = ""
@@ -980,21 +983,13 @@ final class VoiceController {
         oldPreview.cancel()
     }
 
-    private func consumeNativeStreamTrailing() -> (active: Bool, samples: [Float]) {
-        liveLock.withLock {
-            let active = nativeStreamSessionId != 0
-            let trailing = nativeStreamSamples
-            nativeStreamSamples.removeAll()
-            return (active, trailing)
-        }
-    }
-
     private func configureLiveSession(
         sessionToken: Int,
         language: String,
         modelId: String,
         wantStreamingHUD: Bool,
-        nativeStreamCapable: Bool
+        nativeStreamCapable: Bool,
+        allowPauseChunks: Bool = true
     ) {
         invalidateLiveSession()
 
@@ -1010,7 +1005,10 @@ final class VoiceController {
                 let stillSame = self.liveLock.withLock { self.nativeStreamSessionId == sessionToken }
                 guard stillSame else { return }
                 self.loadModelIfNeeded(modelId)
-                guard let bridge = self.engine, bridge.supportsStreaming else { return }
+                guard let bridge = self.engine, bridge.supportsStreaming else {
+                    self.resumePreviewAfterStreamFailure(sessionToken)
+                    return
+                }
                 let started = job.run(prepare: bridge.clearAbort, interrupt: bridge.requestAbort) {
                     guard bridge.beginStream(language: language) else { return false }
                     self.streamOwner = sessionToken
@@ -1019,6 +1017,7 @@ final class VoiceController {
                 }
                 guard started == true else {
                     if self.streamOwner == sessionToken { self.resetStreamOnQueue() }
+                    if !job.isCancelled { self.resumePreviewAfterStreamFailure(sessionToken) }
                     return
                 }
                 self.liveLock.withLock {
@@ -1030,8 +1029,17 @@ final class VoiceController {
             }
             recorder.setChunkHook { [weak self] buf in
                 guard let self, !buf.isEmpty else { return }
+                var overrun = false
                 let shouldSchedule: Bool = self.liveLock.withLock {
-                    guard self.nativeStreamSessionId == sessionToken else { return false }
+                    guard self.nativeStreamSessionId == sessionToken, !self.nativeStreamOverrun else { return false }
+                    // The recorder already owns the full PCM. Bound the second copy if a
+                    // model is loading or the transcription queue cannot keep up.
+                    guard self.nativeStreamSamples.count + buf.count <= 30 * 16_000 else {
+                        self.nativeStreamSamples.removeAll()
+                        self.nativeStreamOverrun = true
+                        overrun = true
+                        return false
+                    }
                     self.nativeStreamSamples.append(contentsOf: buf)
                     if self.nativeStreamStarted,
                        !self.nativeStreamDrainScheduled,
@@ -1041,6 +1049,7 @@ final class VoiceController {
                     }
                     return false
                 }
+                if overrun { self.resumePreviewAfterStreamFailure(sessionToken) }
                 if shouldSchedule {
                     job.enqueue(on: self.transcribeQueue) { [weak self] in
                         self?.drainNativeStreamOnQueue(sessionId: sessionToken, job: job)
@@ -1050,7 +1059,7 @@ final class VoiceController {
             return
         }
 
-        if settings.voicePauseChunking {
+        if allowPauseChunks && settings.voicePauseChunking {
             var progressCb: LivePauseSession.ProgressCallback?
             if wantStreamingHUD {
                 progressCb = { [weak self] assembled, endSample in
@@ -1104,12 +1113,19 @@ final class VoiceController {
             nativeStreamSamples.removeAll(keepingCapacity: true)
             return out
         }
-        guard !batch.isEmpty, let bridge = engine else { return }
-        guard streamOwner == sessionId else { return }
-        streamSampleCount += batch.count
+        guard !batch.isEmpty else { return }
+        guard streamOwner == sessionId, let bridge = engine else {
+            resumePreviewAfterStreamFailure(sessionId)
+            return
+        }
         guard let (rawText, changed) = job.run(prepare: bridge.clearAbort, interrupt: bridge.requestAbort, perform: {
             bridge.feedStream(samples: batch)
-        }) else { return }
+        }) else {
+            resetStreamOnQueue()
+            if !job.isCancelled { resumePreviewAfterStreamFailure(sessionId) }
+            return
+        }
+        streamSampleCount += batch.count
         if changed {
             let clean = WhisperGhosts.clean(rawText).trimmingCharacters(in: .whitespacesAndNewlines)
             if !clean.isEmpty {
@@ -1118,8 +1134,22 @@ final class VoiceController {
         }
     }
 
-    private func finishNativeStreamOnQueue(sessionID: Int, trailingSamples: [Float],
-                                           expectedCount: Int, job: VoiceRecognitionJob,
+    private func resumePreviewAfterStreamFailure(_ sessionID: Int) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.recordingSessionToken == sessionID, self.recorder.isRecording,
+                  self.liveLock.withLock({ self.nativeStreamSessionId == sessionID }) else { return }
+            self.recorder.setChunkHook(nil)
+            self.cancelNativeStreamOnQueue(owner: sessionID)
+            // The recorder owns the whole utterance. Preview can resume from fresh speech,
+            // but a chunk session started midway could never supply the complete final transcript.
+            self.configureLiveSession(sessionToken: sessionID, language: self.sessionLanguage,
+                                      modelId: self.sessionModelID, wantStreamingHUD: true,
+                                      nativeStreamCapable: false, allowPauseChunks: false)
+            kbLog("voice: поток недоступен, продолжаю с превью и полной расшифровкой")
+        }
+    }
+
+    private func finishNativeStreamOnQueue(sessionID: Int, samples: [Float], job: VoiceRecognitionJob,
                                            modelId: String) async -> String? {
         await withCheckedContinuation { continuation in
             job.enqueue(on: transcribeQueue) { [weak self] in
@@ -1127,12 +1157,10 @@ final class VoiceController {
                     return continuation.resume(returning: nil)
                 }
                 defer { self.resetStreamOnQueue() }
-                guard self.streamSampleCount + trailingSamples.count == expectedCount else {
-                    return continuation.resume(returning: nil)
-                }
                 let text = job.run(prepare: bridge.clearAbort, interrupt: bridge.requestAbort) {
-                    if !trailingSamples.isEmpty { _ = bridge.feedStream(samples: trailingSamples) }
-                    return bridge.finalizeStream()
+                    VoiceStreamFinalizer.finish(recording: samples, acknowledged: self.streamSampleCount,
+                                                feed: { bridge.feedStream(samples: $0) != nil },
+                                                finalize: bridge.finalizeStream)
                 }
                 continuation.resume(returning: text)
             }

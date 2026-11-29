@@ -85,13 +85,18 @@ try:
     entries = json.loads(Path(sys.argv[1]).read_bytes())
     by_id = {entry["id"]: entry for entry in entries}
     if len(by_id) != len(entries): raise ValueError("duplicate model ID")
-    for family in ("gigaam-v4-e2e-rnnt", "gigaam-multilingual-v2-e2e-rnnt"):
+    families = {
+        "gigaam-v4-e2e-rnnt": ("files", ("encoder", "advance", "tokenizer")),
+        "gigaam-multilingual-v2-e2e-rnnt": ("files", ("encoder", "advance", "tokenizer")),
+        "gigaam-v4-e2e-rnnt-stream-640ms": ("streamingFiles", ("frontend", "encoder", "decoder", "joint", "tokenizer")),
+    }
+    for family, (key, roles) in families.items():
         for suffix in ("", "-coreml"):
             entry = by_id[family + suffix]
-            files = entry["files"]
+            files = entry[key]
             if not entry["repository"] or not re.fullmatch(r"[0-9a-f]{40}", entry["revision"]):
                 raise ValueError("missing model repository or revision")
-            for role in ("encoder", "advance", "tokenizer"): validate_asset(files[role])
+            for role in roles: validate_asset(files[role])
             if suffix:
                 for role in ("manifest", "weights"): validate_asset(files["coreML"][role])
 except (ValueError, KeyError, TypeError) as error:
@@ -117,7 +122,8 @@ for arch in $expected; do
     [[ "$dependencies" == *"@rpath/$ort "* ]] || fail "missing ONNX Runtime dependency in ${binary##*/}"
   done
   symbols="$(nm -arch "$arch" -gjU "$sage/libKeyboopGigaAM.dylib")"
-  for symbol in open open_coreml close run set_predictor abort; do
+  for symbol in open open_coreml close run run_with_language_mask set_predictor abort \
+                stream_open stream_close stream_begin stream_feed stream_finish stream_reset stream_abort stream_set_predictor; do
     grep -Fxq "_keyboop_gigaam_$symbol" <<< "$symbols" || fail "missing GigaAM entry point: $symbol"
   done
 done

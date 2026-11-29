@@ -173,7 +173,53 @@ try Data([1]).write(to: alias)
 checkInstalled("tiny", at: nil)
 precondition(ModelDownloader.firstInstalledModelId() == nil)
 
-let codes = ModelDownloader.languageChoices(for: "gigaam-multilingual-v2-e2e-rnnt")
-precondition(codes.count == 22 && codes.contains("fr") && codes.contains("kk"))
+try data.write(to: ModelDownloader.cachedCatalogURL)
+ModelDownloader.invalidateCatalogCache()
+let multilingualID = "gigaam-multilingual-v2-e2e-rnnt"
+for modelID in [multilingualID] + (ModelDownloader.supportsGigaAMCoreML ? [multilingualID + "-coreml"] : []) {
+    let model = ModelDownloader.model(id: modelID)!
+    let choices = ModelDownloader.languageChoices(for: modelID)
+    precondition(choices == ["auto", "ru-en"] + model.languages && model.languages.count == 21)
+    precondition(ModelDownloader.languageHint("ru-en", for: modelID) == "ru-en")
+    precondition(model.gigaAMLanguageMask(for: "ru-en") == 6)
+    precondition(model.gigaAMLanguageMask(for: "auto") == 1)
+    precondition(model.gigaAMLanguageMask(for: "unknown") == 1)
+    precondition(model.gigaAMLanguageMask(for: "ru-RU") == 2)
+    precondition(model.gigaAMLanguageMask(for: "EN_us") == 4)
+    for (index, language) in model.languages.enumerated() {
+        precondition(model.gigaAMLanguageMask(for: language) == UInt32(1) << (index + 1))
+    }
+}
+let streamID = "gigaam-v4-e2e-rnnt-stream-640ms"
+for id in [streamID] + (ModelDownloader.supportsGigaAMCoreML ? [streamID + "-coreml"] : []) {
+    let model = ModelDownloader.model(id: id)!
+    precondition(model.capabilities.streaming && ModelDownloader.languageChoices(for: id) == ["auto"])
+    precondition(model.installedStreamingFiles(in: directory) == nil)
+    let root = directory.appendingPathComponent(id)
+    for asset in model.artifacts {
+        let path = root.appendingPathComponent(asset.installPath)
+        try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try setSize(asset.size, at: path)
+        let urls = model.downloadURLs(for: asset)
+        precondition(urls.count == 1 && urls[0].path.contains("/resolve/\(model.revision)/"))
+    }
+    checkInstalled(id, at: root)
+    let paths = model.installedStreamingFiles(in: directory)!
+    precondition(paths.encoder.pathExtension == (model.usesCoreML ? "mlpackage" : "onnx"))
+    try setSize(0, at: paths.joint)
+    checkInstalled(id, at: nil)
+    precondition(model.installedStreamingFiles(in: directory) == nil)
+}
+for model in ModelDownloader.catalog where !model.supportsRussianEnglishHint {
+    precondition(!ModelDownloader.languageChoices(for: model.id).contains("ru-en"))
+    precondition(ModelDownloader.languageHint("ru-en", for: model.id) == "auto")
+    precondition(model.gigaAMLanguageMask(for: "ru-en") == 1)
+}
+precondition(ModelDownloader.languageHint("ru-en", for: "legacy-unknown") == "auto")
 precondition(ModelDownloader.languageHint("fr", for: "gigaam-v4-e2e-rnnt") == "auto")
+precondition(VoiceRecognitionLanguage.effectiveCode(" RU-EN ") == "ru-en")
+precondition(VoiceRecognitionLanguage.effectiveCode("en-US") == "en")
+precondition(VoiceRecognitionLanguage.effectiveCode("auto") == nil)
+// Mixed-mode cleanup removes universal hesitations and preserves words in both languages.
+precondition(VoiceTextCleaner.removeFillerWords("готово uh send", languageHint: "ru-en") == "готово send")
 print("Model size, fallback, paths, language choices, credential migration, transport and response checks passed.")

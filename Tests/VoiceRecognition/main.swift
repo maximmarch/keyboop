@@ -123,3 +123,23 @@ precondition(!paused.finish().hasSignal)
 feed([Float](repeating: 0.002, count: 16_000), packetSize: 257, to: &paused)
 precondition(paused.finish().hasSignal, "preserve the original whole-recording RMS gate")
 print("PASS quiet word followed by 119 seconds of silence, irregular callbacks, isolated clicks and silence")
+
+let captured = (0..<36_701).map(Float.init)
+for acknowledged in [0, 257, 16_000, captured.count - 1, captured.count] {
+    var received = Array(captured.prefix(acknowledged))
+    let answer = VoiceStreamFinalizer.finish(recording: captured, acknowledged: acknowledged, feed: { packet in
+        precondition(!packet.isEmpty && packet.count <= 16_000)
+        received.append(contentsOf: packet)
+        return true
+    }, finalize: { received == captured ? "complete" : nil })
+    precondition(answer == "complete")
+}
+var attempts = 0
+let rejected = VoiceStreamFinalizer.finish(recording: captured, acknowledged: 1, feed: { _ in
+    attempts += 1
+    return attempts < 2
+}, finalize: { fatalError("cannot deliver a partial stream as the final transcript") })
+precondition(rejected == nil && attempts == 2)
+precondition(VoiceStreamFinalizer.finish(recording: captured, acknowledged: captured.count + 1,
+    feed: { _ in fatalError("bad coverage") }, finalize: { fatalError("bad coverage") }) == nil)
+print("PASS streamed final includes the exact unsent tail and rejects incomplete coverage and failed feeds")

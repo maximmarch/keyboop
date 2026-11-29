@@ -122,5 +122,93 @@
         }
       }
     }
+  },
+  {
+    "id": "gigaam-v4-e2e-rnnt-stream-640ms",
+    "name": "GigaAM v4 Streaming 640 ms · CPU",
+    "repository": "ai-babai/gigaam-v4-onnx",
+    "revision": "868283a297ad4a85b73ad06a080950d0e0aec07e",
+    "parameters": "238M",
+    "languages": [
+      "ru",
+      "en"
+    ],
+    "streamingFiles": {
+      "frontend": {
+        "path": "rnnt-streaming-640ms/v4_rnnt_640ms_stream_frontend.onnx",
+        "size": 3228803,
+        "sha256": "ace0f495c4f57cf8c09e1c961e7b811693b26066627bd7e2dddb46548fe2a570"
+      },
+      "encoder": {
+        "path": "rnnt-streaming-640ms/v4_rnnt_640ms_stream_step.int8.onnx",
+        "size": 241144602,
+        "sha256": "c0eb2185b884ceaef5f0ab79d01f6032591577f1aabbf04b85e7e157436ed69c"
+      },
+      "decoder": {
+        "path": "rnnt-streaming-640ms/v4_rnnt_640ms_e2e_decoder.onnx",
+        "size": 4599971,
+        "sha256": "9d670e5d65660991c9b4bc634ebbbb1833b7ae2e591bcdf02b64087742fc9012"
+      },
+      "joint": {
+        "path": "rnnt-streaming-640ms/v4_rnnt_640ms_e2e_joint.onnx",
+        "size": 2712939,
+        "sha256": "2562c6928dddd340910e8fec75094417d7cbadea7dcea7d4df99892397a19cff"
+      },
+      "tokenizer": {
+        "path": "rnnt-streaming-640ms/v4_rnnt_640ms_e2e_tokenizer.model",
+        "size": 14686,
+        "sha256": "f547bcb38e071694ef1ddb25d9d40c86b4ab88cd0b16ab9fd52f27dd52c48e39"
+      }
+    }
+  },
+  {
+    "id": "gigaam-v4-e2e-rnnt-stream-640ms-coreml",
+    "name": "GigaAM v4 Streaming 640 ms · GPU",
+    "repository": "ai-babai/gigaam-v4-onnx",
+    "revision": "43afef6286ce01771b979dd0c3e817eede012a6b",
+    "parameters": "238M",
+    "languages": [
+      "ru",
+      "en"
+    ],
+    "streamingFiles": {
+      "frontend": {
+        "path": "rnnt-streaming-640ms/coreml-experimental/mil-fp16/v4_rnnt_640ms_stream_frontend.onnx",
+        "size": 3228803,
+        "sha256": "ace0f495c4f57cf8c09e1c961e7b811693b26066627bd7e2dddb46548fe2a570"
+      },
+      "encoder": {
+        "path": "rnnt-streaming-640ms/coreml-experimental/mil-fp16/v4_rnnt_640ms_stream_step.mlpackage/Data/com.apple.CoreML/model.mlmodel",
+        "size": 608067,
+        "sha256": "11ccc2059df8a30d1638773deda611fb3fba3f74dd5fbcf4c44e46e6aea204b5"
+      },
+      "decoder": {
+        "path": "rnnt-streaming-640ms/coreml-experimental/mil-fp16/v4_rnnt_640ms_e2e_decoder.onnx",
+        "size": 4599971,
+        "sha256": "9d670e5d65660991c9b4bc634ebbbb1833b7ae2e591bcdf02b64087742fc9012"
+      },
+      "joint": {
+        "path": "rnnt-streaming-640ms/coreml-experimental/mil-fp16/v4_rnnt_640ms_e2e_joint.onnx",
+        "size": 2712939,
+        "sha256": "2562c6928dddd340910e8fec75094417d7cbadea7dcea7d4df99892397a19cff"
+      },
+      "tokenizer": {
+        "path": "rnnt-streaming-640ms/v4_rnnt_640ms_e2e_tokenizer.model",
+        "size": 14686,
+        "sha256": "f547bcb38e071694ef1ddb25d9d40c86b4ab88cd0b16ab9fd52f27dd52c48e39"
+      },
+      "coreML": {
+        "manifest": {
+          "path": "rnnt-streaming-640ms/coreml-experimental/mil-fp16/v4_rnnt_640ms_stream_step.mlpackage/Manifest.json",
+          "size": 617,
+          "sha256": "5b3006853d9a230190229b079dca2980593bff0edd0ce72e35b5aba36dc1466e"
+        },
+        "weights": {
+          "path": "rnnt-streaming-640ms/coreml-experimental/mil-fp16/v4_rnnt_640ms_stream_step.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
+          "size": 473606592,
+          "sha256": "691df1f24bd53ce5be9c010f758a86306268c765c426ebcc9b9ea818940dca5a"
+        }
+      }
+    }
   }
 ]

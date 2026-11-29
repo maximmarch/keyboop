@@ -43,22 +43,10 @@ enum VoiceTextCleaner {
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Разрешает эффективный 2-буквенный код языка (`ru`, `en`, ...).
-    static func effectiveLanguage(for hint: String?) -> String? {
-        guard let raw = hint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              !raw.isEmpty, raw != "auto" else {
-            return nil
-        }
-        if let dash = raw.firstIndex(where: { $0 == "-" || $0 == "_" }) {
-            return String(raw[..<dash])
-        }
-        return raw
-    }
-
     static func removeFillerWords(_ text: String, languageHint: String?) -> String {
         guard !text.isEmpty else { return text }
 
-        let lang = effectiveLanguage(for: languageHint)
+        let lang = VoiceRecognitionLanguage.effectiveCode(languageHint)
         var fillers = universalFillers
         if let lang, let extra = languageGatedFillers[lang] {
             fillers.formUnion(extra)

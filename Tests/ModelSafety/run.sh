@@ -5,5 +5,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/models"
 cp Sources/Keyboop/Resources/gigaam-onnx-catalog.json "$work/"
-swiftc -module-cache-path "$work/modules" Sources/Keyboop/{ModelDownloader,PostProcessCredential,PostProcessResponsePolicy}.swift Tests/ModelSafety/main.swift -o "$work/check"
+xcrun clang++ -std=c++17 -Wall -Wextra -Werror Tests/ModelSafety/gigaam_language.cpp -o "$work/language"
+"$work/language"
+swiftc -module-cache-path "$work/modules" Sources/Keyboop/{ModelDownloader,PostProcessCredential,PostProcessResponsePolicy,VoiceRecognitionLanguage,VoiceTextCleaner}.swift Tests/ModelSafety/main.swift -o "$work/check"
 "$work/check" "$work"

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add separate GigaAM v4 streaming models for CPU and Core ML. Live dictation carries recognition state across microphone packets and flushes the last words on release.
+- Add a Russian + English language hint to both GigaAM Multilingual v2 variants for mixed-language dictation, file imports and calls.
+
 - Add GigaAM v4 for Russian and English and GigaAM Multilingual v2 for 21 languages. Both offer local INT8 CPU recognition and, on Apple Silicon with macOS 15 or later, FP16 Core ML encoders with GPU support.
 - Keep quiet dictation when a short phrase is followed by a long pause.
 - Offer to download a catalogued speech model again when its local file is empty or truncated.

@@ -9,7 +9,7 @@ enum RecognitionSelectionTests {
         defer { try? files.removeItem(at: root) }
         let input = root.appendingPathComponent("speech.wav")
         try MediaTests.fixture(input, seconds: 47)
-        let first = AudioRecognitionConfiguration(modelID: "multilingual", language: "fr")
+        let first = AudioRecognitionConfiguration(modelID: "multilingual", language: "ru-en")
         let second = AudioRecognitionConfiguration(modelID: "bilingual", language: "auto")
         let controller = VoiceController.shared
         AppSettings.shared.voiceSaveAudio = false
@@ -23,7 +23,7 @@ enum RecognitionSelectionTests {
         // first native call and inspect the transcript committed by the history callback.
         let original = await MediaTests.load(input)
         guard case .done = original else { fatalError("First import failed: \(original)") }
-        precondition(VoiceHistory.shared.added.last?.text == "multilingual/fr multilingual/fr")
+        precondition(VoiceHistory.shared.added.last?.text == "multilingual/ru-en multilingual/ru-en")
         let changed = await MediaTests.load(input)
         guard case .done = changed else { fatalError("Second import failed: \(changed)") }
         precondition(VoiceHistory.shared.added.last?.text == "bilingual/auto bilingual/auto")
@@ -34,7 +34,7 @@ enum RecognitionSelectionTests {
         precondition(restored.recognition == first)
         let recovered = await MediaTests.load(input, call: restored)
         guard case .done = recovered else { fatalError("Pinned call failed: \(recovered)") }
-        precondition(VoiceHistory.shared.added.last?.text == "multilingual/fr multilingual/fr")
+        precondition(VoiceHistory.shared.added.last?.text == "multilingual/ru-en multilingual/ru-en")
         controller.unavailableModels.insert(first.modelID)
         let rows = VoiceHistory.shared.added.count
         let missing = await MediaTests.load(input, call: restored)
@@ -66,7 +66,7 @@ enum RecognitionSelectionTests {
         AppBanner.shared.actions.first!.handler()
         await MediaTests.waitFor { !files.fileExists(atPath: dir.path) }
         precondition(VoiceHistory.shared.added.last?.callID == old.id)
-        precondition(VoiceHistory.shared.added.last?.text == "multilingual/fr")
+        precondition(VoiceHistory.shared.added.last?.text == "multilingual/ru-en")
         print("PASS pinned model/language across file chunks, next import, removed model and legacy call recovery")
         for (modelID, displayName) in [("multilingual", "GigaAM Multilingual v2"), ("old-catalog-id", "old-catalog-id")] {
             let pinned = AudioRecognitionConfiguration(modelID: modelID, language: "fr")

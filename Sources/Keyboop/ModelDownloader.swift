@@ -52,6 +52,27 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         }
     }
 
+    struct StreamingFiles: Decodable, Equatable {
+        let frontend: Artifact
+        let encoder: Artifact
+        let decoder: Artifact
+        let joint: Artifact
+        let tokenizer: Artifact
+        let coreML: GigaAMFiles.CoreMLFiles?
+
+        var artifacts: [Artifact] {
+            [frontend, encoder, decoder, joint, tokenizer] + (coreML.map { [$0.manifest, $0.weights] } ?? [])
+        }
+    }
+
+    struct StreamingPaths {
+        let frontend: URL
+        let encoder: URL
+        let decoder: URL
+        let joint: URL
+        let tokenizer: URL
+    }
+
     struct Capabilities: Codable, Equatable {
         let streaming: Bool
         let translate: Bool
@@ -86,6 +107,36 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         let accelRtf: Double?
         let cpuRtf: Double?
         var gigaAMFiles: GigaAMFiles? = nil
+        var streamingFiles: StreamingFiles? = nil
+        var hasModelDirectory: Bool { gigaAMFiles != nil || streamingFiles != nil }
+        var usesCoreML: Bool { gigaAMFiles?.coreML != nil || streamingFiles?.coreML != nil }
+
+        func installedStreamingFiles(in directory: URL) -> StreamingPaths? {
+            guard let files = streamingFiles, let root = installedURL(in: directory) else { return nil }
+            let encoder = files.coreML == nil ? files.encoder.installPath : "encoder.mlpackage"
+            return StreamingPaths(frontend: root.appendingPathComponent(files.frontend.installPath),
+                                  encoder: root.appendingPathComponent(encoder),
+                                  decoder: root.appendingPathComponent(files.decoder.installPath),
+                                  joint: root.appendingPathComponent(files.joint.installPath),
+                                  tokenizer: root.appendingPathComponent(files.tokenizer.installPath))
+        }
+
+        var supportsRussianEnglishHint: Bool {
+            gigaAMFiles != nil && (id == "gigaam-multilingual-v2-e2e-rnnt" || id == "gigaam-multilingual-v2-e2e-rnnt-coreml")
+        }
+
+        func gigaAMLanguageMask(for hint: String) -> UInt32 {
+            func mask(_ code: String) -> UInt32? {
+                guard let index = languages.firstIndex(of: code), index < 31 else { return nil }
+                return UInt32(1) << (index + 1)
+            }
+            guard let code = VoiceRecognitionLanguage.effectiveCode(hint) else { return 1 }
+            if code == VoiceRecognitionLanguage.russianEnglish {
+                guard supportsRussianEnglishHint, let ru = mask("ru"), let en = mask("en") else { return 1 }
+                return ru | en
+            }
+            return mask(code) ?? 1
+        }
 
         var supportsRussian: Bool {
             languages.contains { $0 == "ru" || $0.hasPrefix("ru-") }
@@ -100,21 +151,21 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         }
 
         var artifacts: [Artifact] {
-            gigaAMFiles?.artifacts ?? [Artifact(path: filename, size: sizeBytes, sha256: sha256)]
+            streamingFiles?.artifacts ?? gigaAMFiles?.artifacts ?? [Artifact(path: filename, size: sizeBytes, sha256: sha256)]
         }
 
         func downloadURLs(for artifact: Artifact) -> [URL] {
             guard !repository.isEmpty, !revision.isEmpty, !artifact.path.isEmpty else { return [] }
             let path = "\(repository)/\(revision)/\(artifact.path)"
             let hf = URL(string: "https://huggingface.co/\(repository)/resolve/\(revision)/\(artifact.path)")
-            let mirror = gigaAMFiles == nil ? URL(string: "\(ModelDownloader.mirrorBase)/\(path)") : nil
+            let mirror = !hasModelDirectory ? URL(string: "\(ModelDownloader.mirrorBase)/\(path)") : nil
             return [hf, mirror].compactMap { $0 }
         }
 
         func installedURL(in directory: URL) -> URL? {
-            if let gigaAMFiles {
+            if hasModelDirectory {
                 guard let root = ModelDownloader.modelURL(filename, in: directory) else { return nil }
-                let complete = gigaAMFiles.artifacts.allSatisfy { artifact in
+                let complete = artifacts.allSatisfy { artifact in
                     let file = root.appendingPathComponent(artifact.installPath)
                     return file.resolvingSymlinksInPath().path == file.standardizedFileURL.path
                         && ModelDownloader.modelFileSize(file) == artifact.size
@@ -134,18 +185,23 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         let revision: String
         let parameters: String
         let languages: [String]
-        let files: GigaAMFiles
+        let files: GigaAMFiles?
+        let streamingFiles: StreamingFiles?
 
-        var model: Model {
-            Model(
+        var model: Model? {
+            guard (files != nil) != (streamingFiles != nil),
+                  let artifacts = files?.artifacts ?? streamingFiles?.artifacts else { return nil }
+            let coreML = files?.coreML != nil || streamingFiles?.coreML != nil
+            guard !coreML || ModelDownloader.supportsGigaAMCoreML else { return nil }
+            return Model(
                 id: id, name: name, englishDescription: "",
                 repository: repository, revision: revision,
-                family: files.coreML == nil ? "GigaAM RNN-T · ONNX" : "GigaAM RNN-T · Core ML",
+                family: coreML ? "GigaAM RNN-T · Core ML" : "GigaAM RNN-T · ONNX",
                 parameters: parameters, languages: languages,
-                capabilities: Capabilities(languageDetection: true),
-                quant: files.coreML == nil ? "INT8" : "FP16", curated: true, minEngine: nil, filename: id,
-                sizeBytes: files.artifacts.reduce(0) { $0 + $1.size }, sha256: "",
-                ruErrorPercent: nil, accelRtf: nil, cpuRtf: nil, gigaAMFiles: files
+                capabilities: Capabilities(streaming: streamingFiles != nil, languageDetection: true),
+                quant: coreML ? "FP16" : "INT8", curated: true, minEngine: nil, filename: id,
+                sizeBytes: artifacts.reduce(0) { $0 + $1.size }, sha256: "",
+                ruErrorPercent: nil, accelRtf: nil, cpuRtf: nil, gigaAMFiles: files, streamingFiles: streamingFiles
             )
         }
     }
@@ -205,7 +261,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         guard let url = Bundle.main.url(forResource: "gigaam-onnx-catalog", withExtension: "json"),
               let data = try? Data(contentsOf: url),
               let models = try? JSONDecoder().decode([BundledGigaAMModel].self, from: data) else { return [] }
-        return models.filter { $0.files.coreML == nil || supportsGigaAMCoreML }.map(\.model)
+        return models.compactMap(\.model)
     }()
 
     /// Каталог ASR-моделей с поддержкой русского языка.
@@ -495,10 +551,11 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
     /// v4's bilingual encoder does not expose a language vector. Multilingual v2 does.
     static func languageChoices(for id: String) -> [String] {
         guard let model = model(id: id) else { return ["auto", "ru", "en"] }
-        if model.languages.count == 1 || (model.gigaAMFiles != nil && !id.hasPrefix("gigaam-multilingual-")) {
+        if model.languages.count == 1 || (model.hasModelDirectory && !id.hasPrefix("gigaam-multilingual-")) {
             return ["auto"]
         }
-        return ["auto"] + model.languages.filter { $0 != "auto" }
+        let choices = model.supportsRussianEnglishHint ? ["auto", VoiceRecognitionLanguage.russianEnglish] : ["auto"]
+        return choices + model.languages.filter { $0 != "auto" && $0 != VoiceRecognitionLanguage.russianEnglish }
     }
 
     static func languageHint(_ preferred: String, for id: String) -> String {
@@ -653,7 +710,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
             finish(current, ok: false)
             return
         }
-        let source = current.model.gigaAMFiles == nil
+        let source = !current.model.hasModelDirectory
             ? current.staging.appendingPathComponent(current.model.filename)
             : current.staging
         do {

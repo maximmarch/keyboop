@@ -42,3 +42,7 @@ jobs:
         run: ./script/test-check-app-bundle.sh build/ci/Keyboop.app
       - name: Exercise the packaged SAGE executable
         run: ./Tests/SageNative/run.sh build/ci/Keyboop.app/Contents/Helpers/sage/KeyboopSage
+      - name: Check packaged GigaAM streaming boundaries, state and cancellation
+        run: python3 Tests/GigaAMStreaming/run.py build/ci/Keyboop.app/Contents/Helpers/sage/libKeyboopGigaAM.dylib
+      - name: Exercise dictation through the installed streaming catalog and Swift bridge
+        run: bash Tests/GigaAMStreaming/run-swift.sh build/ci/Keyboop.app

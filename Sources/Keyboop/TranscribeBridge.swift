@@ -47,7 +47,8 @@ final class TranscribeBridge {
     private(set) var supportsLanguageDetect = false
     private(set) var supportsInitialPrompt = false
     private(set) var supportsLongForm = false
-    private(set) var supportsStreaming = false
+    private var nativeStreaming = false
+    var supportsStreaming: Bool { gigaAM?.supportsStreaming ?? nativeStreaming }
     private(set) var acceptsWhisperExt = false
     private(set) var effectiveMaxAudioMs: Int64 = 0
 
@@ -64,7 +65,7 @@ final class TranscribeBridge {
     init?(modelPath: String, model: ModelDownloader.Model? = nil, forceCPU: Bool = false) {
         guard FileManager.default.fileExists(atPath: modelPath) else { return nil }
         self.modelPath = modelPath
-        if let model, model.gigaAMFiles != nil {
+        if let model, model.hasModelDirectory {
             guard let gigaAM = GigaAMONNX(directory: modelPath, model: model, threads: Self.transcribeThreads,
                                           forceCPU: forceCPU) else { return nil }
             self.gigaAM = gigaAM
@@ -152,7 +153,7 @@ final class TranscribeBridge {
         transcribe_capabilities_init(&caps)
         if transcribe_model_get_capabilities(loadedModel, &caps) == TRANSCRIBE_OK {
             supportsLanguageDetect = caps.supports_language_detect
-            supportsStreaming = caps.supports_streaming
+            nativeStreaming = caps.supports_streaming
             if caps.n_languages > 0, let langsPtr = caps.languages {
                 supportedLanguages = (0..<Int(caps.n_languages)).compactMap { idx in
                     langsPtr[idx].map { String(cString: $0) }
@@ -212,6 +213,10 @@ final class TranscribeBridge {
     // MARK: - Нативный потоковый API transcribe.cpp
 
     func beginStream(language: String) -> Bool {
+        if let gigaAM {
+            streamActive = gigaAM.beginStream()
+            return streamActive
+        }
         guard let session, supportsStreaming else { return false }
         if streamActive {
             transcribe_stream_reset(session)
@@ -243,8 +248,14 @@ final class TranscribeBridge {
         return true
     }
 
-    func feedStream(samples: [Float]) -> (text: String, changed: Bool) {
-        guard let session, streamActive, !samples.isEmpty else { return ("", false) }
+    func feedStream(samples: [Float]) -> (text: String, changed: Bool)? {
+        guard streamActive else { return nil }
+        guard !samples.isEmpty else { return ("", false) }
+        if let gigaAM {
+            guard let update = gigaAM.feedStream(samples) else { cancelStream(); return nil }
+            return update
+        }
+        guard let session else { return nil }
 
         let safeSamples: [Float]
         if samples.allSatisfy({ $0.isFinite }) {
@@ -266,7 +277,7 @@ final class TranscribeBridge {
             }
             transcribe_stream_reset(session)
             streamActive = false
-            return ("", false)
+            return nil
         }
         guard update.result_changed else { return ("", false) }
         guard let text = readStreamText(session: session) else { return ("", false) }
@@ -274,6 +285,11 @@ final class TranscribeBridge {
     }
 
     func finalizeStream() -> String? {
+        if let gigaAM {
+            guard streamActive else { return nil }
+            defer { cancelStream() }
+            return gigaAM.finishStream()
+        }
         guard let session, streamActive else { return nil }
         defer {
             transcribe_stream_reset(session)
@@ -293,6 +309,11 @@ final class TranscribeBridge {
     }
 
     func cancelStream() {
+        if let gigaAM {
+            gigaAM.resetStream()
+            streamActive = false
+            return
+        }
         guard let session else { return }
         if streamActive || transcribe_stream_get_state(session) != TRANSCRIBE_STREAM_IDLE {
             transcribe_stream_reset(session)

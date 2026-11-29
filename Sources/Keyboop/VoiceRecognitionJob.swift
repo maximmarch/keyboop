@@ -16,6 +16,19 @@ enum VoiceRecognitionOutput {
     }
 }
 
+/// The recorder is authoritative when stop races the last microphone callback. Only
+/// acknowledged frames precede the tail. Never finalize after a rejected packet.
+enum VoiceStreamFinalizer {
+    static func finish(recording: [Float], acknowledged: Int, feed: ([Float]) -> Bool,
+                       finalize: () -> String?) -> String? {
+        guard (0...recording.count).contains(acknowledged) else { return nil }
+        for start in stride(from: acknowledged, to: recording.count, by: 16_000) {
+            guard feed(Array(recording[start..<min(start + 16_000, recording.count)])) else { return nil }
+        }
+        return finalize()
+    }
+}
+
 /// Each dictation, preview and import owns its cancellation. Only the active native
 /// invocation registers an interrupt, and unregisters it before the queue can reuse the bridge.
 final class VoiceRecognitionJob: @unchecked Sendable {
