@@ -246,6 +246,8 @@ struct CallSession: Codable, Equatable {
     var segments: [String]
     /// Сколько секунд звука записано (для лога и подписи восстановления).
     var recordedSeconds: Double
+    /// A capture-side write failed; the surviving segments can only recover part of the audio.
+    var audioIncomplete: Bool? = nil
 
     static func fresh(app: String, now: Date = Date()) -> CallSession {
         CallSession(id: UUID().uuidString, startedAt: now, app: app, state: .recording, segments: [], recordedSeconds: 0)

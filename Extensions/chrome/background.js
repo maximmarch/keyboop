@@ -22,6 +22,9 @@ const INTERNAL_PROTOCOLS = new Set([
 ]);
 
 let nativePort = null;
+let trackIncognito = false;
+let generation = 0;
+let statusWrite = Promise.resolve();
 
 function extractDomainOnly(rawUrl) {
   if (!rawUrl || typeof rawUrl !== "string") {
@@ -46,26 +49,12 @@ function extractDomainOnly(rawUrl) {
   return { domain: host, internal: false };
 }
 
-async function saveSessionStatus(patch) {
-  try {
-    const prev = await chrome.storage.session.get({
-      bridgeConnected: false,
-      keyboopConnected: false,
-      lastError: null,
-      domain: null,
-      internal: false,
-      incognito: false,
-      windowFocused: true,
-      updatedAt: 0
-    });
-    await chrome.storage.session.set({
-      ...prev,
-      ...patch,
-      updatedAt: Date.now()
-    });
-  } catch {
-    // Ignore storage quota or shutdown errors
-  }
+function saveSessionStatus(patch) {
+  // storage.set merges keys. Keep writes in event order even when the worker is busy.
+  statusWrite = statusWrite.then(() => chrome.storage.session.set({
+    ...patch, updatedAt: Date.now()
+  })).catch(() => {});
+  return statusWrite;
 }
 
 function ensureNativePort() {
@@ -73,18 +62,23 @@ function ensureNativePort() {
   try {
     const port = chrome.runtime.connectNative(HOST_NAME);
     port.onMessage.addListener(async (msg) => {
-      if (!msg || typeof msg !== "object") return;
+      if (nativePort !== port || !msg || typeof msg !== "object") return;
       if (msg.type === "status") {
+        if (!msg.keyboopRunning) { trackIncognito = false; ++generation; }
         await saveSessionStatus({
           bridgeConnected: true,
           keyboopConnected: Boolean(msg.keyboopRunning),
           lastError: null
         });
       } else if (msg.type === "query") {
+        trackIncognito = msg.trackIncognito === true;
         await publishActiveContext("host_query");
       }
     });
     port.onDisconnect.addListener(async () => {
+      if (nativePort !== port) return;
+      trackIncognito = false;
+      ++generation;
       const err = chrome.runtime.lastError ? chrome.runtime.lastError.message : null;
       nativePort = null;
       await saveSessionStatus({
@@ -98,6 +92,8 @@ function ensureNativePort() {
     return nativePort;
   } catch (err) {
     nativePort = null;
+    trackIncognito = false;
+    ++generation;
     saveSessionStatus({
       bridgeConnected: false,
       keyboopConnected: false,
@@ -115,6 +111,8 @@ function postNative(payload) {
     return true;
   } catch (err) {
     nativePort = null;
+    trackIncognito = false;
+    ++generation;
     saveSessionStatus({
       bridgeConnected: false,
       keyboopConnected: false,
@@ -137,64 +135,25 @@ async function queryFocusedActiveTab() {
   }
 }
 
-async function publishActiveContext(reason, explicitTab = null) {
-  let focused = true;
-  let tab = explicitTab;
-  let windowId = explicitTab ? explicitTab.windowId : null;
+async function publishActiveContext(reason) {
+  const serial = ++generation;
+  const { focused, tab } = await queryFocusedActiveTab();
+  if (serial !== generation) return;
+  const active = Boolean(focused && tab);
+  const incognito = Boolean(active && tab.incognito);
+  const parsed = active && (!incognito || trackIncognito)
+    ? extractDomainOnly(tab.pendingUrl || tab.url)
+    : { domain: null, internal: false };
 
-  if (!tab) {
-    const res = await queryFocusedActiveTab();
-    focused = res.focused;
-    tab = res.tab;
-    windowId = res.windowId;
-  }
-
-  if (!focused || !tab) {
-    const payload = {
-      type: "context",
-      browser: BROWSER_ID,
-      focused: false,
-      windowId: windowId ?? null,
-      tabId: null,
-      domain: null,
-      internal: false,
-      incognito: false,
-      reason,
-      ts: Date.now()
-    };
-    await saveSessionStatus({
-      windowFocused: false,
-      domain: null,
-      internal: false,
-      incognito: false
-    });
-    postNative(payload);
-    return;
-  }
-
-  const rawUrl = tab.pendingUrl || tab.url || "";
-  const parsed = extractDomainOnly(rawUrl);
-  const payload = {
-    type: "context",
-    browser: BROWSER_ID,
-    focused: true,
-    windowId: typeof tab.windowId === "number" ? tab.windowId : null,
-    tabId: typeof tab.id === "number" ? tab.id : null,
-    domain: parsed.domain,
-    internal: parsed.internal,
-    incognito: Boolean(tab.incognito),
-    reason,
-    ts: Date.now()
-  };
-
-  await saveSessionStatus({
-    windowFocused: true,
-    domain: parsed.domain,
-    internal: parsed.internal,
-    incognito: Boolean(tab.incognito)
+  postNative({
+    type: "context", browser: BROWSER_ID, focused: active,
+    windowId: active ? tab.windowId : null, tabId: active ? tab.id : null,
+    domain: parsed.domain, internal: parsed.internal, incognito, reason, ts: Date.now()
   });
-
-  postNative(payload);
+  await saveSessionStatus({
+    windowFocused: active, domain: incognito ? null : parsed.domain,
+    internal: parsed.internal, incognito
+  });
 }
 
 async function ensureHeartbeatAlarm() {
@@ -225,27 +184,12 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   }
 });
 
-chrome.tabs.onActivated.addListener(async (activeInfo) => {
-  try {
-    const win = await chrome.windows.get(activeInfo.windowId);
-    if (!win || !win.focused) return;
-    const tab = await chrome.tabs.get(activeInfo.tabId);
-    await publishActiveContext("tab_activated", tab);
-  } catch {
-    await publishActiveContext("tab_activated");
-  }
-});
+chrome.tabs.onActivated.addListener(() => publishActiveContext("tab_activated"));
 
-chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  if (!tab || !tab.active) return;
-  if (typeof changeInfo.url !== "string" && changeInfo.status !== "complete") return;
-  try {
-    const win = await chrome.windows.get(tab.windowId);
-    if (!win || !win.focused) return;
-  } catch {
-    return;
+chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+  if (tab?.active && (typeof changeInfo.url === "string" || changeInfo.status === "complete")) {
+    return publishActiveContext("tab_updated");
   }
-  await publishActiveContext("tab_updated", tab);
 });
 
 chrome.tabs.onRemoved.addListener(async () => {

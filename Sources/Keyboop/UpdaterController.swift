@@ -25,11 +25,17 @@ final class UpdaterController: NSObject, SPUUpdaterDelegate {
     /// Колбэк в AppDelegate: показать наше уведомление, что версия `$0` готова к установке.
     var onUpdateReady: ((String) -> Void)?
 
+    static var hasFeed: Bool {
+        guard let feed = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String,
+              let url = URL(string: feed), url.scheme == "https", url.host != nil,
+              let key = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String
+        else { return false }
+        return Data(base64Encoded: key)?.count == 32
+    }
+
     func start() {
         guard controller == nil else { return }
-        let hasFeedURL = !(Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        guard hasFeedURL else {
+        guard Self.hasFeed else {
             kbLog("updater: SUFeedURL не задан — Sparkle отключён")
             return
         }
@@ -80,6 +86,10 @@ final class UpdaterController: NSObject, SPUUpdaterDelegate {
     /// в доке: без явной активации это окно НЕ выходит вперёд, и юзеру кажется, что «ничего не произошло»
     /// (фидбэк 16.06). Поэтому активируем приложение прямо перед проверкой.
     func checkNow() {
+        guard Self.hasFeed else {
+            NSWorkspace.shared.open(URL(string: "https://github.com/maximmarch/keyboop/releases")!)
+            return
+        }
         // ⚠️ ЗАПИСЬ О САМОМ НАЖАТИИ, ДО ВСЯКОЙ ЛОГИКИ (13.09.2026, отзыв #268). Человек пишет:
         // «нажимаешь обновить, ничего не происходит; заходишь в раздел Обновления, жмёшь проверить
         // сейчас, тоже ничего». В его диагностике за всё окно лога НЕТ НИ ОДНОЙ строки про

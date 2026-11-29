@@ -44,6 +44,7 @@ final class EventTap {
     private var tap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var mouseMonitor: Any?
+    private var localMouseMonitor: Any?
     /// Когда тапу в последний раз принесли событие. Инициализируем «сейчас», а не нулём: иначе
     /// свежезапущенное приложение первые две минуты считалось бы молчащим.
     private var lastEventAt = ProcessInfo.processInfo.systemUptime
@@ -58,12 +59,6 @@ final class EventTap {
     private var suspensions = 0
     private let maxSuspensions = 3
     private let suspendCooldown: TimeInterval = 300   // 5 минут
-
-    /// Сброс метки проглоченного keyDown. Отдельным методом, потому что поле приватно для Engine,
-    /// а чистить его надо и при смерти тапа тоже.
-    private func inlineSwallowedKeyCodeReset() {
-        (handler as? Engine)?.forgetInlineSwallowedKey()
-    }
 
     /// Возраст события в миллисекундах: сколько оно пролежало от штампа системы до входа в колбэк.
     /// Это и есть та величина, по которой нас судит WindowServer.
@@ -126,7 +121,8 @@ final class EventTap {
     private var otherKeyBetweenTaps = false
     /// Разовая диагностика «сосед LANG1» уже написана (см. caps-режим в keyDown).
     private var loggedLang1Neighbor = false
-    private var voiceActive = false
+    private var heldBinding: VoiceHoldBinding?
+    private var voiceActive = false { didSet { if !voiceActive { heldBinding = nil } } }
     private var voiceActiveFromAI = false
     /// Взвод жеста «диктовка по одиночному модификатору» в режиме переключения. Нужен ровно затем
     /// же, зачем `fnArmed` и `modkeyArmed`: в момент НАЖАТИЯ модификатор всегда выглядит одиночным,
@@ -135,7 +131,7 @@ final class EventTap {
     private var voiceComboArmed = false             // комбинация модификаторов диктовки сейчас зажата целиком
     private var voiceKeyArmed = false
     private var lastVoiceToggle: TimeInterval = 0   // debounce toggle (не зависит от keyUp)
-    private var deadState: UInt32 = 0               // состояние мёртвых клавиш для UCKeyTranslate-фолбэка
+    private var deadState = KeyboardLayoutCache.DeadKeyState()               // состояние мёртвых клавиш для UCKeyTranslate-фолбэка
     private var cacheFallbackCount = 0              // сколько раз CG-строка была пуста (диагностика 23.07)
     /// 🌐/Fn взведена: было нажатие, ждём «чистого» отпускания. Любая другая клавиша между ними
     /// снимает взвод (Fn+F1, Fn+стрелки = Home/End — это КОМБИНАЦИИ, а не тап по 🌐).
@@ -306,6 +302,13 @@ final class EventTap {
             guard let t = self?.tap else { return false }
             return CGEvent.tapIsEnabled(tap: t)
         }
+        // The global monitor excludes clicks in Keyboop's own windows.
+        if localMouseMonitor == nil {
+            localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { event in
+                TextReplacer.Target.invalidateFocus()
+                return event
+            }
+        }
         // mouseMonitor ставим один раз (переживает пересоздание tap).
         if mouseMonitor == nil {
             mouseMonitor = NSEvent.addGlobalMonitorForEvents(
@@ -347,7 +350,29 @@ final class EventTap {
     /// Снести невалидный порт перед пересозданием (mouseMonitor НЕ трогаем — он независим).
     /// Набор парности чистим: пока тап был мёртв, отпускания прошли мимо нас, и висящие записи
     /// съели бы keyUp у следующих честных нажатий.
+    /// A physical release may never reach us after either kind of tap interruption.
+    private func lostInputStream() {
+        TextReplacer.Target.invalidateFocus()
+        voiceKeyArmed = false
+        voiceModArmed = false
+        voiceComboArmed = false
+        comboArmed = false
+        modkeyArmed = false
+        fnArmed = false
+        checkHeldVoice(tapAvailable: false)
+    }
+
+    /// The original key may no longer match the release after a preference change.
+    func checkHeldVoice(tapAvailable: Bool = true) {
+        guard VoiceHoldBinding.shouldEnd(heldBinding, tapAvailable: tapAvailable) else { return }
+        voiceActive = false
+        voiceActiveFromAI = false
+        VoiceGate.set(false)
+        onMain { [weak self] in self?.handler?.handleVoiceAbort() }
+    }
+
     private func teardown() {
+        lostInputStream()
         swallowedDownKeyCodes.removeAll()
         wordCompletionHeldKey = nil
         (handler as? Engine)?.wordCompletion.resetInferenceContext()
@@ -463,7 +488,7 @@ final class EventTap {
             SageCorrectionCoordinator.shared.cancelTyping()
             // ⚠️ Проглоченный keyDown тоже сбрасываем: пока тап был мёртв, его keyUp прошёл мимо, и
             // метка «эту клавишу мы съели» пережила бы смерть тапа, съев чужое отпускание.
-            inlineSwallowedKeyCodeReset()
+            lostInputStream()
 
             // 🔴 ПРЕДОХРАНИТЕЛЬ (31.07). До этого дня мы включали тап обратно БЕЗУСЛОВНО и БЕСКОНЕЧНО,
             // а выключить себя не умели вовсе: во всём проекте не было ни одного tapEnable(false).
@@ -688,7 +713,7 @@ final class EventTap {
                         let now = CACurrentMediaTime()
                         if now - lastVoiceToggle > 0.3 { lastVoiceToggle = now; toggleVoice() }
                     } else if !voiceActive {
-                        voiceActive = true
+                        heldBinding = VoiceHoldBinding.current(ai: false); voiceActive = true
                         VoiceGate.set(true)          // синхронно: следующий тап сразу видит активность
                         onMain { [weak self] in self?.handler?.handleVoiceBegin() }
                     }
@@ -702,7 +727,7 @@ final class EventTap {
                         let now = CACurrentMediaTime()
                         if now - lastVoiceToggle > 0.3 { lastVoiceToggle = now; toggleVoice(forcePostProcess: true) }
                     } else if !voiceActive {
-                        voiceActive = true
+                        heldBinding = VoiceHoldBinding.current(ai: true); voiceActive = true
                         voiceActiveFromAI = true
                         VoiceGate.set(true)
                         onMain { [weak self] in self?.handler?.handleVoiceAIBegin() }
@@ -824,27 +849,20 @@ final class EventTap {
             let eventTime = Self.eventUptime(event)
             if handler?.handleKeyDown(keyCode: keyCode, characters: chars, flags: event.flags,
                                       eventTime: eventTime, post: post) == true {
-                // Здесь НЕ регистрируем парность: за inline-замену учёт ведёт Engine
-                // (inlineSwallowedKeyCode → consumeInlineSwallowedKeyUp), и двойной учёт съел бы
-                // keyUp дважды. ⚠️ Но handleKeyDown возвращает true из ТРЁХ мест, а метку ставит
-                // только путь inline-замены: раскрытие сниппета и проглоченный Enter метки не
-                // ставят, и их keyUp уходит в приложение непарным. Это не регрессия (так было и до
-                // введения парности), но при следующей правке этой ветки не считай инвариант
-                // «true ⇒ Engine пометил» верным — он неверен.
-                return nil   // клавиша проглочена: раскрытие сниппета ИЛИ inline-замена уже отправлена
+                return swallowDown(keyCode)
             }
             // Клавиша уходит в приложение как обычно. Снимаем возможную «протухшую» пару: если её
             // keyUp когда-то потерялся (переключение из приложения с зажатой клавишей), запись в
             // наборе съела бы отпускание СЛЕДУЮЩЕГО, честного нажатия. Так набор самоизлечивается.
             swallowedDownKeyCodes.remove(keyCode)
+            if event.flags.contains(.maskCommand) || event.flags.contains(.maskControl)
+                || [36, 48, 76, 115, 116, 119, 121, 123, 124, 125, 126].contains(keyCode) {
+                TextReplacer.Target.invalidateFocus()
+            } else if !chars.isEmpty || keyCode == 51 || keyCode == 117 {
+                TextReplacer.Target.noteUserEdit()
+            }
             engine?.scheduleSageTyping(chars, flags: event.flags, at: eventTime)
         case .keyUp:
-            // F3: keyDown этой клавиши мы проглотили inline-заменой → её keyUp тоже нельзя пускать,
-            // иначе Chromium/Qt/игры получают непарное «отпускание» клавиши, которую не нажимали.
-            if let h = handler as? Engine,
-               h.consumeInlineSwallowedKeyUp(event.getIntegerValueField(.keyboardEventKeycode)) {
-                return nil
-            }
             // ⚠️ Отдельной ветки «глотаем keyUp у LANG1» здесь больше нет (28.07): она глотала
             // отпускание ПО УСЛОВИЮ НАСТРОЕК, а не по факту того, что мы глотали нажатие. Стоило
             // caps-режиму включиться между нажатием и отпусканием — и приложение получало клавишу,
@@ -1086,7 +1104,7 @@ final class EventTap {
                 }
             } else {
                 if down && !voiceActive && soloVoiceTap {
-                    voiceActive = true; VoiceGate.set(true)
+                    heldBinding = VoiceHoldBinding.current(ai: false); voiceActive = true; VoiceGate.set(true)
                     onMain { [weak self] in self?.handler?.handleVoiceBegin() }
                 } else if !down && voiceActive {
                     voiceActive = false; VoiceGate.set(false)
@@ -1135,7 +1153,7 @@ final class EventTap {
                     voiceComboArmed = true
                     if s.voiceHoldMode == "toggle" { toggleVoice() }
                     else if !voiceActive {
-                        voiceActive = true; VoiceGate.set(true)
+                        heldBinding = VoiceHoldBinding.current(ai: false); voiceActive = true; VoiceGate.set(true)
                         onMain { [weak self] in self?.handler?.handleVoiceBegin() }
                     }
                 }
@@ -1267,6 +1285,7 @@ final class EventTap {
     }
 
     private func toggleVoice(forcePostProcess: Bool = false) {
+        heldBinding = nil
         // Решение start/stop — СИНХРОННОЕ и атомарное (VoiceGate.flip), иначе быстрый второй тап
         // видел устаревшее состояние: «нажал — ничего, нажал ещё — пошло» (баг 1-к-8, 09.06).
         // А сами begin/end тянут аудио-teardown, NSSound и RMS-свёртку — их на main (см. VoiceGate).

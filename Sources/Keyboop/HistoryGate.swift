@@ -117,10 +117,10 @@ enum HistoryGate {
             c.messageText = L10n.t("hist.lock.forgot.title")
             c.informativeText = L10n.t("hist.lock.forgot.confirm")
             c.alertStyle = .critical
-            c.addButton(withTitle: L10n.t("hist.lock.forgot.wipe"))
             c.addButton(withTitle: L10n.t("common.cancel"))
-            if c.runModal() == .alertFirstButtonReturn {
-                guard VoiceHistory.shared.clear(includingLegacyClipboard: true) == .saved else {
+            c.addButton(withTitle: L10n.t("hist.lock.forgot.wipe")).hasDestructiveAction = true
+            if c.runModal() == .alertSecondButtonReturn {
+                guard VoiceHistory.shared.resetAfterForgottenPassword() == .saved else {
                     errorAlert(L10n.t("hist.lock.resetUnavailable"))
                     completion(false)
                     return

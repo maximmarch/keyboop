@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 /// One register per word or setting. A deletion keeps its revision and a digest of the key.
@@ -134,6 +135,22 @@ struct PredictionSyncFolder {
 
     func own(_ suffix: String) -> URL { directory.appendingPathComponent(writer.uuidString + suffix) }
 
+    func withdraw(_ suffix: String, allowed: () -> Bool) throws {
+        let item = own(suffix)
+        func exists(_ url: URL) throws -> Bool {
+            do { _ = try fm.attributesOfItem(atPath: url.path); return true }
+            catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                return false
+            }
+        }
+        let placeholder = directory.appendingPathComponent("." + item.lastPathComponent + ".icloud")
+        if try exists(placeholder) {
+            try fm.startDownloadingUbiquitousItem(at: item)
+            throw CocoaError(.fileReadUnknown)
+        }
+        if try exists(item) { try write(nil, to: item, allowed: allowed) }
+    }
+
     func read(_ url: URL, limit: Int) throws -> Data {
         func load(_ item: URL) throws -> Data {
             let info = try item.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey,
@@ -164,7 +181,14 @@ struct PredictionSyncFolder {
         func save(_ item: URL) throws {
             guard allowed() else { return }
             if let data { try data.write(to: item, options: .atomic) }
-            else if fm.fileExists(atPath: item.path) { try fm.removeItem(at: item) }
+            else {
+                // A provider conflict can put a directory under the expected filename.
+                // unlink removes a single file, and can never recursively remove that directory.
+                try item.withUnsafeFileSystemRepresentation { path in
+                    guard let path else { throw CocoaError(.fileWriteInvalidFileName) }
+                    if unlink(path) != 0 && errno != ENOENT { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                }
+            }
         }
         guard coordinated else { return try save(url) }
         var coordination: NSError?

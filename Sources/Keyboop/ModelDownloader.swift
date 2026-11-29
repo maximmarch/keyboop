@@ -111,11 +111,12 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         }
 
         func isInstalled(in directory: URL) -> Bool {
-            let root = directory.appendingPathComponent(filename)
-            guard let gigaAMFiles else { return FileManager.default.fileExists(atPath: root.path) }
+            guard let root = ModelDownloader.modelURL(filename, in: directory) else { return false }
+            guard let gigaAMFiles else { return ModelDownloader.isRegularFile(root) }
             return gigaAMFiles.artifacts.allSatisfy { artifact in
                 let file = root.appendingPathComponent(artifact.installPath)
-                guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path) else { return false }
+                guard file.resolvingSymlinksInPath().path == file.standardizedFileURL.path,
+                      let attributes = try? FileManager.default.attributesOfItem(atPath: file.path) else { return false }
                 return attributes[.type] as? FileAttributeType == .typeRegular
                     && (attributes[.size] as? NSNumber)?.int64Value == artifact.size
             }
@@ -245,7 +246,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
 
         let results = root.results ?? [:]
         let filtered: [Model] = root.models.compactMap { raw in
-            guard raw.role == "asr" else { return nil }
+            guard raw.role == "asr", validComponent(raw.id) else { return nil }
             guard raw.languages.contains(where: { $0 == "ru" || $0.hasPrefix("ru-") }) else { return nil }
             if let minEngine = raw.minEngine, compareSemver(minEngine, maxEngineVersion) == .orderedDescending {
                 return nil
@@ -253,8 +254,8 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
             guard let file = raw.files[raw.quant] ?? raw.files["Q8_0"] ?? raw.files.values.first else {
                 return nil
             }
-            guard file.filename.hasSuffix(".gguf"), !file.filename.contains("/"),
-                  file.size > 0, file.sha256.count == 64 else {
+            guard file.filename.hasSuffix(".gguf"), validComponent(file.filename),
+                  file.size > 0, file.sha256.utf8.count == 64, file.sha256.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
                 return nil
             }
             let bench = results[raw.id]
@@ -274,7 +275,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
                 minEngine: raw.minEngine,
                 filename: file.filename,
                 sizeBytes: file.size,
-                sha256: file.sha256,
+                sha256: file.sha256.lowercased(),
                 ruErrorPercent: ruErr,
                 accelRtf: bench?.performance?.accelerated,
                 cpuRtf: bench?.performance?.cpu
@@ -387,49 +388,69 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         catalog.first(where: { $0.id == id })
     }
 
-    static func filename(for id: String) -> String {
-        if let entry = model(id: id) { return entry.filename }
-        return "\(id).gguf"
+    private static func validComponent(_ value: String) -> Bool {
+        let ascii = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+        guard let first = value.unicodeScalars.first, ascii.contains(first), value.utf8.count <= 255 else { return false }
+        let allowed = ascii.union(CharacterSet(charactersIn: "-_."))
+        return value.unicodeScalars.allSatisfy(allowed.contains)
+    }
+
+    private static func modelURL(_ name: String, in directory: URL) -> URL? {
+        guard validComponent(name) else { return nil }
+        let root = directory.standardizedFileURL.resolvingSymlinksInPath()
+        let url = root.appendingPathComponent(name)
+        guard url.resolvingSymlinksInPath().path == url.path,
+              (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else { return nil }
+        return url
+    }
+
+    private static func isRegularFile(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+    }
+
+    private static func candidates(for id: String) -> [URL] {
+        guard validComponent(id) else { return [] }
+        var names = [String]()
+        if let entry = model(id: id) { names.append(entry.filename) }
+        names.append("\(id).gguf")
+        names.append("ggml-\(id).bin")
+        return names.compactMap { modelURL($0, in: VoiceController.modelsDir) }
     }
 
     static func resolvedModelPath(for id: String) -> String {
-        let dir = VoiceController.modelsDir
-        if let entry = model(id: id) {
-            let candidate = dir.appendingPathComponent(entry.filename).path
-            if entry.gigaAMFiles != nil || FileManager.default.fileExists(atPath: candidate) { return candidate }
+        let urls = candidates(for: id)
+        if let entry = model(id: id), entry.gigaAMFiles != nil {
+            let directory = VoiceController.modelsDir
+            guard entry.isInstalled(in: directory) else { return "" }
+            return modelURL(entry.filename, in: directory)?.path ?? ""
         }
-        let gguf = dir.appendingPathComponent("\(id).gguf").path
-        if FileManager.default.fileExists(atPath: gguf) { return gguf }
-        let legacyBin = dir.appendingPathComponent("ggml-\(id).bin").path
-        if FileManager.default.fileExists(atPath: legacyBin) { return legacyBin }
-        if let entry = model(id: id) {
-            return dir.appendingPathComponent(entry.filename).path
-        }
-        return gguf
+        return (urls.first(where: isRegularFile) ?? urls.first)?.path ?? ""
     }
 
-    /// Любая совместимая модель на диске (для автоматического восстановления при смене ID).
     static func firstInstalledModelId() -> String? {
         let directory = VoiceController.modelsDir
-        if let match = catalog.first(where: { $0.isInstalled(in: directory) }) {
-            return match.id
-        }
-        // Наследие прошлых версий: ggml-<id>.bin
-        if let legacy = ["large-v3-turbo", "medium", "small", "base", "tiny"].first(where: {
-            FileManager.default.fileExists(atPath: VoiceController.modelsDir.appendingPathComponent("ggml-\($0).bin").path)
-        }) {
-            return legacy
-        }
-        return nil
+        return catalog.first(where: { $0.isInstalled(in: directory) })?.id
+            ?? ["large-v3-turbo", "medium", "small", "base", "tiny"].first { id in
+                modelURL("ggml-\(id).bin", in: directory).map(isRegularFile) == true
+            }
     }
 
     func isInstalled(_ id: String) -> Bool {
-        let dir = VoiceController.modelsDir
-        if let entry = Self.model(id: id) {
-            return entry.isInstalled(in: dir)
+        if let entry = Self.model(id: id) { return entry.isInstalled(in: VoiceController.modelsDir) }
+        return Self.candidates(for: id).contains(where: Self.isRegularFile)
+    }
+
+    /// v4's bilingual encoder does not expose a language vector. Multilingual v2 does.
+    static func languageChoices(for id: String) -> [String] {
+        guard let model = model(id: id) else { return ["auto", "ru", "en"] }
+        if model.languages.count == 1 || (model.gigaAMFiles != nil && !id.hasPrefix("gigaam-multilingual-")) {
+            return ["auto"]
         }
-        return FileManager.default.fileExists(atPath: dir.appendingPathComponent("\(id).gguf").path)
-            || FileManager.default.fileExists(atPath: dir.appendingPathComponent("ggml-\(id).bin").path)
+        return ["auto"] + model.languages.filter { $0 != "auto" }
+    }
+
+    static func languageHint(_ preferred: String, for id: String) -> String {
+        languageChoices(for: id).contains(preferred) ? preferred : "auto"
     }
 
     // MARK: - Online Catalog Refresh (Explicit User Action Only)
@@ -576,7 +597,10 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
     }
 
     private func install(_ current: Transfer) {
-        let dest = VoiceController.modelsDir.appendingPathComponent(current.model.filename)
+        guard let dest = Self.modelURL(current.model.filename, in: VoiceController.modelsDir) else {
+            finish(current, ok: false)
+            return
+        }
         let source = current.model.gigaAMFiles == nil
             ? current.staging.appendingPathComponent(current.model.filename)
             : current.staging
@@ -632,11 +656,11 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
     }
 
     func delete(_ id: String, completion: @escaping (Bool) -> Void) {
-        let dir = VoiceController.modelsDir
-        var paths = [Self.resolvedModelPath(for: id)]
-        paths.append(dir.appendingPathComponent("\(id).gguf").path)
-        paths.append(dir.appendingPathComponent("ggml-\(id).bin").path)
-        let uniquePaths = Array(Set(paths))
+        let uniquePaths = Set(Self.candidates(for: id).map(\.path))
+        guard !uniquePaths.isEmpty else {
+            DispatchQueue.main.async { completion(false) }
+            return
+        }
         DispatchQueue.global(qos: .userInitiated).async {
             var ok = true
             for path in uniquePaths where FileManager.default.fileExists(atPath: path) {

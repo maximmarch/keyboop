@@ -1,6 +1,7 @@
 import AVFoundation
 import AppKit
 import CoreAudio
+import Darwin
 
 // ЗАПИСЬ ЗВОНКА НА MAC (задача 230, 04.09.2026). Захват и конвейер.
 //
@@ -213,6 +214,20 @@ final class MonoResampler {
 
 // MARK: - Рекордер
 
+/// Two app instances can share the calls directory. A process crash releases its lock.
+private final class CallDirectoryLease {
+    private let descriptor: Int32
+
+    init?(_ directory: URL) {
+        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { close(fd); return nil }
+        descriptor = fd
+    }
+
+    deinit { close(descriptor) }
+}
+
 final class CallRecorder {
     static let shared = CallRecorder()
 
@@ -238,8 +253,12 @@ final class CallRecorder {
     private var envelope = LiveEnvelope()
     private var pieces: [TranscriptAssembler.Piece] = []     // только на очереди transcribing
     private var chunksDone = 0
+    private var recognitionFailed = false  // transcribing
+    private var replayFromDisk = false     // processing
+    private let pendingChunkSlots = DispatchSemaphore(value: 2)
     private var session: CallSession?
     private var sessionDir: URL?
+    private var sessionLease: CallDirectoryLease?
     private var segmentFile: AVAudioFile?
     private var recordedFrames = 0
     private var watchTimer: Timer?
@@ -300,6 +319,8 @@ final class CallRecorder {
         } catch {
             kbLog("звонок: папка сессии не создалась (\(error))"); return
         }
+        guard let lease = CallDirectoryLease(dir) else { return }
+        sessionLease = lease
         session = s; sessionDir = dir; save(s)
         let pinned = AppSettings.shared.voiceMicUID
         micUID = pinned.isEmpty ? AudioDevices.systemDefaultInputUID() : pinned
@@ -309,15 +330,16 @@ final class CallRecorder {
         processing.sync { [self] in
             chunker = AudioChunker(); planner = SegmentPlanner(); envelope = LiveEnvelope()
             silence = SilenceWatch(startAt: now); watchdog = StreamWatchdog(startAt: now)
-            recordedFrames = 0; chunksDone = 0
+            recordedFrames = 0; replayFromDisk = false
         }
-        transcribing.async { [self] in pieces.removeAll() }
+        transcribing.async { [self] in pieces.removeAll(); chunksDone = 0; recognitionFailed = false }
         control.async { [self] in
             if let err = openCapture() {
                 DispatchQueue.main.async { self.captureFailed(err) }
                 return
             }
             DispatchQueue.main.async {
+                guard self.isRecording else { return }
                 self.startWatchdog()
                 VoiceIndicator.shared.showToast(L10n.t("call.started"))
                 kbLog("звонок: запись началась, микрофон \(self.micUID == nil ? "нет" : "есть"), частота \(Int(self.resampler?.inputRate ?? 0)) Гц")
@@ -363,8 +385,14 @@ final class CallRecorder {
         kbLog("звонок: захват не поднялся (\(error))")
         isRecording = false
         MenuBarController.shared?.setCallRecording(false)
-        if let dir = sessionDir { try? FileManager.default.removeItem(at: dir) }
-        session = nil; sessionDir = nil
+        if let dir = sessionDir {
+            if (try? FileManager.default.contentsOfDirectory(atPath: dir.path))?.allSatisfy({ $0 == "session.json" }) == true {
+                try? FileManager.default.removeItem(at: dir)
+            } else {
+                Self.offerRecovery(dir)
+            }
+        }
+        session = nil; sessionDir = nil; sessionLease = nil
         AppBanner.shared.show(title: L10n.t("call.noPermissionTitle"), body: L10n.t("call.noPermissionBody"),
                               actions: [AppBanner.Action(title: L10n.t("call.noPermissionOpen"), coral: true) {
                                   CallRecorder.openAudioCaptureSettings()
@@ -387,7 +415,7 @@ final class CallRecorder {
             capture = nil
             processing.async { [self] in
                 closeSegment()
-                if let last = chunker.flush() { transcribing.async { self.transcribe(last) } }
+                for chunk in chunker.flush() { schedule(chunk) }
                 if var s = session { s.state = .stopped; s.recordedSeconds = Double(recordedFrames) / Double(AudioImportPolicy.sampleRate); session = s; save(s) }
                 transcribing.async { self.finalize(reason) }
             }
@@ -446,8 +474,19 @@ final class CallRecorder {
             kbLog("запись: 7 минут тишины — останавливаю сам")
             DispatchQueue.main.async { self.stop(.silence) }
         }
-        for chunk in chunker.feed(s16) {
-            transcribing.async { [self] in transcribe(chunk) }
+        for chunk in chunker.feed(s16) { schedule(chunk) }
+    }
+
+    /// Never block the audio queue. Slower-than-real-time inference can catch up from the AAC spool.
+    private func schedule(_ chunk: AudioChunk) {
+        guard !replayFromDisk else { return }
+        guard pendingChunkSlots.wait(timeout: .now()) == .success else {
+            replayFromDisk = true
+            return
+        }
+        transcribing.async { [self] in
+            defer { pendingChunkSlots.signal() }
+            transcribe(chunk)
         }
     }
 
@@ -457,7 +496,7 @@ final class CallRecorder {
             let name = String(format: "seg-%04d.m4a", (session?.segments.count ?? 0) + 1)
             let url = dir.appendingPathComponent(name)
             segmentFile = try? AVAudioFile(forWriting: url, settings: VoiceClips.encoderSettings)
-            if segmentFile == nil { kbLog("звонок: сегмент не открылся, звук этого куска не сохранится"); return }
+            if segmentFile == nil { noteMissingAudio(); return }
             if var s = session { s.segments.append(name); session = s; save(s) }
         }
         if let file = segmentFile,
@@ -466,9 +505,17 @@ final class CallRecorder {
            let dst = buf.floatChannelData?[0] {
             buf.frameLength = AVAudioFrameCount(s16.count)
             s16.withUnsafeBufferPointer { dst.update(from: $0.baseAddress!, count: s16.count) }
-            if (try? file.write(from: buf)) == nil { kbLog("звонок: запись сегмента оборвалась") ; segmentFile = nil }
-        }
+            if (try? file.write(from: buf)) == nil { noteMissingAudio(); segmentFile = nil }
+        } else { noteMissingAudio() }
         if planner.add(frames: s16.count) { closeSegment() }
+    }
+
+    private func noteMissingAudio() {
+        guard var s = session, s.audioIncomplete != true else { return }
+        s.audioIncomplete = true
+        session = s
+        save(s)
+        kbLog("звонок: часть звука не записана")
     }
 
     /// AVAudioFile дописывает заголовок в deinit: закрыть значит отпустить объект.
@@ -478,6 +525,7 @@ final class CallRecorder {
 
     private func transcribe(_ chunk: AudioChunk) {
         guard let raw = Self.transcribeSync(chunk.samples, timeout: chunkTimeout) else {
+            recognitionFailed = true
             kbLog("звонок: кусок \(chunksDone + 1) не расшифрован (движок молчит)"); return
         }
         let text = VoiceDictionary.shared.apply(WhisperGhosts.clean(raw).trimmingCharacters(in: .whitespacesAndNewlines))
@@ -489,8 +537,9 @@ final class CallRecorder {
     private static func transcribeSync(_ samples: [Float], timeout: TimeInterval) -> String? {
         let done = DispatchSemaphore(value: 0)
         var result: String? = nil
-        Task { result = await VoiceController.shared.transcribeImported(samples); done.signal() }
-        return done.wait(timeout: .now() + timeout) == .timedOut ? nil : result
+        let task = Task { result = await VoiceController.shared.transcribeImported(samples); done.signal() }
+        if done.wait(timeout: .now() + timeout) == .timedOut { task.cancel(); return nil }
+        return result
     }
 
     private func finalize(_ reason: StopReason) {
@@ -500,19 +549,34 @@ final class CallRecorder {
         let segmentsCount = s?.segments.count ?? 0
         let seconds = Double(recordedFrames) / Double(AudioImportPolicy.sampleRate)
         let wave = envelope.finish()
-        var clip: (id: String, wave: [UInt8])? = nil
-        if !text.isEmpty, AppSettings.shared.voiceSaveAudio, let dir, let s {
-            if let data = Self.mergeSegments(in: dir, names: s.segments) { clip = VoiceClips.saveEncoded(data, wave: wave) }
+        let needsReplay = recognitionFailed || replayFromDisk
+        let wantsAudio = AppSettings.shared.voiceSaveAudio
+        var clip: (id: String, wave: [UInt8])?
+        if !needsReplay, wantsAudio, let dir, let s, s.audioIncomplete != true {
+            if let data = Self.mergeSegments(in: dir, names: s.segments, minimumFrames: Int64(recordedFrames)) { clip = VoiceClips.saveEncoded(data, wave: wave) }
         }
         DispatchQueue.main.async { [self] in
             func finish(removeSession: Bool) {
-                if removeSession, let dir { try? FileManager.default.removeItem(at: dir) }
-                session = nil; sessionDir = nil; stopping = false
-                // Модели звонок больше не нужен. Зовём ПОСЛЕ снятия `stopping`: выгрузка после
-                // диктовки (настройка) смотрит на `isBusy` и иначе пропустила бы этот раз.
+                if removeSession, let dir { Self.removeCommittedSession(dir, session: s) }
+                session = nil; sessionDir = nil; sessionLease = nil; stopping = false
                 VoiceController.shared.importFinished()
             }
-            guard !text.isEmpty, let s else {
+            if needsReplay, let dir, let s, s.audioIncomplete == true, !text.isEmpty {
+                let title = String(format: L10n.t("call.partialSource"), s.app)
+                VoiceHistory.shared.addImported(text, fileName: title, audio: nil, wave: nil, kind: .call, sessionID: s.id) { result in
+                    finish(removeSession: false)
+                    if result != .saved { VoiceHistory.reportFailure(result) }
+                    Self.offerRecovery(dir)
+                }
+                return
+            }
+            if needsReplay, let dir {
+                // Re-read the entire spool once. Further attempts require a user action.
+                finish(removeSession: false)
+                Self.enqueueRecovery(dir)
+                return
+            }
+            if text.isEmpty {
                 // ⚠️ ПУСТАЯ ЗАПИСЬ БЫВАЕТ ДВУХ РОДОВ, И ЧЕЛОВЕКУ ВАЖНО ЗНАТЬ, КАКОГО (13.09.2026).
                 // «Речи не нашлось» честно только если звук ШЁЛ, а речи в нём не было. Если же от
                 // системного звука не пришло ни одного ненулевого кадра, а от микрофона пришли, то
@@ -538,41 +602,76 @@ final class CallRecorder {
                 } else {
                     VoiceIndicator.shared.showToast(L10n.t("call.empty"))
                 }
-                finish(removeSession: true)
+            }
+            guard let s, !text.isEmpty || clip != nil else {
+                let retain = s?.audioIncomplete == true || (wantsAudio && segmentsCount > 0)
+                finish(removeSession: !retain)
+                if retain, let dir { Self.offerRecovery(dir) }
                 return
             }
             VoiceHistory.shared.addImported(text, fileName: CallSession.title(app: s.app, recovered: false),
-                                            audio: clip?.id, wave: clip?.wave, kind: .call) { result in
-                finish(removeSession: result == .saved)
-                guard result == .saved else { VoiceHistory.reportFailure(result); return }
-                VoiceIndicator.shared.showToast(L10n.t(reason == .stalled ? "call.savedAfterStall" : "call.saved"))
+                                            audio: clip?.id, wave: clip?.wave, kind: .call, sessionID: s.id) { result in
+                let complete = result == .saved && (!wantsAudio || clip != nil)
+                finish(removeSession: complete)
+                guard complete else {
+                    if result != .saved { VoiceHistory.reportFailure(result) }
+                    if let dir { Self.offerRecovery(dir) }
+                    return
+                }
+                if !text.isEmpty {
+                    VoiceIndicator.shared.showToast(L10n.t(reason == .stalled ? "call.savedAfterStall" : "call.saved"))
+                }
             }
         }
     }
 
     /// Сегменты → один AAC того же формата для клипа карточки. Потоково, по 32k кадров.
-    static func mergeSegments(in dir: URL, names: [String]) -> Data? {
-        guard !names.isEmpty else { return nil }
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("kb-call-\(UUID().uuidString).m4a")
+    static func mergeSegments(in dir: URL, names: [String], minimumFrames: Int64 = 0) -> Data? {
+        let tmp = dir.appendingPathComponent(".merge-\(UUID().uuidString).m4a")
         defer { try? FileManager.default.removeItem(at: tmp) }
         do {
-            do {
-                let out = try AVAudioFile(forWriting: tmp, settings: VoiceClips.encoderSettings)
-                for name in names {
-                    guard let file = try? AVAudioFile(forReading: dir.appendingPathComponent(name)) else { continue }
-                    let fmt = file.processingFormat
-                    while file.framePosition < file.length {
-                        guard let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 32_768) else { break }
-                        try file.read(into: buf)
-                        if buf.frameLength == 0 { break }
-                        try out.write(from: buf)
-                    }
+            try mergeSegments(in: dir, names: names, to: tmp, minimumFrames: minimumFrames)
+            return try Data(contentsOf: tmp)
+        } catch {
+            kbLog("звонок: склейка сегментов не удалась")
+            return nil
+        }
+    }
+
+    /// Fail the whole merge on a missing or unreadable segment. A partial container cannot
+    /// confirm that the original recording is safely stored.
+    static func mergeSegments(in dir: URL, names: [String], to output: URL, minimumFrames: Int64 = 0) throws {
+        let fm = FileManager.default
+        let segments = try fm.contentsOfDirectory(atPath: dir.path).filter {
+            $0.hasPrefix("seg-") && $0.hasSuffix(".m4a")
+        }
+        guard !names.isEmpty, names.count == segments.count, Set(names) == Set(segments) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        var frames: Int64 = 0
+        do {
+            let out = try AVAudioFile(forWriting: output, settings: VoiceClips.encoderSettings)
+            for name in names {
+                let url = dir.appendingPathComponent(name)
+                guard try fm.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType == .typeRegular else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                let file = try AVAudioFile(forReading: url)
+                guard file.length > 0,
+                      let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 32_768) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                while file.framePosition < file.length {
+                    try file.read(into: buffer)
+                    guard buffer.frameLength > 0 else { throw CocoaError(.fileReadCorruptFile) }
+                    try out.write(from: buffer)
+                    frames += Int64(buffer.frameLength)
                 }
             }
-        } catch {
-            kbLog("звонок: склейка сегментов не удалась (\(error))"); return nil
         }
-        return try? Data(contentsOf: tmp)
+        guard frames >= minimumFrames, AudioImporter.hasCompleteAudio(at: output, frames: frames) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
     }
 
     // MARK: тишина и сторож (главный поток)
@@ -594,7 +693,7 @@ final class CallRecorder {
         let t = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in self?.watchTick() }
         RunLoop.main.add(t, forMode: .common)
         watchTimer = t
-        NotificationCenter.default.removeObserver(self, name: NSWorkspace.didWakeNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.removeObserver(self, name: NSWorkspace.didWakeNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(wokeUp),
                                                           name: NSWorkspace.didWakeNotification, object: nil)
     }
@@ -626,7 +725,7 @@ final class CallRecorder {
     // MARK: сессия на диске
 
     private func save(_ s: CallSession) {
-        guard let dir = sessionDir ?? Optional(Self.callsDir.appendingPathComponent(s.id, isDirectory: true)) else { return }
+        let dir = sessionDir ?? Self.callsDir.appendingPathComponent(s.id, isDirectory: true)
         if let data = try? JSONEncoder().encode(s) {
             try? data.write(to: dir.appendingPathComponent("session.json"), options: [.atomic])
         }
@@ -635,73 +734,113 @@ final class CallRecorder {
     // MARK: восстановление после крэша или выключения
 
     private static var recoveryQueue: [URL] = []
-    private static var recoveryObserver: NSObjectProtocol?
+    private static var activeRecovery: URL?
+    private static var recoveryLease: CallDirectoryLease?
+    private static var pendingManualRecovery: [URL] = []
 
-    /// На старте приложения: незавершённые сессии добираются через импорт файла, по одной.
-    static func recoverUnfinishedSessions() {
-        let fm = FileManager.default
-        guard let dirs = try? fm.contentsOfDirectory(at: callsDir, includingPropertiesForKeys: nil) else { return }
-        var pending: [URL] = []
-        for dir in dirs {
-            let json = dir.appendingPathComponent("session.json")
-            guard let data = try? Data(contentsOf: json), let s = try? JSONDecoder().decode(CallSession.self, from: data) else {
-                try? fm.removeItem(at: dir); continue
+    private static func removeCommittedSession(_ dir: URL, session: CallSession?) {
+        // If cleanup fails, the next launch can retry it without duplicating the history record.
+        if var session {
+            session.state = .done
+            if let data = try? JSONEncoder().encode(session) {
+                try? data.write(to: dir.appendingPathComponent("session.json"), options: .atomic)
             }
-            if s.needsRecovery { pending.append(dir) } else { try? fm.removeItem(at: dir) }
         }
-        guard !pending.isEmpty else { return }
-        kbLog("звонок: незавершённых сессий \(pending.count), добираю")
-        recoveryQueue = pending
-        recoverNext()
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    private static func offerRecovery(_ dir: URL, remaining: Double? = nil) {
+        let marker = dir.appendingPathComponent(".retry-manually")
+        if !FileManager.default.fileExists(atPath: marker.path) { try? Data().write(to: marker, options: .atomic) }
+        if !pendingManualRecovery.contains(dir) { pendingManualRecovery.append(dir) }
+        var body = L10n.t("call.retryBody")
+        if let remaining {
+            body += " " + String(format: L10n.t("hist.unprocessedAudio"), ImportProgressFormat.clock(remaining))
+        }
+        AppBanner.shared.show(title: L10n.t("call.retryTitle"), body: body, actions: [
+            AppBanner.Action(title: L10n.t("call.retry"), coral: true) {
+                let requested = pendingManualRecovery
+                pendingManualRecovery.removeAll()
+                for directory in requested { enqueueRecovery(directory) }
+            },
+            AppBanner.Action(title: L10n.t("call.reveal"), coral: false) {
+                NSWorkspace.shared.activateFileViewerSelecting(pendingManualRecovery)
+            }
+        ], autoDismiss: 30)
+    }
+
+    static func recoverUnfinishedSessions(in root: URL? = nil) {
+        let fm = FileManager.default
+        guard let dirs = try? fm.contentsOfDirectory(at: root ?? callsDir, includingPropertiesForKeys: nil) else { return }
+        for dir in dirs where UUID(uuidString: dir.lastPathComponent) != nil {
+            guard (try? fm.attributesOfItem(atPath: dir.path)[.type]) as? FileAttributeType == .typeDirectory else { continue }
+            if fm.fileExists(atPath: dir.appendingPathComponent(".retry-manually").path) {
+                offerRecovery(dir)
+            } else {
+                enqueueRecovery(dir)
+            }
+        }
+    }
+
+    private static func enqueueRecovery(_ dir: URL) {
+        guard activeRecovery != dir, !recoveryQueue.contains(dir) else { return }
+        recoveryQueue.append(dir)
+        if activeRecovery == nil { recoverNext() }
     }
 
     private static func recoverNext() {
-        guard !recoveryQueue.isEmpty else { return }
+        guard activeRecovery == nil, !recoveryQueue.isEmpty else { return }
         let dir = recoveryQueue.removeFirst()
+        guard let lease = CallDirectoryLease(dir) else {
+            DispatchQueue.main.async { recoverNext() }
+            return
+        }
+        recoveryLease = lease
+        activeRecovery = dir
+        let tmp = dir.appendingPathComponent(".recovery.m4a")
+        func finish(_ removeSession: Bool, _ session: CallSession? = nil, remaining: Double? = nil) {
+            try? FileManager.default.removeItem(at: tmp)
+            if removeSession { removeCommittedSession(dir, session: session) }
+            activeRecovery = nil
+            if !removeSession { offerRecovery(dir, remaining: remaining) }
+            recoveryLease = nil
+            DispatchQueue.main.async { recoverNext() }
+        }
         guard let data = try? Data(contentsOf: dir.appendingPathComponent("session.json")),
-              let s = try? JSONDecoder().decode(CallSession.self, from: data) else { recoverNext(); return }
+              let s = try? JSONDecoder().decode(CallSession.self, from: data),
+              s.id == dir.lastPathComponent else { finish(false); return }
+        if s.state == .done { finish(true, s); return }
+        guard s.needsRecovery else {
+            // Only an empty directory with an intact manifest represents an empty session.
+            let files = try? FileManager.default.contentsOfDirectory(atPath: dir.path)
+            finish(files?.allSatisfy { ["session.json", ".retry-manually"].contains($0) } == true, s)
+            return
+        }
         DispatchQueue.global(qos: .userInitiated).async {
-            guard let merged = mergeSegments(in: dir, names: s.segments) else {
-                try? FileManager.default.removeItem(at: dir)
-                DispatchQueue.main.async { recoverNext() }
-                return
-            }
-            let name = CallSession.title(app: s.app, recovered: true).replacingOccurrences(of: "/", with: "-") + ".m4a"
-            let url = dir.appendingPathComponent(name)
-            do { try merged.write(to: url, options: [.atomic]) } catch {
-                try? FileManager.default.removeItem(at: dir)
-                DispatchQueue.main.async { recoverNext() }
-                return
-            }
-            // Склейка из незакрытых сегментов даёт пустой контейнер: такую сессию не крутим при
-            // каждом запуске с тостом, а честно удаляем (первая тестовая запись 04.09).
-            guard let probe = try? AVAudioFile(forReading: url), probe.fileFormat.sampleRate > 0,
-                  Double(probe.length) / probe.fileFormat.sampleRate >= 1.0 else {
-                kbLog("звонок: сегменты сессии не читаются (файлы без заголовка), сессия удалена")
-                try? FileManager.default.removeItem(at: dir)
-                DispatchQueue.main.async { recoverNext() }
+            do {
+                if FileManager.default.fileExists(atPath: tmp.path) { try FileManager.default.removeItem(at: tmp) }
+                let duration = s.recordedSeconds * Double(AudioImportPolicy.sampleRate)
+                guard duration.isFinite, duration >= 0, duration < Double(Int64.max) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                let minimum = s.audioIncomplete == true ? 0 : Int64(duration.rounded())
+                try mergeSegments(in: dir, names: s.segments, to: tmp, minimumFrames: minimum)
+            } catch {
+                DispatchQueue.main.async { finish(false) }
                 return
             }
             DispatchQueue.main.async {
-                recoveryObserver.map { NotificationCenter.default.removeObserver($0) }
-                recoveryObserver = NotificationCenter.default.addObserver(forName: .keyboopAudioImportFinished, object: nil, queue: .main) { n in
-                    recoveryObserver.map { NotificationCenter.default.removeObserver($0) }
-                    recoveryObserver = nil
-                    // Папку сессии убираем только когда текст реально лёг в историю: без модели или
-                    // при отказе движка сегменты остаются до следующего запуска.
-                    switch n.object as? AudioImporter.Outcome {
-                    case .done, .partial, .empty: try? FileManager.default.removeItem(at: dir)
-                    default: kbLog("звонок: восстановление не удалось, сегменты оставлены до следующего запуска")
-                    }
-                    recoverNext()
-                }
                 VoiceIndicator.shared.showToast(L10n.t("call.recovering"))
-                if !AudioImporter.shared.start(url: url) {
-                    recoveryObserver.map { NotificationCenter.default.removeObserver($0) }
-                    recoveryObserver = nil
-                    recoveryQueue.removeAll()   // импорт занят: доберём в следующий запуск
-                    kbLog("звонок: импорт занят, восстановление отложено")
+                let started = AudioImporter.shared.start(url: tmp, recoveredCall: s) { outcome in
+                    if case .done = outcome, s.audioIncomplete != true {
+                        finish(true, s)
+                    } else if case let .recoveryPartial(processed, total) = outcome {
+                        finish(false, remaining: total - processed)
+                    } else {
+                        finish(false)
+                    }
                 }
+                if !started { finish(false) }
             }
         }
     }

@@ -8,41 +8,22 @@ Keyboop распространяется под лицензией MIT ([LICENSE
 
 ## 1. Sparkle — инфраструктура обновлений
 
-Фреймворк <https://sparkle-project.org>, лицензия MIT. Лежит в бандле:
-`Keyboop.app/Contents/Frameworks/Sparkle.framework`, бинарный артефакт —
-`vendor/sparkle`.
+В установленном приложении этот документ находится в `Contents/Resources`. Все пути `Licenses/…` ниже приводятся относительно этой папки. Полный текст лицензии Keyboop находится в соседнем файле `LICENSE`.
 
-```
-Copyright (c) 2006-2013 Andy Matuschak
-Copyright (c) 2009-2013 Elgato Systems GmbH
-Copyright (c) 2011-2014 Kornel Lesiński
-… (полный текст: vendor/sparkle/LICENSE)
-```
-
-В форке апстримный `SUFeedURL` по умолчанию не задан (`build-app.sh` включает
-его только при явной передаче `KEYBOOP_FEED_URL` в релизном режиме).
+Полный текст для встроенного фреймворка Sparkle находится в `Licenses/Sparkle/LICENSE`. Он содержит условия использования Sparkle и перечисленных в нём компонентов. Версия из метаданных фреймворка записана в `Licenses/Versions.txt`. Проект — <https://sparkle-project.org>.
 
 ## 2. transcribe.cpp — движок распознавания речи
 
-<https://github.com/handy-computer/transcribe.cpp>, лицензия MIT, исходники —
-`vendor/transcribe.cpp`. Линкуется статически (`libtranscribe.a`).
+Keyboop статически линкует [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp). Версия библиотеки из заголовков сборки указана в `Licenses/Versions.txt`.
 
-```
-MIT License
-Copyright (c) 2026 The transcribe.cpp authors
-… (полный текст: vendor/transcribe.cpp/LICENSE)
-```
-
-В составе `transcribe.cpp` статически используются компоненты под MIT:
-- **ggml** (тензорный бэкенд, CPU / Metal GPU) — `vendor/transcribe.cpp/ggml/LICENSE`
-  (`Copyright (c) 2023-2026 The ggml authors`).
-- **Silero VAD** (сегментация речи в `src/transcribe-vad.cpp`) —
-  `vendor/transcribe.cpp/src/third_party/silero_vad/LICENSE`
-  (`Copyright (c) 2020-present Silero Team`).
-- **miniz** (сжатие/распаковка для эвристик Whisper) —
-  `vendor/transcribe.cpp/src/third_party/miniz/LICENSE`.
-
-Подробности см. в `vendor/transcribe.cpp/THIRD-PARTY-LICENSES.md`.
+| Компонент в приложении | Версия или источник версии | Полный текст в приложении |
+|---|---|---|
+| transcribe.cpp | `Licenses/Versions.txt` | `Licenses/transcribe.cpp/LICENSE`, `Licenses/transcribe.cpp/THIRD-PARTY-LICENSES.md` |
+| ggml, вычисления CPU и Metal | Ревизия и патчи в `Licenses/ggml/UPSTREAM` | `Licenses/ggml/LICENSE` |
+| Silero VAD, сегментация | Ревизия в `Licenses/silero_vad/UPSTREAM` | `Licenses/silero_vad/LICENSE` |
+| miniz, сжатие | Ревизия в `Licenses/miniz/UPSTREAM` | `Licenses/miniz/LICENSE` |
+| ONNX Runtime, SAGE и GigaAM | 1.22.1 (Microsoft, исходная ревизия `89746dc1`) | `Licenses/onnxruntime/LICENSE`, `Licenses/onnxruntime/ThirdPartyNotices.txt` |
+| llama.cpp, сервер генерации | b11490, либо закреплённый вариант Ollama для автономной разработки | `Licenses/llama.cpp/LICENSE` или `Licenses/llama.cpp/LLAMA_CPP_LICENSE` и дополнительные notices из того же пакета |
 
 ## 3. Каталог и веса моделей распознавания речи (скачиваются пользователем)
 
@@ -68,34 +49,11 @@ Copyright (c) 2026 The transcribe.cpp authors
 
 ## 4. Языковые данные (триграммы и словари RU/EN)
 
-Файлы `Sources/Keyboop/Resources/trigrams_ru.json`, `trigrams_en.json`,
-`words_ru.json`, `words_en.json` взяты из проекта **keyswitcher**
-(<https://github.com/graninilya/keyswitcher>), лицензия MIT.
-
-```
-MIT License
-
-Copyright (c) 2026 Ilya Granin
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND...
-```
+Файлы `trigrams_ru.json`, `trigrams_en.json`, `words_ru.json` и `words_en.json` происходят из проекта [keyswitcher](https://github.com/graninilya/keyswitcher). Автор — Ilya Granin, 2026. Полный текст MIT находится в `Licenses/keyswitcher/LICENSE`.
 
 ## 5. Системные фреймворки Apple
 
-`AppKit`, `Carbon` (Text Input Services), `CoreGraphics`, `IOKit`, `AVFoundation`,
-`CoreAudio`, `AudioToolbox`, `Metal`, `MetalKit`, `Accelerate`, `SwiftUI`,
-`Translation` и `FoundationModels` (weak-linked для Apple Intelligence на macOS 26+)
-— системные компоненты macOS.
+Комплект macOS предоставляет AppKit, ApplicationServices, Carbon, CoreFoundation, CoreGraphics, CoreImage, CoreServices, Foundation, IOKit, QuartzCore, ServiceManagement и SwiftUI. Голосовые и языковые функции используют Accelerate, AVFAudio, AVFoundation, AudioToolbox, CoreAudio, CoreMedia, CoreML, Metal, MetalKit, NaturalLanguage, ScreenCaptureKit, Vision и FoundationModels (при наличии). Для ключей, проверки доступа и шифрования используются Security, LocalAuthentication и CryptoKit. Эти системные компоненты загружаются из macOS.
 
 ## Словари предиктивного ввода
 
@@ -142,9 +100,12 @@ FrequencyWords из базового ресурса. Производный JSON
   `small_en.msgpack.gz` из [снимка 912caf6](https://github.com/rspeer/wordfreq/tree/912caf64b657478d1dff1138efdc078947d54bb1/wordfreq/data).
   Уведомление о данных и исходные условия приведены в
   [wordfreq NOTICE](https://github.com/rspeer/wordfreq/blob/912caf64b657478d1dff1138efdc078947d54bb1/NOTICE.md).
+  Полный исходный NOTICE включён в `Licenses/wordfreq/NOTICE.md`.
   Среди источников Google Books Ngram Viewer, Leeds Internet Corpus (Centre for
   Translation Studies, University of Leeds), Wikipedia, ParaCrawl, OpenSubtitles
   через OPUS и свободно доступные списки частот SUBTLEX, Marc Brysbaert и соавторы.
+
+В `Licenses/CreativeCommons/` вложены полные тексты CC BY-SA 4.0 для производных частотных словарей, CC BY-SA 3.0 для исходных данных OpenCorpora, CC BY 4.0 для Leipzig, CC BY 2.0 France и CC0 для исходных предложений Tatoeba. Версии и авторы отдельных словарей указаны выше. Источники текстов лицензий — [SPDX License List v3.26.0](https://github.com/spdx/license-list-data/tree/v3.26.0/text) и [Creative Commons, французский юридический текст](https://github.com/creativecommons/cc-legal-tools-data/blob/main/legacy/legalcode/by_2.0_fr.html).
 
 Экспериментальные источники ниже загружаются отдельно для стенда сравнения.
 

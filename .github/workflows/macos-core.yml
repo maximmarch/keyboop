@@ -3,6 +3,7 @@ name: macOS core tests
 on:
   push:
     branches: [main]
+    tags: ['**']
   pull_request:
   workflow_dispatch:
 
@@ -11,22 +12,33 @@ permissions:
 
 jobs:
   core:
-    runs-on: macos-latest
-    timeout-minutes: 10
+    runs-on: macos-26
+    timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
-      - name: Swift source syntax
-        run: xcrun swiftc -frontend -parse Sources/Keyboop/*.swift
-      - name: Build destination safety
-        run: ./script/test-build-destination.sh
-      - name: Voice history transaction
-        run: ./script/test-voice-history.sh
-      - name: Local dictation proofreading
-        run: ./Tests/SageRuntime/run.sh
-      - name: Clipboard export and tracked input
-        run: ./script/test-clipboard-transfer.sh
-      - name: Verify retired feature dependencies
-        run: |
-          if git grep -n -E 'ClipboardWatcher|PasteQueueSystem|PlainPaste\.paste|TranslationEngine|convertSelection\(' -- 'Sources/Keyboop/*.swift'; then
-            exit 1
-          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run keyboard, dictation, prediction and installer regressions
+        run: ./script/ci-core.sh
+      - name: Exercise the prediction pipeline with a loopback model server
+        run: python3 Tests/PredictionEval/pipeline_test.py
+
+  bundle:
+    name: Build and verify arm64 app
+    needs: core
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Prepare pinned arm64 dependencies
+        run: bash script/prepare-build-deps.sh
+      - name: Compile, link and sign the development bundle
+        env:
+          KEYBOOP_BUILD_APP: build/ci/Keyboop.app
+          KEYBOOP_SIGN_ID: '-'
+        run: bash build-app.sh
+      - name: Verify bundle contents, Mach-O slices and signatures
+        run: ./script/check-app-bundle.sh build/ci/Keyboop.app arm64
+      - name: Check damaged and incomplete bundles
+        run: ./script/test-check-app-bundle.sh build/ci/Keyboop.app
+      - name: Exercise the packaged SAGE executable
+        run: ./Tests/SageNative/run.sh build/ci/Keyboop.app/Contents/Helpers/sage/KeyboopSage

@@ -125,3 +125,31 @@ precondition(SageCorrectionText.validatedDictation("Я не знал, что т�
 precondition(SageCorrectionText.validatedDictation("отправь 50 писем.", for: "отправь 5 писем") == nil)
 precondition(SageCorrectionText.validatedDictation("отправь в ChatGPT.", for: "отправь в Codex") == nil)
 print("SAGE dictation: bounded fragments, local edits and protected identifiers passed")
+
+for (original, changed) in [
+    ("Температура была −15 градусов.", "Температура была 15 градусов."),
+    ("Ставка составила 12%.", "Ставка составила 12."),
+    ("Планируем заплатить 120 ₽.", "Планируем заплатить 120 €."),
+    ("Расстояние около 15 км.", "Расстояние около 15 м."),
+    ("Держать при −1,5 °С.", "Держать при +1,5 °С."),
+    ("Ждём примерно 10–15 дней.", "Ждём примерно 10 15 дней."),
+    ("Мощность была 4 МВт.", "Мощность была 4 мВт."),
+    ("Ожидаем минус 15 градусов.", "Ожидаем 15 градусов."),
+    ("Площадь составляет 15 м².", "Площадь составляет 15 м³."),
+    ("Сумма около 5 млн рублей.", "Сумма около 5 млн евро."),
+    ("Заказ пока не оплачен.", "Заказ пока оплачен."),
+    ("Заказ уже оплачен.", "Заказ уже не оплачен."),
+    ("Вход пока недоступен.", "Вход пока доступен."),
+    ("Я не говорил про заказ.", "Я говорил не про заказ.")
+] {
+    precondition(SageCorrectionText.typingEdit(from: original, to: changed) == nil, original)
+    precondition(SageCorrectionText.validatedDictation(changed, for: original) == nil, original)
+}
+for (original, corrected) in [
+    ("Я не знал что ты придешь", "Я не знал, что ты придёшь."),
+    ("Скидка 12% спасибо", "Скидка 12 %, спасибо."),
+    ("Сумма 20 ₽ верна", "Сумма 20 ₽ верна.")
+] {
+    precondition(SageCorrectionText.typingEdit(from: original, to: corrected) != nil, original)
+    precondition(SageCorrectionText.validatedDictation(corrected, for: original) == corrected, original)
+}

@@ -115,7 +115,7 @@ enum Permissions {
     /// Диагностический лог (~/Library/Logs/Keyboop.log) — открыть для отлова багов.
     /// Лог локальный, без сети и без текста распознавания (только поток/метаданные).
     static func openDiagnosticLog() {
-        let path = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Logs/Keyboop.log")
+        let path = kbLogPath
         if FileManager.default.fileExists(atPath: path) {
             NSWorkspace.shared.open(URL(fileURLWithPath: path))   // откроется в Console
         } else {

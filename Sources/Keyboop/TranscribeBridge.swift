@@ -174,13 +174,12 @@ final class TranscribeBridge {
     }
 
     /// Транскрибировать 16 kHz mono Float32 PCM. `language`: "ru" / "en" / "auto".
-    func transcribe(samples: [Float], language: String) -> String {
+    func transcribe(samples: [Float], language: String) -> String? {
         if let gigaAM {
-            clearAbort()
-            return gigaAM.transcribe(samples: samples, language: language) ?? ""
+            return gigaAM.transcribe(samples: samples, language: language)
         }
-        guard let session, !samples.isEmpty else { return "" }
-        clearAbort()
+        guard !samples.isEmpty else { return "" }
+        guard let session, !abortState.get() else { return nil }
 
         // Для семейств с жёстким контекстным потолком (Qwen3-ASR, Canary и т.д.) нарезаем
         // длинный клип безопасными кусками, чтобы не упереться в TRANSCRIBE_ERR_INPUT_TOO_LONG.
@@ -271,7 +270,8 @@ final class TranscribeBridge {
             return ("", false)
         }
         guard update.result_changed else { return ("", false) }
-        return (readStreamText(session: session), true)
+        guard let text = readStreamText(session: session) else { return ("", false) }
+        return (text, true)
     }
 
     func finalizeStream() -> String? {
@@ -284,12 +284,12 @@ final class TranscribeBridge {
         var update = transcribe_stream_update()
         transcribe_stream_update_init(&update)
         let status = transcribe_stream_finalize(session, &update)
-        let acceptable = (status == TRANSCRIBE_OK || status == TRANSCRIBE_ERR_OUTPUT_TRUNCATED || status == TRANSCRIBE_ERR_OUTPUT_REPETITION)
-        guard acceptable else {
+        guard status == TRANSCRIBE_OK else {
             let statusStr = String(cString: transcribe_status_string(Int32(status.rawValue)))
             kbLog("transcribe stream: ошибка finalize status=\(statusStr)")
             return nil
         }
+        guard !transcribe_was_truncated(session), !transcribe_was_aborted(session) else { return nil }
         return readStreamText(session: session)
     }
 
@@ -301,7 +301,7 @@ final class TranscribeBridge {
         streamActive = false
     }
 
-    private func readStreamText(session: OpaquePointer) -> String {
+    private func readStreamText(session: OpaquePointer) -> String? {
         var textOut = transcribe_stream_text()
         transcribe_stream_text_init(&textOut)
         if transcribe_stream_get_text(session, &textOut) == TRANSCRIBE_OK, let full = textOut.full_text {
@@ -310,23 +310,21 @@ final class TranscribeBridge {
         if let cText = transcribe_full_text(session) {
             return String(cString: cText)
         }
-        return ""
+        return nil
     }
 
-    private func transcribeInChunks(samples: [Float], maxSamples: Int, language: String) -> String {
-        let overlap = 16_000 / 2   // 0.5 c перекрытия
-        let step = max(16_000, maxSamples - overlap)
+    private func transcribeInChunks(samples: [Float], maxSamples: Int, language: String) -> String? {
         var offset = 0
         var parts: [String] = []
         while offset < samples.count {
-            guard let activeSession = session else { break }
+            guard !abortState.get(), let activeSession = session else { return nil }
             let end = min(samples.count, offset + maxSamples)
             let slice = Array(samples[offset..<end])
-            let piece = runSingleChunk(samples: slice, language: language, allowCPUFallback: true, activeSession: activeSession)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let result = runSingleChunk(samples: slice, language: language, allowCPUFallback: true, activeSession: activeSession) else { return nil }
+            let piece = result.trimmingCharacters(in: .whitespacesAndNewlines)
             if !piece.isEmpty { parts.append(piece) }
             if end >= samples.count { break }
-            offset += step
+            offset = end
         }
         return parts.joined(separator: " ")
     }
@@ -342,7 +340,8 @@ final class TranscribeBridge {
         return nil
     }
 
-    private func runSingleChunk(samples: [Float], language: String, allowCPUFallback: Bool, activeSession: OpaquePointer) -> String {
+    private func runSingleChunk(samples: [Float], language: String, allowCPUFallback: Bool, activeSession: OpaquePointer) -> String? {
+        guard !abortState.get() else { return nil }
         let t0 = CFAbsoluteTimeGetCurrent()
         var runParams = transcribe_run_params()
         transcribe_run_params_init(&runParams)
@@ -388,17 +387,16 @@ final class TranscribeBridge {
             if load(forceCPU: true), let cpuSession = session {
                 return runSingleChunk(samples: samples, language: language, allowCPUFallback: false, activeSession: cpuSession)
             }
-            return ""
+            return nil
         }
 
-        let acceptable = (status == TRANSCRIBE_OK || status == TRANSCRIBE_ERR_OUTPUT_TRUNCATED || status == TRANSCRIBE_ERR_OUTPUT_REPETITION)
-        guard acceptable else {
+        guard status == TRANSCRIBE_OK else {
             let statusStr = String(cString: transcribe_status_string(Int32(status.rawValue)))
             kbLog("transcribe: ошибка запуска status=\(statusStr) arch=\(arch) samples=\(samples.count)")
-            return ""
+            return nil
         }
 
-        guard let cText = transcribe_full_text(activeSession) else { return "" }
+        guard let cText = transcribe_full_text(activeSession) else { return nil }
         let rawOut = String(cString: cText)
         let detected = transcribe_detected_language(activeSession).map { String(cString: $0) } ?? ""
         let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
@@ -408,9 +406,9 @@ final class TranscribeBridge {
         if !prompt.isEmpty {
             let (stripped, cut) = WhisperPrompt.stripEcho(rawOut, prompt: prompt)
             if cut > 0 { kbLog("transcribe: срезано эхо initial_prompt (\(cut))") }
-            return stripped
+            return VoiceRecognitionOutput.validated(stripped, samples: samples[...])
         }
-        return rawOut
+        return VoiceRecognitionOutput.validated(rawOut, samples: samples[...])
     }
 
     private static var lastHintCount = -1

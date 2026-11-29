@@ -52,7 +52,7 @@ final class WordCompletion {
            WebsiteContextProvider.shared.blocksPrivateReplyContext(in: bid) { return nil }
         return ReplyMessageReader.read(host: host, editor: field.element, pid: field.pid, position: field.position,
                                 length: field.length, caret: field.bounds, allowOCR: allowOCR,
-                                allowPrivateBrowser: host == .browser && SiteRuleStore.shared.trackIncognito,
+                                allowPrivateBrowser: false,
                                 previous: previous, cancelled: { request.isCancelled || !AppSettings.shared.predictionReplyContextEnabled })
     }
 
@@ -442,14 +442,14 @@ final class WordCompletion {
             }
             let pid = app.processIdentifier
             let references = AppSettings.shared.predictionReferencePreferences
-            let replyHost = references.replyContext ? ReplyMessageReader.Host(bundleID: app.bundleIdentifier) : nil
+            let host = ReplyMessageReader.Host(bundleID: app.bundleIdentifier)
             let usePersonal = self.personalLearningEnabled
             let useSystemSpelling = AppSettings.shared.predictionSystemSpellingEnabled
             self.worker.async { [weak self] in
                 guard let self, !request.isCancelled else { return }
                 self.makeSuggestion(pid: pid, trigger: trigger, source: source, request: request,
                                     useLocalModel: useLocalModel, useInfill: useInfill, references: references,
-                                    replyHost: replyHost, usePersonal: usePersonal, useSystemSpelling: useSystemSpelling,
+                                    host: host, usePersonal: usePersonal, useSystemSpelling: useSystemSpelling,
                                     anchor: anchor, requireExactText: requireExactText, preparedWord: preparedWord, baseline: issued) { [weak self] candidate, reason, origin in
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.request === request else { return }
@@ -565,19 +565,24 @@ final class WordCompletion {
 
     private func makeSuggestion(pid: pid_t, trigger: Trigger, source: String, request: WordCompletionRequest,
                                 useLocalModel: Bool, useInfill: Bool, references: PredictionReferenceIndex.Preferences,
-                                replyHost: ReplyMessageReader.Host?, usePersonal: Bool, useSystemSpelling: Bool,
+                                host: ReplyMessageReader.Host?, usePersonal: Bool, useSystemSpelling: Bool,
                                 anchor: Field?, requireExactText: Bool, preparedWord: String?, baseline: String,
                                 complete: @escaping (Suggestion?, String, Field?) -> Void) {
-        if trigger.isInfill {
-            makeInfillSuggestion(pid: pid, source: source, request: request, useLocalModel: useLocalModel) { complete($0, $1, nil) }
+        guard !request.isCancelled, !IsSecureEventInputEnabled(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+            complete(nil, "prediction.ineligible", nil)
             return
         }
-        if accessibilityRequestedPID != pid, replyHost == .browser || replyHost == .chatGPT || replyHost == .antigravity {
+        if accessibilityRequestedPID != pid, host == .browser || host == .chatGPT || host == .antigravity {
             // Electron activates the HTML accessibility tree on an assistive client's request.
             let app = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(app, 0.04)
             AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
             accessibilityRequestedPID = pid
+        }
+        if trigger.isInfill {
+            makeInfillSuggestion(pid: pid, source: source, request: request, useLocalModel: useLocalModel) { complete($0, $1, nil) }
+            return
         }
         var fieldReason = "prediction.field"
         guard let field = Self.readField(pid: pid, report: { fieldReason = $0 }),
@@ -596,6 +601,7 @@ final class WordCompletion {
             makeInfillSuggestion(pid: pid, source: source, request: request, useLocalModel: useLocalModel, finished: finished)
             return
         }
+        let replyHost = references.replyContext ? host : nil
         var replyContext: ReplyContext?
         func replySuffix(_ before: String, _ prefix: String) -> String? {
             guard let host = replyHost, AppSettings.shared.predictionReplyContextEnabled,
@@ -936,16 +942,14 @@ final class WordCompletion {
         let element = focused as! AXUIElement
         var actualPID: pid_t = 0
         guard AXUIElementGetPid(element, &actualPID) == .success else { return nil }
-        if actualPID != pid {
-            // WebKit can vend its focused text area from the WebContent process. Confirm that
-            // the frontmost browser itself reports precisely this remote editor before using it.
-            guard AppSettings.shared.predictionReplyContextEnabled,
-                  ReplyMessageReader.Host(bundleID: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier) == .browser
-            else { return nil }
+        guard WordCompletionRequest.acceptsFocus(owner: actualPID, foreground: pid,
+            isBrowser: ReplyMessageReader.Host(bundleID: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier) == .browser,
+            browserConfirms: {
             let app = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(app, 0.10)
-            guard let appFocus = attribute(app, kAXFocusedUIElementAttribute), CFEqual(appFocus, element) else { return nil }
-        }
+            guard let appFocus = attribute(app, kAXFocusedUIElementAttribute) else { return false }
+            return CFEqual(appFocus, element)
+        }) else { return nil }
         AXUIElementSetMessagingTimeout(element, 0.15)
         guard isEditableText(element) else { return nil }
         return snapshot(element: element, pid: pid, rightLimit: rightLimit, report: report)

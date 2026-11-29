@@ -35,7 +35,9 @@ final class AudioImporter {
 
     enum Outcome {
         case done(chars: Int)
-        case partial(chars: Int)   // отменили, но расшифрованная часть сохранена
+        case partial(chars: Int, processed: Double, total: Double)
+        case recoveryPartial(processed: Double, total: Double)
+        case audioNotSaved         // полный текст сохранён без запрошенного звука
         case cancelled             // отменили до первого куска
         case empty                 // речи не нашлось
         case unreadable            // файл не открылся или в нём нет звуковой дорожки
@@ -47,26 +49,38 @@ final class AudioImporter {
     private let lock = NSLock()
     private var running = false
     private var cancelRequested = false
-    private(set) var lastProgress: Progress?
+    private var progress: Progress?
+    var lastProgress: Progress? { lock.withLock { progress } }
+    private var completion: ((Outcome) -> Void)?
     /// Сколько ждём один кусок, прежде чем считать движок зависшим. Кусок ≤ 45 с, whisper на CPU
     /// думает над ним секунды; три минуты это уже не «медленно», а «застрял».
     private let chunkTimeout: TimeInterval = 180
 
-    private init() {}
+    struct Source {
+        let duration: Double
+        let nextSamples: () throws -> [Float]?
+        let cancel: () -> Void
+    }
+
+    typealias OpenSource = (URL, () -> Bool) throws -> Source
+    private let openSource: OpenSource
+
+    init(openSource: @escaping OpenSource = AudioImporter.openMedia) { self.openSource = openSource }
 
     var isRunning: Bool { lock.lock(); defer { lock.unlock() }; return running }
     private var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelRequested }
 
     /// Запустить импорт. false — импорт уже идёт (один за раз: движок и так общий).
     @discardableResult
-    func start(url: URL) -> Bool {
+    func start(url: URL, recoveredCall: CallSession? = nil, completion: ((Outcome) -> Void)? = nil) -> Bool {
         lock.lock()
         if running { lock.unlock(); return false }
         running = true; cancelRequested = false
+        self.completion = completion
+        let name = recoveredCall.map { CallSession.title(app: $0.app, recovered: true) } ?? url.lastPathComponent
+        progress = Progress(fileName: name, processed: 0, total: 0, remaining: nil)
         lock.unlock()
-        let name = url.lastPathComponent
-        lastProgress = Progress(fileName: name, processed: 0, total: 0, remaining: nil)
-        queue.async { [weak self] in self?.run(url: url, name: name) }
+        queue.async { [weak self] in self?.run(url: url, name: name, recoveredCall: recoveredCall) }
         return true
     }
 
@@ -77,25 +91,32 @@ final class AudioImporter {
 
     // MARK: - Конвейер
 
-    private func run(url: URL, name: String) {
-        let t0 = Date()
+    static func openMedia(_ url: URL, isCancelled: () -> Bool) throws -> Source {
         let asset = AVURLAsset(url: url)
         // Свойства грузим современным async API, а ждём синхронно: конвейер намеренно
         // последовательный, и своя очередь у него именно для этого.
         var tracks: [AVAssetTrack] = []
         var duration = CMTime.zero
         let loaded = DispatchSemaphore(value: 0)
-        Task {
+        let metadata = Task {
             tracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
             duration = (try? await asset.load(.duration)) ?? .zero
             loaded.signal()
         }
-        loaded.wait()
+        let deadline = DispatchTime.now() + 30
+        while loaded.wait(timeout: .now() + 0.1) == .timedOut {
+            if isCancelled() || DispatchTime.now() >= deadline {
+                metadata.cancel()
+                asset.cancelLoading()
+                throw CocoaError(.fileReadUnknown)
+            }
+        }
         let totalSeconds = CMTimeGetSeconds(duration)
-        guard let track = tracks.first, totalSeconds.isFinite, totalSeconds > 0.5,
+        guard let track = tracks.first, totalSeconds.isFinite, totalSeconds > 0,
+              totalSeconds < Double(Int.max) / Double(AudioImportPolicy.sampleRate),
               let reader = try? AVAssetReader(asset: asset) else {
             kbLog("импорт: файл не читается (дорожек: \(tracks.count))")
-            finish(.unreadable, tmp: nil); return
+            throw CocoaError(.fileReadCorruptFile)
         }
         let pcm: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
@@ -109,12 +130,56 @@ final class AudioImporter {
         // AudioMixOutput, а не TrackOutput: он честно сводит стерео в моно и пересчитывает частоту.
         let output = AVAssetReaderAudioMixOutput(audioTracks: [track], audioSettings: pcm)
         output.alwaysCopiesSampleData = false
-        guard reader.canAdd(output) else { finish(.unreadable, tmp: nil); return }
+        guard reader.canAdd(output) else { throw CocoaError(.fileReadCorruptFile) }
         reader.add(output)
-        guard reader.startReading() else {
+        let nextSamples: () throws -> [Float]?
+        if reader.startReading() {
+            nextSamples = {
+                guard let sb = output.copyNextSampleBuffer() else {
+                    if reader.status == .completed { return nil }
+                    throw reader.error ?? CocoaError(.fileReadCorruptFile)
+                }
+                guard let block = CMSampleBufferGetDataBuffer(sb) else { throw CocoaError(.fileReadCorruptFile) }
+                let length = CMBlockBufferGetDataLength(block)
+                guard length.isMultiple(of: MemoryLayout<Float>.size) else { throw CocoaError(.fileReadCorruptFile) }
+                if length == 0 { return [] }
+                var floats = [Float](repeating: 0, count: length / MemoryLayout<Float>.size)
+                let copied = floats.withUnsafeMutableBytes { raw in
+                    CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: raw.baseAddress!)
+                }
+                guard copied == noErr else { throw CocoaError(.fileReadCorruptFile) }
+                return floats
+            }
+        } else if let file = try? AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false),
+                  file.length > 0, file.processingFormat.channelCount == 1,
+                  file.processingFormat.sampleRate == Double(AudioImportPolicy.sampleRate),
+                  let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 16_384) {
+            // The offline conversion service can be unavailable. Our call segments and files
+            // already at 16 kHz mono only need linear reads, with no mixing or resampling.
+            let length = file.length
+            nextSamples = {
+                if file.framePosition == length { return nil }
+                try file.read(into: buffer)
+                guard buffer.frameLength > 0, let channel = buffer.floatChannelData?[0] else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                return Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
+            }
+        } else {
             kbLog("импорт: reader не стартовал (\(reader.error.map { "\($0)" } ?? "?"))")
-            finish(.unreadable, tmp: nil); return
+            throw reader.error ?? CocoaError(.fileReadUnknown)
         }
+        return Source(duration: totalSeconds, nextSamples: nextSamples, cancel: {
+            if reader.status == .reading { reader.cancelReading() }
+        })
+    }
+
+    private func run(url: URL, name: String, recoveredCall: CallSession?) {
+        let t0 = Date()
+        let source: Source
+        do { source = try openSource(url, { self.isCancelled }) }
+        catch { finish(isCancelled ? .cancelled : .unreadable, tmp: nil); return }
+        let totalSeconds = source.duration
         kbLog("импорт: старт, \(ImportProgressFormat.clock(totalSeconds)) аудио, .\(url.pathExtension.lowercased())")
 
         // Клип пишем по ходу, если человек хранит записи голоса. Иначе файла нет вовсе.
@@ -122,17 +187,18 @@ final class AudioImporter {
         var aac: AVAudioFile? = nil
         let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32,
                                       sampleRate: Double(AudioImportPolicy.sampleRate), channels: 1, interleaved: false)
-        if AppSettings.shared.voiceSaveAudio, let fmt = pcmFormat {
+        let saveAudio = AppSettings.shared.voiceSaveAudio
+        if saveAudio, pcmFormat != nil {
             let u = FileManager.default.temporaryDirectory.appendingPathComponent("kb-import-\(UUID().uuidString).m4a")
             if let f = try? AVAudioFile(forWriting: u, settings: VoiceClips.encoderSettings) { aac = f; tmp = u }
             else { kbLog("импорт: клип писать не удалось, продолжаю без него") }
-            _ = fmt
         }
 
         let chunker = AudioChunker()
         var envelope = EnvelopeAccumulator(totalSamples: Int(totalSeconds * Double(AudioImportPolicy.sampleRate)))
         var pieces: [TranscriptAssembler.Piece] = []
         var processed = 0.0
+        var capturedFrames: Int64 = 0
         var engineFailed = false
 
         func handle(_ chunk: AudioChunk) -> Bool {   // false = остановиться
@@ -145,74 +211,116 @@ final class AudioImporter {
             return true
         }
 
+        var readFailed = false
         var stopped = false
-        readLoop: while let sb = output.copyNextSampleBuffer() {
+        readLoop: while true {
             if isCancelled { stopped = true; break }
-            guard let block = CMSampleBufferGetDataBuffer(sb) else { continue }
-            let length = CMBlockBufferGetDataLength(block)
-            guard length >= 4 else { continue }
-            var floats = [Float](repeating: 0, count: length / 4)
-            let copied = floats.withUnsafeMutableBytes { raw -> OSStatus in
-                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: raw.baseAddress!)
+            let floats: [Float]
+            do {
+                guard let next = try source.nextSamples() else { break }
+                if next.isEmpty { continue }
+                floats = next
+            } catch {
+                readFailed = true
+                kbLog("импорт: чтение оборвалось (\(error))")
+                break
             }
-            guard copied == noErr else { continue }
+            capturedFrames += Int64(floats.count)
             envelope.feed(floats)
-            if let file = aac, let fmt = pcmFormat,
-               let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(floats.count)),
-               let dst = buf.floatChannelData?[0] {
-                buf.frameLength = AVAudioFrameCount(floats.count)
-                floats.withUnsafeBufferPointer { dst.update(from: $0.baseAddress!, count: floats.count) }
-                if (try? file.write(from: buf)) == nil { aac = nil; kbLog("импорт: запись клипа оборвалась, продолжаю без него") }
+            if let file = aac {
+                if let fmt = pcmFormat,
+                   let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(floats.count)),
+                   let dst = buf.floatChannelData?[0] {
+                    buf.frameLength = AVAudioFrameCount(floats.count)
+                    floats.withUnsafeBufferPointer { dst.update(from: $0.baseAddress!, count: floats.count) }
+                    do { try file.write(from: buf) } catch { aac = nil }
+                } else {
+                    aac = nil
+                }
             }
             for chunk in chunker.feed(floats) {
                 if !handle(chunk) { stopped = true; break readLoop }
             }
         }
-        if !stopped, reader.status == .failed {
-            kbLog("импорт: чтение оборвалось (\(reader.error.map { "\($0)" } ?? "?"))")
+        if !stopped {
+            for chunk in chunker.flush() {
+                if !handle(chunk) { stopped = true; break }
+            }
         }
-        if !stopped, let last = chunker.flush() { _ = handle(last) }
-        if stopped { reader.cancelReading() }
+        if stopped || readFailed { source.cancel() }
 
         // AVAudioFile дописывает заголовок в deinit: отпускаем объект ДО чтения байтов (тот же
         // урок, что и в VoiceClips.encodeAAC).
+        let hasCompleteAudio = !readFailed && !stopped && aac != nil
         aac = nil
 
         let text = TranscriptAssembler.join(pieces)
         let cancelled = isCancelled
-        if engineFailed && text.isEmpty { finish(.engineFailed, tmp: tmp); return }
         if cancelled && text.isEmpty { finish(.cancelled, tmp: tmp); return }
-        if text.isEmpty {
+        if engineFailed && text.isEmpty { finish(.engineFailed, tmp: tmp); return }
+        if readFailed && text.isEmpty { finish(.unreadable, tmp: tmp); return }
+        if text.isEmpty && (recoveredCall == nil || !saveAudio) {
             kbLog("импорт: речи не нашлось (\(pieces.count) кусков)")
-            finish(.empty, tmp: tmp); return
+            finish(recoveredCall == nil ? .empty : .done(chars: 0), tmp: tmp); return
         }
 
-        var clip: (id: String, wave: [UInt8])? = nil
-        if let u = tmp, let raw = try? Data(contentsOf: u) {
+        let partial = cancelled || engineFailed || readFailed
+        // Recovery retains the source until every chunk was processed. Publishing a partial
+        // recovery under the stable call ID would make the next retry look already committed.
+        if recoveredCall != nil && partial {
+            finish(.recoveryPartial(processed: processed, total: totalSeconds), tmp: tmp)
+            return
+        }
+        var clip: (id: String, wave: [UInt8])?
+        if hasCompleteAudio, recoveredCall?.audioIncomplete != true, let u = tmp,
+           Self.hasCompleteAudio(at: u, frames: capturedFrames), let raw = try? Data(contentsOf: u) {
             clip = VoiceClips.saveEncoded(raw, wave: envelope.finish())
         }
-        VoiceHistory.shared.addImported(text, fileName: name, audio: clip?.id, wave: clip?.wave) { result in
+        let missingAudio = saveAudio && clip == nil
+        if text.isEmpty && missingAudio { finish(.audioNotSaved, tmp: tmp); return }
+        let title = partial
+            ? String(format: L10n.t("hist.importPartialSource"), name, ImportProgressFormat.clock(processed), ImportProgressFormat.clock(totalSeconds))
+            : (recoveredCall?.audioIncomplete == true ? String(format: L10n.t("call.partialSource"), name) : name)
+        VoiceHistory.shared.addImported(text, fileName: title, audio: clip?.id, wave: clip?.wave,
+                                        kind: recoveredCall == nil ? .imported : .call,
+                                        sessionID: recoveredCall?.id) { result in
             let outcome: Outcome
-            if result == .saved {
-                outcome = cancelled || engineFailed ? .partial(chars: text.count) : .done(chars: text.count)
-            } else {
+            if result != .saved {
                 outcome = .historyNotSaved(result)
+            } else if partial {
+                outcome = .partial(chars: text.count, processed: processed, total: totalSeconds)
+            } else {
+                outcome = missingAudio ? .audioNotSaved : .done(chars: text.count)
             }
             self.finish(outcome, tmp: tmp)
         }
+    }
+
+    /// A successful write must leave a readable, finalized container spanning the input.
+    static func hasCompleteAudio(at url: URL, frames: Int64) -> Bool {
+        guard frames > 0, let file = try? AVAudioFile(forReading: url),
+              file.processingFormat.sampleRate == Double(AudioImportPolicy.sampleRate),
+              file.processingFormat.channelCount == 1, file.length >= frames,
+              let last = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 1) else { return false }
+        file.framePosition = frames - 1
+        do { try file.read(into: last, frameCount: 1); return last.frameLength == 1 }
+        catch { return false }
     }
 
     /// Расшифровка куска через общий движок, синхронно для конвейера. nil — отказ или таймаут.
     private func transcribe(_ samples: [Float]) -> String? {
         let done = DispatchSemaphore(value: 0)
         var result: String? = nil
-        Task {
+        let task = Task {
             result = await VoiceController.shared.transcribeImported(samples)
             done.signal()
         }
-        if done.wait(timeout: .now() + chunkTimeout) == .timedOut {
-            kbLog("импорт: кусок не расшифрован за \(Int(chunkTimeout))с — останавливаю импорт")
-            return nil
+        let deadline = DispatchTime.now() + chunkTimeout
+        while done.wait(timeout: .now() + 0.1) == .timedOut {
+            if isCancelled || DispatchTime.now() >= deadline {
+                task.cancel()
+                return nil
+            }
         }
         return result
     }
@@ -220,7 +328,7 @@ final class AudioImporter {
     private func report(name: String, processed: Double, total: Double, elapsed: TimeInterval) {
         let p = Progress(fileName: name, processed: processed, total: total,
                          remaining: ImportProgressFormat.remaining(processed: processed, total: total, elapsed: elapsed))
-        lastProgress = p
+        lock.withLock { progress = p }
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .keyboopAudioImportProgress, object: p)
         }
@@ -228,11 +336,16 @@ final class AudioImporter {
 
     private func finish(_ outcome: Outcome, tmp: URL?) {
         if let u = tmp { try? FileManager.default.removeItem(at: u) }
-        lock.lock(); running = false; lock.unlock()
-        lastProgress = nil
-        VoiceController.shared.importFinished()
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [self] in
+            let callback = lock.withLock { () -> ((Outcome) -> Void)? in
+                running = false
+                progress = nil
+                defer { completion = nil }
+                return completion
+            }
+            VoiceController.shared.importFinished()
             NotificationCenter.default.post(name: .keyboopAudioImportFinished, object: outcome)
+            callback?(outcome)
         }
     }
 }

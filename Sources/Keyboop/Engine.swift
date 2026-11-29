@@ -13,6 +13,7 @@ final class Engine: EventTapHandler {
     private var sageReady = false
 
     /// Переключить диктовку не с клавиатуры (быстрое действие в строке меню, задача 21).
+    func checkHeldVoice(tapAvailable: Bool) { eventTap.checkHeldVoice(tapAvailable: tapAvailable) }
     func toggleVoiceFromMenu() { eventTap.toggleVoiceExternally() }
 
     /// Вставка выбранного сниппета. Идём тем же путём, что и голосовой ввод: печать Unicode
@@ -262,6 +263,14 @@ final class Engine: EventTapHandler {
         if !didSetup {
             systemDoubleSpacePeriodEnabled = Self.readSystemDoubleSpacePeriodEnabled()
             eventTap.handler = self
+            TextReplacer.onReplacementCancelled = { [weak self] in
+                self?.contextResetAt = ProcessInfo.processInfo.systemUptime
+                self?.pendingContextClear = true
+                self?.liveFixLast = ""
+                self?.lastTextFix = nil
+                TypographyCoordinator.shared.resetContext()
+                UndoLearner.shared.resetContext()
+            }
             sageTypingMode = settings.sageTypingMode
             sageReady = SageRuntime.shared.state == .ready
             NotificationCenter.default.addObserver(forName: SageRuntime.didChange, object: nil, queue: .main) { [weak self] _ in
@@ -281,6 +290,7 @@ final class Engine: EventTapHandler {
                 // мягкий сброс перед следующим нажатием — забываем завершённый контекст, но НЕ
                 // currentWord. Spotlight (Cmd+Space) и так чистит буфер как cmd-шорткат в handleKeyDown;
                 // клик мышью идёт отдельным путём (handleContextReset → полный clear, каретка сдвинута).
+                TextReplacer.Target.invalidateFocus()
                 self?.pendingSoftReset = true
                 self?.refreshFrontmostAppCache()   // inline-путь читает кеш (в колбэке NSWorkspace нельзя)
                 if SiteBrowser.from(bundleID: self?.frontAppBID ?? "") != nil {
@@ -316,6 +326,7 @@ final class Engine: EventTapHandler {
                 object: UserDefaults.standard, queue: .main
             ) { [weak self] _ in
                 guard let self else { return }
+                self.eventTap.checkHeldVoice()
                 self.wordCompletion.configurePersonalLearning(self.settings.personalPredictionEnabled)
                 if self.sageTypingMode != self.settings.sageTypingMode {
                     self.sageTypingMode = self.settings.sageTypingMode
@@ -364,6 +375,7 @@ final class Engine: EventTapHandler {
             SpotlightWatch.onChange = { [weak self] in
                 self?.wordCompletion.resetInferenceContext()
                 SageCorrectionCoordinator.shared.cancelTyping()
+                TextReplacer.Target.invalidateFocus()
                 self?.pendingSoftReset = true
                 self?.refreshFrontmostAppCache()
             }
@@ -560,6 +572,7 @@ final class Engine: EventTapHandler {
     }
 
     func handleContextReset(at eventTime: TimeInterval) {
+        TextReplacer.Target.invalidateFocus()
         wordCompletion.resetInferenceContext()
         SageCorrectionCoordinator.shared.cancelTyping(through: eventTime)
         contextResetAt = eventTime
@@ -906,7 +919,7 @@ final class Engine: EventTapHandler {
                 // пока мы не вернули управление, ни одна клавиша пользователя не пройдёт, поэтому
                 // вклиниться в нашу замену физически нечему (разбор: memory keyboop-inline-replace-in-callback).
                 // Символ ЭТОЙ клавиши на экране ещё НЕ отрисован — он входит в замену, а клавишу глотаем.
-                if let post, tryInlineLiveFix(pendingChar: characters, pendingKeyCode: keyCode,
+                if let post, tryInlineLiveFix(pendingChar: characters,
                                               flags: flags, post: post) { return true }
                 if muted { inFlightRealKeys += 1 }   // клавиша легла внутрь зоны замены (Fence B)
                 buffer.append(characters)
@@ -1079,6 +1092,7 @@ final class Engine: EventTapHandler {
         frontAppBID = bid
         let frontApp = NSWorkspace.shared.frontmostApplication
         frontAppPID = frontApp?.processIdentifier
+        TextReplacer.Target.updateFrontPID(frontAppPID)
         // ⚠️ ЧЕРЕЗ ОБЩИЙ ИСТОЧНИК, не напрямую в ExceptionStore. Здесь живёт кэш для ГОРЯЧЕГО пути
         // (мид-слово, pause-fix), и когда 30.07 мы исключили собственные окна в frontmostAppMode,
         // эта строка тихо осталась в обход — то есть правка закрыла границу слова, но не закрыла
@@ -1114,6 +1128,7 @@ final class Engine: EventTapHandler {
         resolvedContext = next
 
         if !fromAppActivation, prev.bundleID == next.bundleID, prev.siteContextKey != next.siteContextKey, next.browser != nil {
+            TextReplacer.Target.invalidateFocus()
             pendingSoftReset = true
             liveFixLast = ""
             UndoLearner.shared.resetContext()
@@ -1216,18 +1231,6 @@ final class Engine: EventTapHandler {
     ///
     /// ЖЁСТКО: тут нельзя AX / TIS / NSSound / NSWorkspace / локи / usleep — только чистая логика.
     /// Всё «тяжёлое» уходит в асинхронный хвост на main.
-    /// F3: keyCode проглоченной inline-клавишей — её keyUp тоже надо проглотить (непарный keyup ломает
-    /// Chromium/Qt/игры). Одноразовая метка со сроком годности.
-    private(set) var inlineSwallowedKeyCode: Int64 = -1
-    private var inlineSwallowedAt: TimeInterval = 0
-    /// Забрать метку, если это тот самый keyUp и он пришёл вовремя (иначе метка просто истечёт).
-    func consumeInlineSwallowedKeyUp(_ keyCode: Int64) -> Bool {
-        guard inlineSwallowedKeyCode == keyCode,
-              ProcessInfo.processInfo.systemUptime - inlineSwallowedAt < 2.0 else { return false }
-        inlineSwallowedKeyCode = -1
-        return true
-    }
-
     /// F5: срабатывание системного таймаута тапа выключает атомарный inline-путь.
     /// Лучше потерять фичу, чем поймать «ввод не проходит нигде» (инцидент 21.07).
     ///
@@ -1243,10 +1246,6 @@ final class Engine: EventTapHandler {
     private let inlineCooldown: TimeInterval = 180      // 3 минуты
     private let inlineTimeoutCeiling = 3                // столько подряд — и до конца сессии
     var inlineHealthy: Bool { !inlineDisabled }
-
-    /// Забыть метку проглоченного keyDown. Зовётся при смерти тапа: пока он был мёртв, keyUp прошёл
-    /// мимо нас, и метка съела бы отпускание следующей ЧЕСТНОЙ клавиши.
-    func forgetInlineSwallowedKey() { inlineSwallowedKeyCode = -1 }
 
     func disableInlineAfterTapTimeout() {
         // ⚠️ СЧИТАЕМ ДО ГАРДА, И ЭТО ПРИНЦИПИАЛЬНО (исправлено 31.07, в день написания). Утром
@@ -1457,7 +1456,7 @@ final class Engine: EventTapHandler {
         }
     }
 
-    private func tryInlineLiveFix(pendingChar: String, pendingKeyCode: Int64, flags: CGEventFlags, post: (CGEvent) -> Void) -> Bool {
+    private func tryInlineLiveFix(pendingChar: String, flags: CGEventFlags, post: (CGEvent) -> Void) -> Bool {
         let ctx = resolvedContext
         guard settings.inlineLiveFix, inlineHealthy, settings.liveFixEnabled, ctx.effectiveAutoSwitch, !Pause.active else { return false }
         guard Warm.isReady, !muted, !wordEdited else { return false }   // F7: асинхронная синтетика в полёте → молчим
@@ -1498,8 +1497,6 @@ final class Engine: EventTapHandler {
             || UndoLearner.shared.isSessionProtected(candidate) { return false }
         // Печатаем: удалить то, что НА ЭКРАНЕ (onScreen), впечатать converted (он включает символ клавиши).
         guard TextReplacer.replaceInline(deleteCount: onScreen.count, with: converted, post: post) else { return false }
-        inlineSwallowedKeyCode = pendingKeyCode   // F3: его keyUp тоже проглотим (иначе непарный keyup)
-        inlineSwallowedAt = ProcessInfo.processInfo.systemUptime
         // Модель — синхронно (следующая клавиша обязана видеть верный буфер).
         buffer.append(pendingChar)
         buffer.applyConversion(converted: converted)

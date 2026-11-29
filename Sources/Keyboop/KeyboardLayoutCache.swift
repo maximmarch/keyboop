@@ -21,6 +21,13 @@ import QuartzCore   // CACurrentMediaTime — то же mach-время, что 
 /// на main (`refreshOnMain`) и держим снимок под локом; читать его можно откуда угодно.
 enum KeyboardLayoutCache {
     private static var lock = os_unfair_lock_s()
+    struct DeadKeyState {
+        var value: UInt32 = 0
+        var generation: UInt64 = 0
+    }
+
+    private static var sourceID: String?
+    private static var generation: UInt64 = 0
     private static var blob: Data?
     private static var kbdType: UInt32 = 0
     /// ТОЛЬКО с главного потока. Звать при старте и на ВНЕШНЮЮ смену раскладки (TIS-уведомление).
@@ -31,7 +38,7 @@ enum KeyboardLayoutCache {
     /// true = блоб реально сменился (декод предыдущих клавиш шёл другой раскладкой).
     @discardableResult
     static func refreshOnMain() -> Bool {
-        guard let src = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else { return false }
+        guard let src = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else { return update(nil, id: nil, keyboard: 0) }
         return refresh(fromSelected: src)
     }
 
@@ -39,37 +46,47 @@ enum KeyboardLayoutCache {
     /// ноль чтений «текущего», значит ноль шансов на стейл.
     @discardableResult
     static func refresh(fromSelected src: TISInputSource) -> Bool {
-        guard let p = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData) else { return false }
-        let cf = Unmanaged<CFData>.fromOpaque(p).takeUnretainedValue()
-        // ГЛУБОКАЯ копия байтов (ревью research 24.07): Get-семантика — CFData живёт, пока жив
-        // источник; бридж `as Data` может лишь удержать CFData, не байты. Блоб маленький (килобайты),
-        // копия раз на переключение — дёшево, а use-after-free из tap-потока — бесценно.
-        let d = Data(bytes: CFDataGetBytePtr(cf), count: CFDataGetLength(cf))
-        let t = UInt32(LMGetKbdType())
-        os_unfair_lock_lock(&lock)
-        let changed = (blob != d)
-        blob = d; kbdType = t
-        os_unfair_lock_unlock(&lock)
-        return changed
+        let id = TISGetInputSourceProperty(src, kTISPropertyInputSourceID).map {
+            Unmanaged<CFString>.fromOpaque($0).takeUnretainedValue() as String
+        }
+        let bytes = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData).flatMap { raw -> Data? in
+            let cf = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue()
+            guard CFDataGetLength(cf) > 0 else { return nil }
+            return Data(bytes: CFDataGetBytePtr(cf), count: CFDataGetLength(cf))
+        }
+        return update(bytes, id: id, keyboard: UInt32(LMGetKbdType()))
     }
 
-    private static func snapshot() -> (Data, UInt32)? {
+    static func update(_ data: Data?, id: String?, keyboard: UInt32) -> Bool {
         os_unfair_lock_lock(&lock); defer { os_unfair_lock_unlock(&lock) }
-        guard let b = blob else { return nil }
-        return (b, kbdType)   // Data — value type, безопасно уносить из-под лока
+        guard blob != data || sourceID != id || kbdType != keyboard else { return false }
+        blob = data
+        sourceID = id
+        kbdType = keyboard
+        generation &+= 1
+        return true
+    }
+
+    private static func snapshot() -> (Data?, UInt32, UInt64) {
+        os_unfair_lock_lock(&lock); defer { os_unfair_lock_unlock(&lock) }
+        return (blob, kbdType, generation)
     }
 
     /// Безопасно с любого потока. `deadState` живёт у вызывающего (мёртвые клавиши: ⌥e затем e → é).
     /// options = 0, а НЕ kUCKeyTranslateNoDeadKeysBit: поведение должно совпадать с прежним
     /// `NSEvent.characters` (в DynamicKeymap флаг остаётся — там он уместен).
-    static func characters(keyCode: Int64, flags: CGEventFlags, deadState: inout UInt32) -> String {
-        guard let (data, kbd) = snapshot() else { return "" }
+    static func characters(keyCode: Int64, flags: CGEventFlags, deadState: inout DeadKeyState) -> String {
+        let (blob, kbd, generation) = snapshot()
+        if deadState.generation != generation {
+            deadState = DeadKeyState(value: 0, generation: generation)
+        }
+        guard let data = blob else { return "" }
         var mods: UInt32 = 0
         if flags.contains(.maskShift)      { mods |= UInt32((shiftKey   >> 8) & 0xFF) }
         if flags.contains(.maskAlternate)  { mods |= UInt32((optionKey  >> 8) & 0xFF) }
         if flags.contains(.maskControl)    { mods |= UInt32((controlKey >> 8) & 0xFF) }
         if flags.contains(.maskAlphaShift) { mods |= UInt32((alphaLock  >> 8) & 0xFF) }
-        var ds = deadState
+        var ds = deadState.value
         let out = data.withUnsafeBytes { rb -> String in
             guard let layout = rb.bindMemory(to: UCKeyboardLayout.self).baseAddress else { return "" }
             var len = 0
@@ -78,7 +95,7 @@ enum KeyboardLayoutCache {
                            kbd, 0, &ds, buf.count, &len, &buf)
             return String(utf16CodeUnits: buf, count: len)
         }
-        deadState = ds
+        deadState.value = ds
         return out
     }
 }

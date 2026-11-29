@@ -626,8 +626,7 @@ final class AppSettings {
         set { d.set(newValue, forKey: "voicePostProcessModel") }
     }
     var voicePostProcessAPIKey: String {
-        get { d.string(forKey: "voicePostProcessAPIKey") ?? "" }
-        set { d.set(newValue, forKey: "voicePostProcessAPIKey") }
+        PostProcessCredential.shared.value()
     }
     var voicePostProcessPrompt: String {
         get {

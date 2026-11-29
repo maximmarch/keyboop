@@ -26,6 +26,7 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
     private let placeholder = ClickThroughLabel(labelWithString: "")
     private let contact = NSTextField()
     private let diagCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+    private var diagnosticSnapshot: String?
     private let status = NSTextField(labelWithString: "")
     private let sendBtn = NSButton()
     private let tgBtn = NSButton()
@@ -357,6 +358,7 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
     /// другую программу за версией системы, вернулся через меню — и текста нет, отменить нельзя
     /// (программная замена .string не пишется в undo). Найдено ревью 28.07.
     private func showForm() {
+        diagnosticSnapshot = nil
         guard let w = window, let form = formContent else { return }
         guard w.contentView !== form else { return }
         textView.string = ""
@@ -498,11 +500,18 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
         return "\(c.key)=" + (c.on ? combo : "выкл(\(combo))") + c.tail
     }
 
+    private func draftDiagnostics() -> String {
+        if let diagnosticSnapshot { return diagnosticSnapshot }
+        let snapshot = Self.buildDiagnostics()
+        diagnosticSnapshot = snapshot
+        return snapshot
+    }
+
     @objc private func showDiag() {
         let a = NSAlert()
         a.messageText = L10n.t("fb.diagTitle")
         let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 560, height: 320))
-        tv.string = Self.buildDiagnostics()
+        tv.string = draftDiagnostics()
         tv.isEditable = false
         tv.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
         let sc = NSScrollView(frame: tv.frame)
@@ -530,7 +539,7 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
         // 15 секунд, поле всё это время редактируемо. Дописал почту, пока крутилось «отправляю» —
         // и экран «Улетело» обещал бы ответ, которого не будет: в базу контакт не попал.
         sentWithContact = !c.isEmpty
-        if diagCheck.state == .on { body["diag"] = Self.buildDiagnostics() }
+        if diagCheck.state == .on { body["diag"] = draftDiagnostics() }
         // Файл заявляем в том же JSON (тип и размер), а сам он поедет вторым шагом по токену из
         // ответа. Снимок берём сейчас, как и контакт: крестик по дороге не должен менять то, что ушло.
         let sentAttachment = attachment
@@ -727,7 +736,7 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
         var parts = ["Keyboop \(ver)", "", text]
         let c = contact.stringValue.trimmingCharacters(in: .whitespaces)
         if !c.isEmpty { parts += ["", "Контакт: \(c)"] }
-        if diagCheck.state == .on { parts += ["", "--- диагностика ---", Self.buildDiagnostics()] }
+        if diagCheck.state == .on { parts += ["", "--- диагностика ---", draftDiagnostics()] }
 
         // Имя файла со временем: человек отправляет несколько отчётов подряд, и одинаковые имена в
         // «Загрузках» превращаются в «Keyboop-отчёт 2», по которому потом не понять, какой из них какой.

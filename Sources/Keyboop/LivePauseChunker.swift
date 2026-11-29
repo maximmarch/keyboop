@@ -108,8 +108,10 @@ final class LivePauseChunker {
 
     /// Возвращает оставшийся хвост аудио при остановке записи (если чанкер уже успел отдать предыдущие части).
     func finishTail() -> AudioChunk? {
-        // Добавляем невыровненный остаток кадров только если в фрагменте уже была речь.
-        if hasSpeechInChunk && !pendingFrameTail.isEmpty {
+        // A new word can begin during the final, short frame after a pause.
+        if !pendingFrameTail.isEmpty &&
+            (hasSpeechInChunk || AudioChunker.rms(pendingFrameTail) >= policy.silenceRmsThreshold) {
+            hasSpeechInChunk = true
             unemittedSamples.append(contentsOf: pendingFrameTail)
         }
         pendingFrameTail.removeAll()
@@ -217,7 +219,7 @@ final class LivePauseChunker {
 /// Управляет фоновой последовательной транскрибацией чанков во время долгой диктовки.
 /// Гарантирует строгий FIFO-порядок распознавания (модели Whisper/Parakeet не thread-safe для параллельного вызова).
 final class LivePauseSession: @unchecked Sendable {
-    typealias Transcriber = @Sendable ([Float]) async -> String
+    typealias Transcriber = @Sendable ([Float]) async -> String?
     typealias ProgressCallback = @Sendable (String) -> Void
 
     private struct WorkItem {
@@ -232,6 +234,8 @@ final class LivePauseSession: @unchecked Sendable {
 
     private var queue: [WorkItem] = []
     private var pieces: [TranscriptAssembler.Piece] = []
+    private var acceptedSamples = 0
+    private var allChunksRecognized = true
     private var workerRunning = false
     private var cancelled = false
     private var finishedWaiters: [CheckedContinuation<Void, Never>] = []
@@ -252,11 +256,9 @@ final class LivePauseSession: @unchecked Sendable {
         guard !samples.isEmpty else { return }
         chunkQueue.async { [weak self] in
             guard let self else { return }
-            let isCancelled = self.lock.withLock { self.cancelled }
-            guard !isCancelled else { return }
-
             let ready = self.lock.withLock { () -> [AudioChunk] in
-                guard !self.cancelled else { return [] }
+                guard !self.cancelled, self.allChunksRecognized else { return [] }
+                self.acceptedSamples += samples.count
                 return self.chunker.append(samples)
             }
             if !ready.isEmpty {
@@ -279,13 +281,13 @@ final class LivePauseSession: @unchecked Sendable {
     /// Дожидается завершения чанкинга и транскрибации всех фрагментов.
     /// Возвращает `nil`, если за время записи не сработал ни один промежуточный срез
     /// (в этом случае вызывающий код идёт по стандартному single-shot пути).
-    func finishAndAssemble() async -> String? {
+    func finishAndAssemble(expectedSamples: Int? = nil) async -> String? {
         // Сначала дожидаемся разбора всех буферов на chunkQueue.
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             chunkQueue.async { [weak self] in
                 guard let self else { cont.resume(); return }
                 let tail = self.lock.withLock { () -> AudioChunk? in
-                    guard !self.cancelled, self.chunker.hasEmittedChunks else { return nil }
+                    guard !self.cancelled, self.allChunksRecognized, self.chunker.hasEmittedChunks else { return nil }
                     return self.chunker.finishTail()
                 }
                 if let tail {
@@ -301,7 +303,7 @@ final class LivePauseSession: @unchecked Sendable {
         await waitUntilIdle()
 
         let resultPieces = lock.withLock { () -> [TranscriptAssembler.Piece]? in
-            guard !cancelled else { return nil }
+            guard !cancelled, allChunksRecognized, expectedSamples == nil || expectedSamples == acceptedSamples else { return nil }
             return pieces
         }
         guard let resultPieces else { return nil }
@@ -312,7 +314,13 @@ final class LivePauseSession: @unchecked Sendable {
     private func enqueue(_ chunks: [AudioChunk]) {
         var shouldStartWorker = false
         lock.withLock {
-            guard !cancelled else { return }
+            guard !cancelled, allChunksRecognized else { return }
+            // The recorder owns the full signal. Fall back to it if inference cannot keep up.
+            guard queue.count + chunks.count <= 3 else {
+                allChunksRecognized = false
+                queue.removeAll()
+                return
+            }
             for c in chunks {
                 queue.append(WorkItem(chunk: c))
             }
@@ -330,37 +338,43 @@ final class LivePauseSession: @unchecked Sendable {
 
     private func drainWorker() async {
         while true {
-            let next: WorkItem? = lock.withLock {
-                if cancelled || queue.isEmpty {
-                    workerRunning = false
-                    return nil
-                }
-                return queue.removeFirst()
+            let (next, waiters) = lock.withLock { () -> (WorkItem?, [CheckedContinuation<Void, Never>]) in
+                if !cancelled, !queue.isEmpty { return (queue.removeFirst(), []) }
+                workerRunning = false
+                let waiters = finishedWaiters
+                finishedWaiters.removeAll()
+                return (nil, waiters)
             }
-
             guard let item = next else {
-                let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
-                    let w = finishedWaiters
-                    finishedWaiters.removeAll()
-                    return w
-                }
                 waiters.forEach { $0.resume() }
                 return
             }
 
-            let rawText = await transcriber(item.chunk.samples)
-            let cleaned = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawText = await recognize(item.chunk)
             let snapshot: String? = lock.withLock {
-                if !cancelled && !cleaned.isEmpty {
-                    pieces.append(TranscriptAssembler.Piece(text: cleaned, gapBefore: item.chunk.gapBefore))
-                    return TranscriptAssembler.join(pieces)
+                guard !cancelled, allChunksRecognized else { return nil }
+                guard let text = rawText else {
+                    allChunksRecognized = false
+                    queue.removeAll()
+                    return nil
                 }
-                return nil
+                pieces.append(TranscriptAssembler.Piece(text: text, gapBefore: item.chunk.gapBefore))
+                return TranscriptAssembler.join(pieces)
             }
             if let snapshot, !snapshot.isEmpty {
                 onProgress?(snapshot)
             }
         }
+    }
+
+    /// Retry this voiced interval once without repeating already recognized speech.
+    private func recognize(_ chunk: AudioChunk) async -> String? {
+        for _ in 0..<2 {
+            guard !Task.isCancelled, lock.withLock({ !cancelled && allChunksRecognized }) else { return nil }
+            if let text = await transcriber(chunk.samples)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !text.isEmpty { return text }
+        }
+        return nil
     }
 
     private func waitUntilIdle() async {

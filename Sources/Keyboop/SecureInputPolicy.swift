@@ -86,19 +86,29 @@ enum SecureInputPolicy {
         AXUIElementSetMessagingTimeout(el, 0.05)
 
         var subroleRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &subroleRef) == .success,
-           let sub = subroleRef as? String {
-            if sub == (kAXSecureTextFieldSubrole as String) { return .secure }
-            return .ordinary
+        let subroleResult = AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &subroleRef)
+        guard subroleResult == .success || subroleResult == .attributeUnsupported || subroleResult == .noValue else {
+            return .unknown
         }
-        // Сабролей у элемента может не быть вовсе (обычный текстовый вид), и это НЕ повод молчать:
-        // роль отвечает на тот же вопрос грубее, но достоверно — поле пароля без сабролей не бывает.
         var roleRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef) == .success,
-           roleRef as? String != nil {
-            return .ordinary
+        let roleResult = AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef)
+        return classify(subroleResult: subroleResult, subrole: subroleRef as? String,
+                        roleResult: roleResult, role: roleRef as? String)
+    }
+
+    static func classify(subroleResult: AXError, subrole: String?, roleResult: AXError, role: String?) -> FieldVerdict {
+        if subroleResult == .success, subrole == kAXSecureTextFieldSubrole as String { return .secure }
+        if roleResult == .success, role == kAXSecureTextFieldSubrole as String { return .secure }
+        switch subroleResult {
+        case .success: guard subrole != nil else { return .unknown }
+        case .attributeUnsupported, .noValue: break
+        default: return .unknown
         }
-        return .unknown
+        guard roleResult == .success, let role,
+              [kAXTextFieldRole as String, kAXTextAreaRole as String, kAXComboBoxRole as String].contains(role) else {
+            return .unknown
+        }
+        return .ordinary
     }
 
     // MARK: - Лог без спама

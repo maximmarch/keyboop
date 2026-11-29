@@ -893,7 +893,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private func addLayoutTwins(of item: NSMenuItem, keyCode ansiKeyCode: UInt16) {
         guard let latin = item.keyEquivalent.first, let target = item.menu else { return }
         let kc = DynamicKeymap.latinKeyCodes[latin] ?? ansiKeyCode
-        var dead: UInt32 = 0
+        var dead = KeyboardLayoutCache.DeadKeyState()
         let typed = KeyboardLayoutCache.characters(keyCode: Int64(kc), flags: [], deadState: &dead)
         guard typed.count == 1, let ch = typed.first, !ch.isASCII, ch.isLetter,
               !twinLetters.contains(ch) else { return }

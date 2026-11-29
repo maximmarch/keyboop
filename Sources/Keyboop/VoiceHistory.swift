@@ -24,6 +24,14 @@ final class VoiceHistory {
 
     static var storageKey: SymmetricKey? { key() }
 
+    func resumePendingCleanup() {
+        queue.async { [self] in
+            guard FileManager.default.fileExists(atPath: VoiceHistoryArchive.cleanupURL(for: fileURL).path) else { return }
+            _ = didLoad
+            _ = commit(archive.entries)
+        }
+    }
+
     var archiveUnavailable: Bool {
         queue.sync { _ = didLoad; return archive.unavailable }
     }
@@ -38,8 +46,9 @@ final class VoiceHistory {
     }
 
     func addImported(_ text: String, fileName: String, audio: String?, wave: [UInt8]?,
-                     kind: HistoryKind = .imported, completion: @escaping (VoiceHistorySaveResult) -> Void) {
-        enqueue(Entry(date: Date(), text: text, audio: audio, wave: wave, kind: kind, app: fileName),
+                     kind: HistoryKind = .imported, sessionID: String? = nil,
+                     completion: @escaping (VoiceHistorySaveResult) -> Void) {
+        enqueue(Entry(date: Date(), text: text, audio: audio, wave: wave, kind: kind, app: fileName, sessionID: sessionID),
                 completion: completion)
     }
 
@@ -47,7 +56,10 @@ final class VoiceHistory {
         queue.async { [self] in
             _ = didLoad
             let result: VoiceHistorySaveResult
-            if settings.voiceHistoryEnabled {
+            if let replay = HistoryPolicy.replayCall(entry, in: archive.entries,
+                                                     allowAudio: settings.voiceHistoryEnabled && settings.voiceSaveAudio) {
+                result = commit(replay)
+            } else if settings.voiceHistoryEnabled {
                 var proposed = archive.entries
                 var entry = entry
                 if !settings.voiceSaveAudio { entry.audio = nil; entry.wave = nil }
@@ -139,10 +151,25 @@ final class VoiceHistory {
         }
     }
 
-    func clear(includingLegacyClipboard: Bool = false) -> VoiceHistorySaveResult {
+    func resetAfterForgottenPassword() -> VoiceHistorySaveResult {
         queue.sync {
             _ = didLoad
-            return commit(includingLegacyClipboard ? [] : archive.entries.filter(\.isClipboard))
+            return commit([])
+        }
+    }
+
+    func snapshotForClear() -> [Entry]? {
+        queue.sync {
+            _ = didLoad
+            return archive.unavailable ? nil : HistoryPolicy.visibleVoiceEntries(archive.entries)
+        }
+    }
+
+    func clearConfirmed(_ snapshot: [Entry]) -> VoiceHistorySaveResult {
+        queue.sync {
+            _ = didLoad
+            guard let kept = HistoryPolicy.clearingVoice(in: archive.entries, confirmed: snapshot) else { return .changed }
+            return commit(kept)
         }
     }
 
@@ -263,15 +290,12 @@ final class VoiceHistory {
          kSecAttrAccount as String: keychainAccount]
     }
 
-    /// Чтение строго БЕЗ диалога: SecKeychainSetUserInteractionAllowed(false) на время запроса.
-    /// errSecInteractionNotAllowed = связка узнала item, но не узнала НАС → это тот самый диалог;
-    /// возвращаем nil; недоступный существующий архив остаётся нетронутым.
+    /// Разрешение на диалог ограничено этим запросом и не влияет на другие операции со Связкой.
     private static func keychainRead() -> Data? {
-        var wasAllowed: DarwinBoolean = true
-        SecKeychainGetUserInteractionAllowed(&wasAllowed)
-        SecKeychainSetUserInteractionAllowed(false)
-        defer { SecKeychainSetUserInteractionAllowed(wasAllowed.boolValue) }
+        let context = LAContext()
+        context.interactionNotAllowed = true
         var q = keychainBase
+        q[kSecUseAuthenticationContext as String] = context
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: CFTypeRef?

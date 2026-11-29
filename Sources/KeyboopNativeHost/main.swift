@@ -11,7 +11,6 @@ enum NativeBridge {
 
     private static var sockFD: Int32 = -1
     private static var readSource: DispatchSourceRead?
-    private static var lastSentPayload: Data?
     private static var incomingBuffer = Data()
 
     static func run() -> Never {
@@ -99,10 +98,12 @@ enum NativeBridge {
                 }
             }
             if rc == 0 {
+                var timeout = timeval(tv_sec: 1, tv_usec: 0)
+                _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
                 sockFD = fd
                 incomingBuffer.removeAll(keepingCapacity: true)
                 startSocketReader(fd: fd)
-                sendHelloAndReplayLast()
+                sendHello()
                 writeToChromeJSON(["type": "status", "keyboopRunning": true])
                 return true
             }
@@ -116,18 +117,21 @@ enum NativeBridge {
         src.setEventHandler {
             var buf = [UInt8](repeating: 0, count: 4096)
             let n = Darwin.read(fd, &buf, buf.count)
+            if n < 0 && errno == EINTR { return }
             if n <= 0 {
                 disconnectSocket()
                 return
             }
             incomingBuffer.append(buf, count: n)
             while let nl = incomingBuffer.firstIndex(of: 0x0A) {
+                guard nl <= maxMessageBytes else { disconnectSocket(); return }
                 let line = incomingBuffer.subdata(in: 0..<nl)
                 incomingBuffer.removeSubrange(0...nl)
                 if !line.isEmpty {
                     writeToChrome(data: line)
                 }
             }
+            if incomingBuffer.count > maxMessageBytes { disconnectSocket() }
         }
         src.setCancelHandler {
             Darwin.close(fd)
@@ -144,13 +148,10 @@ enum NativeBridge {
         writeToChromeJSON(["type": "status", "keyboopRunning": false])
     }
 
-    private static func sendHelloAndReplayLast() {
+    private static func sendHello() {
         let hello: [String: Any] = ["type": "hello", "hostPid": Int(getpid())]
         if let d = try? JSONSerialization.data(withJSONObject: hello) {
             _ = sendLineOnSocket(d)
-        }
-        if let last = lastSentPayload {
-            _ = sendLineOnSocket(last)
         }
     }
 
@@ -163,6 +164,7 @@ enum NativeBridge {
             var sent = 0
             while sent < line.count {
                 let n = Darwin.write(sockFD, base.advanced(by: sent), line.count - sent)
+                if n < 0 && errno == EINTR { continue }
                 if n <= 0 {
                     return false
                 }
@@ -203,7 +205,7 @@ enum NativeBridge {
                 }
                 exit(0)
             }
-            let length = lenData.withUnsafeBytes { $0.load(as: UInt32.self) }
+            let length = lenData.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
             guard length > 0, Int(length) <= maxMessageBytes else {
                 exit(1)
             }
@@ -211,12 +213,12 @@ enum NativeBridge {
                 exit(0)
             }
             // Strip any embedded newlines from single-line socket framing.
-            let compact = compactSingleLineJSON(body) ?? body
+            guard let compact = compactSingleLineJSON(body) else { continue }
             socketQueue.async {
-                lastSentPayload = compact
-                if ensureConnected() {
+                // A new app connection requests a fresh tab and sends its own private-mode policy.
+                if sockFD >= 0 {
                     _ = sendLineOnSocket(compact)
-                } else {
+                } else if !ensureConnected() {
                     writeToChromeJSON(["type": "status", "keyboopRunning": false])
                 }
             }

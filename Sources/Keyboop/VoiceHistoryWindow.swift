@@ -790,17 +790,28 @@ final class VoiceHistoryWindowController: NSWindowController, NSWindowDelegate, 
         progressCancel.isEnabled = true
         guard let o = n.object as? AudioImporter.Outcome else { return }
         let key: String
+        var remaining: Double?
         var changed = false
         switch o {
         case .done:         key = "hist.importDone"; changed = true
-        case .partial:      key = "hist.importPartial"; changed = true
+        case let .partial(_, processed, total):
+            key = "hist.importPartial"; changed = true
+            remaining = total - processed
+        case let .recoveryPartial(processed, total):
+            key = "call.retryTitle"
+            remaining = total - processed
+        case .audioNotSaved: key = "hist.audioNotSaved"; changed = true
         case .cancelled:    key = "hist.importCancelled"
         case .empty:        key = "hist.importEmpty"
         case .unreadable:   key = "hist.importFailed"
         case .engineFailed: key = "hist.importEngineFailed"
         case .historyNotSaved(let result): key = result.messageKey
         }
-        VoiceIndicator.shared.showToast(L10n.t(key))
+        var message = L10n.t(key)
+        if let remaining {
+            message += " · " + String(format: L10n.t("hist.unprocessedAudio"), ImportProgressFormat.clock(remaining))
+        }
+        VoiceIndicator.shared.showToast(message)
         if changed { reload(); scrollToTop() }
     }
     private func showProgress(_ p: AudioImporter.Progress?) {
@@ -900,26 +911,29 @@ final class VoiceHistoryWindowController: NSWindowController, NSWindowDelegate, 
     @objc private func openSettings() { onOpenVoiceSettings?() }
     /// ⚠️ ОЧИСТКА СПРАШИВАЕТ ПОДТВЕРЖДЕНИЕ (автор 10.08). Кнопка стоит рядом с настройками, промах
     /// пальцем стоил бы человеку всей истории вместе с аудиозаписями, а отмены у этого действия нет.
-    @objc private func clearAll() {
-        let a = NSAlert()
-        a.messageText = L10n.t("hist.clearConfirm")
-        a.informativeText = L10n.t("hist.clearConfirmBody")
-        a.alertStyle = .warning
-        let del = a.addButton(withTitle: L10n.t("hist.clearConfirmYes"))
-        del.hasDestructiveAction = true
-        a.addButton(withTitle: L10n.t("hist.clearConfirmNo"))
-        if let w = window {
-            a.beginSheetModal(for: w) { [weak self] r in
-                guard r == .alertFirstButtonReturn else { return }
-                self?.reallyClearAll()
-            }
-        } else if a.runModal() == .alertFirstButtonReturn {
-            reallyClearAll()
-        }
-    }
+    @objc private func clearAll() { Self.confirmClear(in: window) }
 
-    private func reallyClearAll() {
-        VoiceHistory.reportFailure(VoiceHistory.shared.clear())
+    static func confirmClear(in window: NSWindow?) {
+        let history = VoiceHistory.shared
+        guard let snapshot = history.snapshotForClear() else {
+            VoiceHistory.reportFailure(.unavailable)
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = L10n.t("hist.clearConfirm")
+        alert.informativeText = String(format: L10n.t("hist.clearConfirmBody"),
+                                       snapshot.filter { $0.resolvedKind == .dictation }.count,
+                                       snapshot.filter { $0.resolvedKind == .imported }.count,
+                                       snapshot.filter { $0.resolvedKind == .call }.count)
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: L10n.t("hist.clearConfirmNo"))
+        alert.addButton(withTitle: L10n.t("hist.clearConfirmYes")).hasDestructiveAction = true
+        let finish: (NSApplication.ModalResponse) -> Void = { answer in
+            guard answer == .alertSecondButtonReturn else { return }
+            VoiceHistory.reportFailure(history.clearConfirmed(snapshot))
+        }
+        if let window { alert.beginSheetModal(for: window, completionHandler: finish) }
+        else { finish(alert.runModal()) }
     }
 
     /// Dev: снимок окна истории (cacheDisplay по непрозрачному фону в DUMP-режиме).

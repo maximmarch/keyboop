@@ -18,6 +18,12 @@ final class PredictionSync {
     private var rerun = false
     private var importedDigest: Data?
     private var importedSession: UInt64?
+    private struct Preferences: Equatable {
+        var glossary: String
+        var options: [String: Bool]
+    }
+    // This cache belongs to the serial worker and only describes a completed publication.
+    private var lastPreferences: (generation: Int, local: Preferences, files: [String: Data])?
     private(set) var status = "sync.off"
     private(set) var lastSuccess: Date?
 
@@ -43,10 +49,21 @@ final class PredictionSync {
     var folderPath: String? { defaults.string(forKey: "predictionSyncFolderPath") }
     var sharesPersonal: Bool { defaults.bool(forKey: "predictionSyncPersonal") }
     private var personalAllowed: Bool { sharesPersonal && defaults.bool(forKey: "personalPredictionEnabled") }
+    private var pendingWithdrawals: [Data] {
+        get { defaults.array(forKey: "predictionSyncPendingWithdrawals") as? [Data] ?? [] }
+        set { defaults.set(newValue, forKey: "predictionSyncPendingWithdrawals") }
+    }
+
+    private func requestWithdrawal() {
+        guard let bookmark = defaults.data(forKey: "predictionSyncFolder"),
+              !pendingWithdrawals.contains(bookmark) else { return }
+        pendingWithdrawals.append(bookmark)
+    }
 
     func choose(_ url: URL) throws {
         let bookmark = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
         if folderPath != url.path {
+            requestWithdrawal()
             defaults.removeObject(forKey: "predictionSyncCheckpoint")
             defaults.set(false, forKey: "predictionSyncPersonal")
         }
@@ -61,6 +78,7 @@ final class PredictionSync {
     }
 
     func setSharesPersonal(_ value: Bool) {
+        if !value { requestWithdrawal() }
         defaults.set(value, forKey: "predictionSyncPersonal")
         start()
     }
@@ -74,29 +92,58 @@ final class PredictionSync {
         lastSuccess = nil
         status = enabled ? "sync.waiting" : "sync.off"
         notify()
-        guard enabled else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in self?.syncNow() }
-        timer?.tolerance = 2
         syncNow()
     }
 
     func syncNow() {
-        guard enabled, let bookmark = defaults.data(forKey: "predictionSyncFolder") else { return }
+        if sharesPersonal && !personalAllowed { requestWithdrawal() }
+        let withdrawals = pendingWithdrawals
+        let bookmark = enabled ? defaults.data(forKey: "predictionSyncFolder") : nil
+        guard bookmark != nil || !withdrawals.isEmpty else { return }
+        if timer == nil {
+            timer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in self?.syncNow() }
+            timer?.tolerance = 2
+        }
         guard !running else { rerun = true; return }
         running = true
         status = "sync.working"
         notify()
         let token = lock.withLock { generation }
         let personal = personalAllowed
-        if personal { history.setEnabled(true) }
+        if personal && enabled { history.setEnabled(true) }
+        else { importedDigest = nil; history.setPeerHistory(nil) }
         worker.async {
+            // Each old folder retries independently, even when preference sync is paused.
+            for withdrawal in withdrawals {
+                guard self.active(token) else { break }
+                do {
+                    var stale = false
+                    let root = try Self.resolve(withdrawal, stale: &stale)
+                    let folder = try PredictionSyncFolder(root: root, writer: self.writer)
+                    try folder.withdraw(Self.historySuffix) { self.active(token) }
+                    DispatchQueue.main.sync {
+                        if self.active(token) { self.pendingWithdrawals.removeAll { $0 == withdrawal } }
+                    }
+                } catch { continue }
+            }
+            guard let bookmark, self.active(token) else {
+                self.finish(token, success: true, root: nil, stale: false)
+                return
+            }
             do {
                 var stale = false
-                let root = try URL(resolvingBookmarkData: bookmark, options: [.withoutUI, .withoutMounting],
-                                   relativeTo: nil, bookmarkDataIsStale: &stale)
+                let root = try Self.resolve(bookmark, stale: &stale)
                 let folder = try PredictionSyncFolder(root: root, writer: self.writer)
+                if !personal && !withdrawals.contains(bookmark) {
+                    do { try folder.withdraw(Self.historySuffix) { self.active(token) && !self.personalAllowed } }
+                    catch {
+                        DispatchQueue.main.sync {
+                            if self.active(token) && !self.personalAllowed { self.requestWithdrawal() }
+                        }
+                    }
+                }
                 try self.exchangePreferences(folder, token: token)
-                if self.active(token) { try self.exchangePersonal(folder, enabled: personal, token: token) }
+                if personal && self.active(token) { try self.exchangePersonal(folder, token: token) }
                 self.finish(token, success: true, root: root, stale: stale)
             } catch { self.finish(token, success: false, root: nil, stale: false) }
         }
@@ -104,62 +151,82 @@ final class PredictionSync {
 
     private func active(_ token: Int) -> Bool { lock.withLock { generation == token } }
 
+    private static func resolve(_ bookmark: Data, stale: inout Bool) throws -> URL {
+        try URL(resolvingBookmarkData: bookmark, options: [.withoutUI, .withoutMounting],
+                relativeTo: nil, bookmarkDataIsStale: &stale)
+    }
+
+    private func preferences() -> Preferences {
+        Preferences(glossary: defaults.string(forKey: "predictionGlossary") ?? "",
+                    options: Dictionary(uniqueKeysWithValues: PredictionSyncLedger.optionKeys.map { ($0, defaults.bool(forKey: $0)) }))
+    }
+
     private func exchangePreferences(_ folder: PredictionSyncFolder, token: Int) throws {
         let own = folder.own(Self.ledgerSuffix)
+        let urls = try folder.files(suffix: Self.ledgerSuffix)
+        let local = DispatchQueue.main.sync { preferences() }
+        let cache = lastPreferences
+        var fingerprints: [String: Data] = [:]
+
+        if let cache, cache.generation == token, cache.local == local,
+           Set(urls.map(\.lastPathComponent)) == Set(cache.files.keys) {
+            // Recently published snapshots need only a content check, including our own file.
+            for url in urls {
+                guard active(token) else { return }
+                fingerprints[url.lastPathComponent] = Data(SHA256.hash(data: try folder.read(url, limit: 32_000_000)))
+            }
+            if fingerprints == cache.files { return }
+        }
+
         var peers: [PredictionSyncLedger] = []
         var published: PredictionSyncLedger?
-        for url in try folder.files(suffix: Self.ledgerSuffix) {
+        for url in urls {
+            guard active(token) else { return }
             let data = try folder.read(url, limit: 32_000_000)
+            fingerprints[url.lastPathComponent] = Data(SHA256.hash(data: data))
             let peer = try JSONDecoder().decode(PredictionSyncLedger.self, from: data)
             try peer.validate()
             peers.append(peer)
             if url.lastPathComponent == own.lastPathComponent { published = peer }
         }
-        // An editor can change a preference while files download. Diff and apply on the main thread
-        // against the current values, keeping our merged state locally until publication succeeds.
-        let result: PredictionSyncLedger? = try DispatchQueue.main.sync {
-            guard active(token) else { return nil }
-            let previous = try defaults.data(forKey: "predictionSyncCheckpoint").map {
-                try JSONDecoder().decode(PredictionSyncLedger.self, from: $0)
-            }
-            try previous?.validate()
-            let words = PredictionSyncLedger.terms(defaults.string(forKey: "predictionGlossary") ?? "")
-            let options = Dictionary(uniqueKeysWithValues: PredictionSyncLedger.optionKeys.map { ($0, defaults.bool(forKey: $0)) })
-            let ledger = PredictionSyncLedger.reconcile(previous: previous, peers: peers, glossary: words,
-                                                       preferences: options, writer: writer)
-            let merged = ledger.activeWords
-            var changed = false
-            if words != merged {
-                defaults.set(merged.values.sorted().joined(separator: "\n"), forKey: "predictionGlossary")
-                changed = true
-            }
-            for key in PredictionSyncLedger.optionKeys {
-                let value = ledger.options[key]?.value ?? false
-                if options[key] != value { defaults.set(value, forKey: key); changed = true }
-            }
-            if previous != ledger { defaults.set(try JSONEncoder().encode(ledger), forKey: "predictionSyncCheckpoint") }
-            if changed { NotificationCenter.default.post(name: Self.importedSettings, object: self) }
-            return ledger
+        let previous = try defaults.data(forKey: "predictionSyncCheckpoint").map {
+            try JSONDecoder().decode(PredictionSyncLedger.self, from: $0)
         }
-        guard let result, published != result else { return }
-        let data = try JSONEncoder().encode(result)
-        guard data.count <= 32_000_000 else { throw CocoaError(.fileWriteOutOfSpace) }
-        try folder.write(data, to: own) { self.active(token) }
+        try previous?.validate()
+        let words = PredictionSyncLedger.terms(local.glossary)
+        let ledger = PredictionSyncLedger.reconcile(previous: previous, peers: peers, glossary: words,
+                                                    preferences: local.options, writer: writer)
+        let merged = ledger.activeWords
+        let updated = Preferences(glossary: words == merged ? local.glossary : merged.values.sorted().joined(separator: "\n"),
+                                  options: Dictionary(uniqueKeysWithValues: PredictionSyncLedger.optionKeys.map { ($0, ledger.options[$0]?.value ?? false) }))
+        let checkpointChanged = previous != ledger
+        let needsPublication = published != ledger
+        let data = checkpointChanged || needsPublication ? try JSONEncoder().encode(ledger) : nil
+        if let data, data.count > 32_000_000 { throw CocoaError(.fileWriteOutOfSpace) }
+
+        // A user can edit the glossary while a large ledger is being validated or reconciled.
+        // Apply only to the local revision we examined. Retry promptly against any newer edits.
+        let committed = DispatchQueue.main.sync {
+            guard active(token) else { return false }
+            guard preferences() == local else { rerun = true; return false }
+            if updated.glossary != local.glossary { defaults.set(updated.glossary, forKey: "predictionGlossary") }
+            for (key, value) in updated.options where local.options[key] != value { defaults.set(value, forKey: key) }
+            if checkpointChanged, let data { defaults.set(data, forKey: "predictionSyncCheckpoint") }
+            if local != updated { NotificationCenter.default.post(name: Self.importedSettings, object: self) }
+            return true
+        }
+        guard committed else { return }
+        if needsPublication, let data {
+            try folder.write(data, to: own) { self.active(token) }
+            fingerprints[own.lastPathComponent] = Data(SHA256.hash(data: data))
+        }
+        lastPreferences = (token, updated, fingerprints)
     }
 
-    private func exchangePersonal(_ folder: PredictionSyncFolder, enabled: Bool, token: Int) throws {
+    private func exchangePersonal(_ folder: PredictionSyncFolder, token: Int) throws {
         let own = folder.own(Self.historySuffix)
         let allowed = { self.active(token) && self.personalAllowed }
-        guard enabled, allowed() else {
-            let placeholder = folder.directory.appendingPathComponent("." + own.lastPathComponent + ".icloud")
-            if FileManager.default.fileExists(atPath: own.path) || FileManager.default.fileExists(atPath: placeholder.path) {
-                try folder.write(nil, to: own) { self.active(token) && !self.personalAllowed }
-            }
-            DispatchQueue.main.sync {
-                if active(token) { importedDigest = nil; history.setPeerHistory(nil) }
-            }
-            return
-        }
+        guard allowed() else { return }
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         var source: Data?
@@ -210,7 +277,12 @@ final class PredictionSync {
                         self.defaults.set(root.path, forKey: "predictionSyncFolderPath")
                     }
                 }
-                self.status = success ? "sync.done" : "sync.retry"
+                if !self.pendingWithdrawals.isEmpty { self.status = "sync.withdrawalPending" }
+                else if !self.enabled {
+                    self.timer?.invalidate()
+                    self.timer = nil
+                    self.status = "sync.off"
+                } else { self.status = success ? "sync.done" : "sync.retry" }
                 self.notify()
             }
             if self.rerun { self.rerun = false; self.syncNow() }

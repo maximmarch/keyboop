@@ -119,17 +119,94 @@ let pruned = reopened.commit([clipboard, imported], to: archiveURL, key: { key }
 }
 check("cleanup failure follows the committed archive and leaves the clip for retry",
       pruned == .saved && deleted == ["shared"] && fs.fileExists(atPath: clipFile.path))
-let clear = reopened.commit([clipboard], to: archiveURL, key: { key }) { clip in
+// A fresh process must recover a failed deletion using only the persisted archive and journal.
+var restarted = VoiceHistoryArchive()
+_ = restarted.load(from: archiveURL) { [key] }
+let clear = restarted.commit([clipboard], to: archiveURL, key: { key }) { clip in
     deleted.append(clip)
     if clip == "shared" { try! fs.removeItem(at: clipFile) }
     return true
 }
 check("voice clear retries failed cleanup and preserves legacy clipboard",
       clear == .saved && !fs.fileExists(atPath: clipFile.path) &&
-      deleted.sorted() == ["new", "shared", "shared"] && reopened.entries == [clipboard])
+      deleted.sorted() == ["new", "shared", "shared"] && restarted.entries == [clipboard])
 let staleWrite = archive.commit([imported], to: archiveURL, key: { key }) { _ in
     fatalError("stale snapshot attempted cleanup")
 }
 check("external archive change blocks stale overwrite", staleWrite == .unavailable)
 
+let collision = HistoryEntry(date: date, text: "first call", kind: .call, sessionID: "session")
+let complete = HistoryEntry(date: date.addingTimeInterval(90), text: "full", audio: "new", kind: .call,
+                            sessionID: "session")
+let replay = HistoryPolicy.replayCall(complete, in: [collision], allowAudio: true)
+check("retry attaches missing audio and preserves the original card date",
+      replay?.count == 1 && replay?[0].date == date && replay?[0].text == "full" && replay?[0].audio == "new")
+check("duplicate and disabled audio do not replace existing data",
+      HistoryPolicy.replayCall(complete, in: replay!, allowAudio: true) == replay &&
+      HistoryPolicy.replayCall(complete, in: [collision], allowAudio: false) == [collision])
+let newFormat = try JSONEncoder().encode(complete)
+let restoredCall = try JSONDecoder().decode(HistoryEntry.self, from: newFormat)
+check("recorded call session ID survives restart", restoredCall.sessionID == complete.sessionID)
+let confirmed = HistoryPolicy.visibleVoiceEntries(initial)
+check("confirmed clear preserves legacy clipboard",
+      HistoryPolicy.clearingVoice(in: initial, confirmed: confirmed) == [clipboard])
+check("dialog cannot delete a dictation that arrived after confirmation",
+      HistoryPolicy.clearingVoice(in: initial + [imported], confirmed: confirmed) == nil)
+let cohort = (0..<21).flatMap { index in
+    [HistoryEntry(date: date, text: "i" + String(index), kind: .imported),
+     HistoryEntry(date: date, text: "c" + String(index), kind: .call)]
+}
+let reduced = HistoryPolicy.capped(cohort + [clipboard])
+check("call and import limits are independent and preserve legacy clipboard",
+      reduced.kept.count == 41 && reduced.dropped == Array(cohort.prefix(2)) && reduced.kept.contains(clipboard))
+check("time retention applies only to dictation",
+      HistoryPolicy.isExpired(voice, before: cutoff) &&
+      ![clipboard, imported, complete].contains { HistoryPolicy.isExpired($0, before: cutoff) })
+let expiryURL = directory.appendingPathComponent("expiry.enc")
+var closedHistory = VoiceHistoryArchive()
+let beforeExpiry = [voice, clipboard, imported, complete]
+_ = closedHistory.commit(beforeExpiry, to: expiryURL, key: { key }) { _ in true }
+let beforeExpiryBytes = try Data(contentsOf: expiryURL)
+var atNextLaunch = VoiceHistoryArchive()
+_ = atNextLaunch.load(from: expiryURL) { [key] }
+let unexpired = atNextLaunch.entries.filter { !HistoryPolicy.isExpired($0, before: cutoff) }
+let atLaunchBytes = try Data(contentsOf: expiryURL)
+check("expired dictation is hidden on next launch while closed history retains its bytes",
+      HistoryPolicy.lastDictation(unexpired) == nil && beforeExpiryBytes == atLaunchBytes)
+var expiredClips: [String] = []
+let onAccess = atNextLaunch.commit(unexpired, to: expiryURL, key: { key }) { expiredClips.append($0); return true }
+check("next history access prunes expired dictation and its clip, preserving other categories",
+      onAccess == .saved && atNextLaunch.entries == [clipboard, imported, complete] && expiredClips == ["shared"])
+
+// A crash after writing the deletion intent but before replacing history must preserve the live clip.
+let rollback = directory.appendingPathComponent("rollback.enc")
+var beforeFailure = VoiceHistoryArchive()
+_ = beforeFailure.commit([voice], to: rollback, key: { key }, deleteClip: { _ in true })
+_ = beforeFailure.commit([], to: rollback, key: { key }, write: failWrite, deleteClip: { _ in false })
+var afterFailure = VoiceHistoryArchive()
+_ = afterFailure.load(from: rollback) { [key] }
+let recovered = afterFailure.commit([voice], to: rollback, key: { key }, deleteClip: { _ in
+    fatalError("retry removed audio that the committed entry still uses")
+})
+check("rollback journal retry preserves live clip", recovered == .saved && afterFailure.entries == [voice])
+let journal = VoiceHistoryArchive.cleanupURL(for: rollback)
+let damaged = Data([9, 8, 7])
+try damaged.write(to: journal)
+let saved = afterFailure.commit([voice, clipboard], to: rollback, key: { key }) { _ in
+    fatalError("unverified deletion intent affected an audio file")
+}
+let archives = try fs.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+let preserved = archives.filter { $0.lastPathComponent.hasPrefix(journal.lastPathComponent + ".") }
+let originalJournal = try preserved.first.map { try Data(contentsOf: $0) }
+check("damaged deletion journal is preserved and new history can be saved",
+      saved == .saved && afterFailure.entries == [voice, clipboard] && originalJournal == damaged)
+
+let emptyURL = directory.appendingPathComponent("orphan.enc")
+try damaged.write(to: VoiceHistoryArchive.cleanupURL(for: emptyURL))
+var fresh = VoiceHistoryArchive()
+let orphaned = fresh.commit([voice], to: emptyURL, key: { key }) { _ in
+    fatalError("journal without its source archive affected an audio file")
+}
+check("an orphaned journal cannot remove audio or prevent a fresh archive",
+      orphaned == .saved && fresh.entries == [voice])
 print("\(checks) voice-history checks passed")

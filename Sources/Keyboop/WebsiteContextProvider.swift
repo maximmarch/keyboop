@@ -65,6 +65,7 @@ final class WebsiteContextProvider {
 
     static let chromeExtensionID = "pcaljdhkeklgnkmhhjikceedobcealcl"
     static let nativeHostName = "ru.keyboop.site_context"
+    private static let maxFrameBytes = 1024 * 1024
     private static let contextStaleTTL: TimeInterval = 95.0
 
     private struct ClientReport: Equatable {
@@ -83,6 +84,8 @@ final class WebsiteContextProvider {
         let fd: Int32
         let source: DispatchSourceRead?
         var buffer = Data()
+        var output = Data()
+        var writer: DispatchSourceWrite?
         var report: ClientReport?
 
         init(id: Int, fd: Int32, source: DispatchSourceRead?) {
@@ -104,13 +107,17 @@ final class WebsiteContextProvider {
     private var boundSocketPath: String?
 
     /// Последний достоверный сайт из активной вкладки браузера (для кнопок быстрого создания правила).
-    private var latestKnownActive: (domain: String, browser: SiteBrowser, windowId: Int?, tabId: Int?, at: TimeInterval)?
+    private var latestKnownActive: (domain: String, browser: SiteBrowser, windowId: Int?, tabId: Int?, at: TimeInterval, isIncognito: Bool)?
     private var lastBroadcastIdentity: String = ""
 
     /// Вызывается на главном потоке при любом изменении активного веб-контекста.
     var onContextChange: (() -> Void)?
 
-    private init() {}
+    private let rules: SiteRuleStore
+
+    init(rules: SiteRuleStore = .shared) {
+        self.rules = rules
+    }
 
     deinit {
         stop()
@@ -132,9 +139,12 @@ final class WebsiteContextProvider {
             acceptSource = nil
             serverFD = -1
             for (_, c) in clients {
+                c.writer?.cancel()
                 c.source?.cancel()
             }
             clients.removeAll()
+            lastFocusedClientID = nil
+            syncPublishedStateOnQueue()
             if let path = boundSocketPath {
                 unlink(path)
                 boundSocketPath = nil
@@ -226,25 +236,36 @@ final class WebsiteContextProvider {
             if clientFD < 0 {
                 break
             }
-            let cflags = fcntl(clientFD, F_GETFL)
-            if cflags >= 0 { _ = fcntl(clientFD, F_SETFL, cflags | O_NONBLOCK) }
-
-            let cid = nextClientID
-            nextClientID += 1
-            let src = DispatchSource.makeReadSource(fileDescriptor: clientFD, queue: queue)
-            let client = SocketClient(id: cid, fd: clientFD, source: src)
-            src.setEventHandler { [weak self] in
-                self?.readFromClientOnQueue(clientID: cid)
-            }
-            src.setCancelHandler {
-                Darwin.close(clientFD)
-            }
-            clients[cid] = client
-            src.resume()
-
-            sendJSON(["type": "status", "keyboopRunning": true], to: client)
-            sendJSON(["type": "query"], to: client)
+            registerClientOnQueue(clientFD)
         }
+    }
+
+    /// Takes ownership of a connected descriptor. Both socket endpoints use the same wire protocol.
+    func attachConnectedClient(_ fd: Int32) {
+        queue.sync { registerClientOnQueue(fd) }
+    }
+
+    private func registerClientOnQueue(_ clientFD: Int32) {
+        var suppressPipe: Int32 = 1
+        _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &suppressPipe, socklen_t(MemoryLayout<Int32>.size))
+        let cflags = fcntl(clientFD, F_GETFL)
+        if cflags >= 0 { _ = fcntl(clientFD, F_SETFL, cflags | O_NONBLOCK) }
+
+        let cid = nextClientID
+        nextClientID += 1
+        let src = DispatchSource.makeReadSource(fileDescriptor: clientFD, queue: queue)
+        let client = SocketClient(id: cid, fd: clientFD, source: src)
+        src.setEventHandler { [weak self] in
+            self?.readFromClientOnQueue(clientID: cid)
+        }
+        src.setCancelHandler {
+            Darwin.close(clientFD)
+        }
+        clients[cid] = client
+        src.resume()
+
+        sendJSON(["type": "status", "keyboopRunning": true], to: client)
+        sendJSON(["type": "query", "trackIncognito": rules.trackIncognito], to: client)
     }
 
     private func readFromClientOnQueue(clientID: Int) {
@@ -255,16 +276,19 @@ final class WebsiteContextProvider {
             if n > 0 {
                 client.buffer.append(tmp, count: n)
                 while let nl = client.buffer.firstIndex(of: 0x0A) {
+                    guard nl <= Self.maxFrameBytes else { removeClientOnQueue(clientID); return }
                     let line = client.buffer.subdata(in: 0..<nl)
                     client.buffer.removeSubrange(0...nl)
                     if !line.isEmpty {
                         handleMessageLineOnQueue(line, from: clientID)
                     }
                 }
+                if client.buffer.count > Self.maxFrameBytes { removeClientOnQueue(clientID); return }
             } else if n == 0 {
                 removeClientOnQueue(clientID)
                 return
             } else {
+                if errno == EINTR { continue }
                 if errno == EAGAIN || errno == EWOULDBLOCK {
                     return
                 }
@@ -276,6 +300,7 @@ final class WebsiteContextProvider {
 
     private func removeClientOnQueue(_ clientID: Int) {
         guard let client = clients.removeValue(forKey: clientID) else { return }
+        client.writer?.cancel()
         client.source?.cancel()
         if lastFocusedClientID == clientID {
             lastFocusedClientID = nil
@@ -293,7 +318,7 @@ final class WebsiteContextProvider {
         case "hello":
             if let client = clients[clientID] {
                 sendJSON(["type": "status", "keyboopRunning": true], to: client)
-                sendJSON(["type": "query"], to: client)
+                sendJSON(["type": "query", "trackIncognito": rules.trackIncognito], to: client)
             }
             kbLog("sites: подключён native-host расширения (клиентов: \(clients.count))")
 
@@ -310,7 +335,8 @@ final class WebsiteContextProvider {
             let isInternal = (obj["internal"] as? Bool) ?? false
             let isIncognito = (obj["incognito"] as? Bool) ?? false
             let rawDomain = obj["domain"] as? String
-            let normalizedDomain = isInternal ? nil : SiteRuleStore.normalizeObservedDomain(rawDomain)
+            let redact = isInternal || (isIncognito && !rules.trackIncognito)
+            let normalizedDomain = redact ? nil : SiteRuleStore.normalizeObservedDomain(rawDomain)
 
             let report = ClientReport(
                 browser: browser,
@@ -353,9 +379,48 @@ final class WebsiteContextProvider {
     private func sendJSON(_ obj: [String: Any], to client: SocketClient) {
         guard client.fd >= 0, var data = try? JSONSerialization.data(withJSONObject: obj) else { return }
         data.append(0x0A)
-        _ = data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return 0 }
-            return Darwin.write(client.fd, base, data.count)
+        guard clients[client.id] === client else { return }
+        guard client.output.count + data.count <= Self.maxFrameBytes else { removeClientOnQueue(client.id); return }
+        client.output.append(data)
+        drainOutput(client)
+    }
+
+    private func drainOutput(_ client: SocketClient) {
+        guard clients[client.id] === client else { return }
+        while !client.output.isEmpty {
+            let written = client.output.withUnsafeBytes { Darwin.write(client.fd, $0.baseAddress, $0.count) }
+            if written > 0 {
+                client.output.removeFirst(written)
+                continue
+            }
+            if written < 0 && errno == EINTR { continue }
+            if written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if client.writer == nil {
+                    let writer = DispatchSource.makeWriteSource(fileDescriptor: client.fd, queue: queue)
+                    writer.setEventHandler { [weak self, weak client] in
+                        if let client { self?.drainOutput(client) }
+                    }
+                    client.writer = writer
+                    writer.resume()
+                }
+                return
+            }
+            removeClientOnQueue(client.id)
+            return
+        }
+        client.writer?.cancel()
+        client.writer = nil
+    }
+
+    func privateRulePreferenceChanged() {
+        queue.async {
+            for client in Array(self.clients.values) {
+                if !self.rules.trackIncognito, client.report?.isIncognito == true {
+                    client.report?.domain = nil
+                }
+                self.sendJSON(["type": "query", "trackIncognito": self.rules.trackIncognito], to: client)
+            }
+            self.syncPublishedStateOnQueue()
         }
     }
 
@@ -364,7 +429,7 @@ final class WebsiteContextProvider {
         queue.async { [weak self] in
             guard let self else { return }
             for (_, client) in self.clients {
-                self.sendJSON(["type": "query"], to: client)
+                self.sendJSON(["type": "query", "trackIncognito": self.rules.trackIncognito], to: client)
             }
         }
     }
@@ -399,7 +464,7 @@ final class WebsiteContextProvider {
             return candidates.max(by: { $0.updatedAt < $1.updatedAt })
         }()
 
-        let trackIncognito = SiteRuleStore.shared.trackIncognito
+        let trackIncognito = rules.trackIncognito
         let newIdentity: String = {
             guard hasClients else { return "disconnected" }
             guard let r = chosen else { return "unknown" }
@@ -411,10 +476,11 @@ final class WebsiteContextProvider {
         let changed = lock.withLock { () -> Bool in
             clientsIsEmptySnapshot = !hasClients
             currentReportSnapshot = chosen
-            if let r = chosen, !r.isInternal, let dom = r.domain,
+            if let r = chosen, r.focused, !r.isInternal, let dom = r.domain,
                (!r.isIncognito || trackIncognito) {
-                latestKnownActive = (dom, r.browser, r.windowId, r.tabId, r.updatedAt)
-            } else if !hasClients || (chosen?.isInternal == true) || (chosen?.isIncognito == true && !trackIncognito) {
+                latestKnownActive = (dom, r.browser, r.windowId, r.tabId, r.updatedAt, r.isIncognito)
+            } else if chosen?.focused != false || !hasClients || (!trackIncognito && latestKnownActive?.isIncognito == true) {
+                // Keep the last public site while the user opens Keyboop's own settings.
                 latestKnownActive = nil
             }
             if newIdentity != lastBroadcastIdentity {
@@ -447,7 +513,7 @@ final class WebsiteContextProvider {
             return WebsiteContextSnapshot(status: status, receivedAt: now)
         }
 
-        guard let r = report, now - r.updatedAt <= Self.contextStaleTTL else {
+        guard let r = report, r.focused, now - r.updatedAt <= Self.contextStaleTTL else {
             return WebsiteContextSnapshot(status: .unknown, receivedAt: now)
         }
 
@@ -455,7 +521,7 @@ final class WebsiteContextProvider {
             return WebsiteContextSnapshot(status: .unknown, receivedAt: r.updatedAt)
         }
 
-        if r.isIncognito && !SiteRuleStore.shared.trackIncognito {
+        if r.isIncognito && !rules.trackIncognito {
             return WebsiteContextSnapshot(status: .incognitoBlocked, receivedAt: r.updatedAt)
         }
 
@@ -472,20 +538,21 @@ final class WebsiteContextProvider {
     // A site report is supplementary to the focused AX document. Avoid probing the extension
     // installation on the prediction worker when no bridge is connected.
     func blocksPrivateReplyContext(in bundleID: String) -> Bool {
-        guard let browser = SiteBrowser.from(bundleID: bundleID), !SiteRuleStore.shared.trackIncognito else { return false }
+        guard let browser = SiteBrowser.from(bundleID: bundleID) else { return false }
         return lock.withLock {
-            guard !clientsIsEmptySnapshot, let report = currentReportSnapshot, report.browser == browser,
-                  ProcessInfo.processInfo.systemUptime - report.updatedAt <= Self.contextStaleTTL else { return false }
+            guard !clientsIsEmptySnapshot, let report = currentReportSnapshot, report.browser == browser, report.focused,
+                  ProcessInfo.processInfo.systemUptime - report.updatedAt <= Self.contextStaleTTL else { return true }
             return report.isIncognito
         }
     }
 
     /// Возвращает последний свежий домен Chrome для быстрого создания правила из меню или Настроек.
     func activeSiteForQuickAdd() -> (domain: String, browser: SiteBrowser)? {
+        let trackIncognito = rules.trackIncognito
         let now = ProcessInfo.processInfo.systemUptime
         return lock.withLock {
             guard !clientsIsEmptySnapshot,
-                  let info = latestKnownActive,
+                  let info = latestKnownActive, !info.isIncognito || trackIncognito,
                   now - info.at <= Self.contextStaleTTL else {
                 return nil
             }
@@ -507,6 +574,7 @@ final class WebsiteContextProvider {
     func clearTestClients() {
         queue.sync {
             for (_, c) in clients {
+                c.writer?.cancel()
                 c.source?.cancel()
             }
             clients.removeAll()

@@ -15,17 +15,21 @@ import Foundation
 ///
 /// Свойства механизма:
 /// - НЕ переживает перезагрузку (TN2450) → повторно применяем при каждом старте (reconcile).
-/// - Глобальный список ремапов. Мы применяем СВОЙ ремап только если список ПУСТ, поэтому
-///   `remove` честно ставит пустой список — чужого там быть не может (инвариант apply).
-///   Если у пользователя уже есть свои ремапы (Karabiner-style) — НЕ вмешиваемся и пишем в лог.
+/// - Читаем таблицу HID перед каждым изменением. Удаляем только свою подтверждённую пару.
 /// - Снимаем: при выключении тумблера/смене комбинации, при выходе приложения. После падения
 ///   без restore ремап снимет reconcile() следующего запуска (настройка выключена → remove).
 enum CapsRemap {
     /// Виртуальный keyCode, которым LANG1 приходит в CGEventTap.
     static let lang1KeyCode: Int64 = 104
 
-    private static let mappingJSON =
-        #"{"UserKeyMapping":[{"HIDKeyboardModifierMappingSrc":0x700000039,"HIDKeyboardModifierMappingDst":0x700000090}]}"#
+    private static let queue = DispatchQueue(label: "ru.keyboop.caps-remap", qos: .userInitiated)
+    private static let statusLock = NSLock()
+    private static var lastFailure: Failure?
+    private static let source = "HIDKeyboardModifierMappingSrc"
+    private static let destination = "HIDKeyboardModifierMappingDst"
+    private static let caps: UInt64 = 0x700000039
+    private static let lang1: UInt64 = 0x700000090
+    typealias Mapping = [String: Any]
 
     /// Нужен ли ремап при текущих настройках?
     ///
@@ -45,56 +49,77 @@ enum CapsRemap {
     /// мгновенного переключения, при выходе (через removeIfOurs). Работает асинхронно (subprocess).
     static func reconcile() {
         let want = wanted
-        DispatchQueue.global(qos: .userInitiated).async {
-            want ? apply() : removeIfOurs()
-        }
+        queue.async { update(wanted: want) }
     }
 
-    /// Почему Caps-режим не включился. `nil` — всё в порядке.
-    ///
-    /// ⚠️ ЗАВЕДЕНО, ПОТОМУ ЧТО ОТКАЗ БЫЛ МОЛЧАЛИВЫМ (01.08.2026). Оба провала ниже писались только
-    /// в лог, а человек видел ровно одно: тумблер включён, Caps Lock язык не меняет. Дальше он
-    /// решает, что сломано приложение, и уходит. Отказ, о котором знает только лог, для человека
-    /// неотличим от бага — а причина у нас на руках и объясняется одной строкой.
-    enum Failure { case foreignMapping, hidutilFailed }
-    private(set) static var failure: Failure? {
-        didSet {
-            guard failure != oldValue else { return }
+    enum Failure: Equatable { case foreignMapping, hidutilFailed }
+
+    static var failure: Failure? { statusLock.withLock { lastFailure } }
+
+    static func removeIfOurs() {
+        queue.sync { update(wanted: false) }
+    }
+
+    private static func update(wanted: Bool) {
+        let result = reconcileTable(wanted: wanted, owned: AppSettings.shared.capsRemapApplied,
+            read: { run(["property", "--get", "UserKeyMapping"]).flatMap(parseTable) },
+            write: { mappings in
+                guard let data = try? JSONSerialization.data(withJSONObject: ["UserKeyMapping": mappings]),
+                      let body = String(data: data, encoding: .utf8) else { return false }
+                return run(["property", "--set", body]) != nil
+            }, setOwned: { AppSettings.shared.capsRemapApplied = $0 })
+        let changed = statusLock.withLock {
+            let changed = lastFailure != result
+            lastFailure = result
+            return changed
+        }
+        if changed {
             DispatchQueue.main.async { NotificationCenter.default.post(name: .capsRemapStatusChanged, object: nil) }
         }
     }
 
-    private static func apply() {
-        guard !AppSettings.shared.capsRemapApplied else {
-            // Наш флаг стоит, но после перезагрузки системный список мог обнулиться — переприменяем.
-            _ = run(["property", "--set", mappingJSON])
-            return
+    // hidutil prints an OpenStep property list, whose integer values can parse as strings.
+    static func parseTable(_ raw: String) -> [Mapping]? {
+        if raw.trimmingCharacters(in: .whitespacesAndNewlines) == "(null)" { return [] }
+        let data = Data(raw.utf8)
+        let value = (try? PropertyListSerialization.propertyList(from: data, format: nil))
+            ?? (try? JSONSerialization.jsonObject(with: data))
+        guard let mappings = value as? [Mapping] else { return nil }
+        var result: [Mapping] = []
+        for var mapping in mappings {
+            guard let src = usage(mapping[source]), let dst = usage(mapping[destination]) else { return nil }
+            mapping[source] = NSNumber(value: src)
+            mapping[destination] = NSNumber(value: dst)
+            result.append(mapping)
         }
-        let cur = run(["property", "--get", "UserKeyMapping"]) ?? ""
-        let empty = cur.contains("(null)") || !cur.contains("HIDKeyboardModifierMappingSrc")
-        guard empty else {
-            // Чужие ремапы клавиш (hidutil/Karabiner-скрипты). Молча перезаписать = сломать чужое.
-            kbLog("caps: у системы уже есть свои ремапы клавиш — Caps-режим их не трогает и НЕ активирован; сообщите нам через «Сообщить о проблеме…»")
-            failure = .foreignMapping
-            return
-        }
-        if run(["property", "--set", mappingJSON]) != nil {
-            AppSettings.shared.capsRemapApplied = true
-            failure = nil
-            kbLog("caps: ремап Caps→LANG1 применён (hidutil), капс-замок отключён на время режима")
-        } else {
-            failure = .hidutilFailed
-            kbLog("caps: hidutil не отработал — Caps-режим не активирован")
-        }
+        return result
     }
 
-    static func removeIfOurs() {
-        failure = nil   // режим выключают — жаловаться больше не на что
-        guard AppSettings.shared.capsRemapApplied else { return }
-        // Инвариант apply: наш ремап ставился только в ПУСТОЙ список → пустой список = «как было».
-        _ = run(["property", "--set", #"{"UserKeyMapping":[]}"#])
-        AppSettings.shared.capsRemapApplied = false
-        kbLog("caps: ремап Caps→LANG1 снят, капс снова обычный")
+    private static func usage(_ value: Any?) -> UInt64? {
+        if let n = value as? NSNumber { return UInt64(n.stringValue) }
+        guard let s = value as? String else { return nil }
+        return s.lowercased().hasPrefix("0x") ? UInt64(s.dropFirst(2), radix: 16) : UInt64(s)
+    }
+
+    static func reconcileTable(wanted: Bool, owned: Bool, read: () -> [Mapping]?,
+                               write: ([Mapping]) -> Bool, setOwned: (Bool) -> Void) -> Failure? {
+        if !wanted && !owned { return nil }
+        guard var table = read() else { return .hidutilFailed }
+        let matches: (Mapping) -> Bool = { usage($0[source]) == caps && usage($0[destination]) == lang1 }
+        if wanted {
+            if table.contains(where: matches) { return owned ? nil : .foreignMapping }
+            // A user replacing the Caps rule takes ownership of the key.
+            guard !table.contains(where: { usage($0[source]) == caps }) else { return .foreignMapping }
+            table.append([source: NSNumber(value: caps), destination: NSNumber(value: lang1)])
+            setOwned(true) // A crash or ambiguous write must leave a cleanup obligation.
+        } else {
+            guard table.contains(where: matches) else { setOwned(false); return nil }
+            table.removeAll(where: matches)
+        }
+        guard write(table), let confirmed = read(),
+              confirmed.contains(where: matches) == wanted else { return .hidutilFailed }
+        setOwned(wanted)
+        return nil
     }
 
     /// Синхронный вызов hidutil; nil = не запустился/ненулевой код выхода.

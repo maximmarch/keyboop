@@ -149,6 +149,7 @@ struct SnippetV2: Codable, Identifiable, Equatable {
 }
 
 enum SnippetStoreError: Error, Equatable {
+    case unreadableArchive
     case emptyTrigger
     case triggerContainsWhitespace
     case duplicateCanonicalTrigger(existingID: UUID, existingTrigger: String)
@@ -171,6 +172,7 @@ final class SnippetStore {
     private let legacyDictKey = "snippets"
     private let lock = NSLock()
 
+    private(set) var archiveUnavailable = false
     private var orderedSnippets: [SnippetV2] = []
     private var byCanonical: [String: SnippetV2] = [:]
 
@@ -189,8 +191,14 @@ final class SnippetStore {
         lock.lock()
         defer { lock.unlock() }
 
-        if let raw = d.data(forKey: v2Key),
-           let decoded = try? JSONDecoder().decode([SnippetV2].self, from: raw) {
+        if d.object(forKey: v2Key) != nil {
+            guard let raw = d.data(forKey: v2Key),
+                  let decoded = try? JSONDecoder().decode([SnippetV2].self, from: raw),
+                  decoded.allSatisfy({ $0.schemaVersion == SnippetV2.currentSchemaVersion }),
+                  Set(decoded.map(\.id)).count == decoded.count else {
+                archiveUnavailable = true
+                return
+            }
             orderedSnippets = normalizeOrder(decoded)
             rebuildIndex()
             return
@@ -198,7 +206,10 @@ final class SnippetStore {
 
         // Одноразовая миграция V1 → V2 с сохранением порядка и содержимого старых сниппетов.
         let now = Date()
-        let rawPairs = loadLegacyPairsLocked()
+        guard let rawPairs = loadLegacyPairsLocked() else {
+            archiveUnavailable = true
+            return
+        }
         var migrated: [SnippetV2] = []
         var seenCanonical = Set<String>()
 
@@ -226,17 +237,17 @@ final class SnippetStore {
 
         orderedSnippets = normalizeOrder(migrated)
         rebuildIndex()
-        persistV2Locked()
+        // The legacy values are also a recovery source. Publish only the new format during migration.
+        if let encoded = try? JSONEncoder().encode(orderedSnippets) { d.set(encoded, forKey: v2Key) }
     }
 
-    private func loadLegacyPairsLocked() -> [(String, String)] {
-        if let raw = d.array(forKey: legacyOrderedKey) as? [[String]] {
-            return raw.compactMap { row in
-                guard row.count >= 2 else { return nil }
-                return (row[0], row[1])
-            }
+    private func loadLegacyPairsLocked() -> [(String, String)]? {
+        if let value = d.object(forKey: legacyOrderedKey) {
+            guard let rows = value as? [[String]], rows.allSatisfy({ $0.count >= 2 }) else { return nil }
+            return rows.map { ($0[0], $0[1]) }
         }
-        if let legacy = d.dictionary(forKey: legacyDictKey) as? [String: String] {
+        if let value = d.object(forKey: legacyDictKey) {
+            guard let legacy = value as? [String: String] else { return nil }
             return legacy.keys.sorted().map { ($0, legacy[$0] ?? "") }
         }
         return []
@@ -290,6 +301,7 @@ final class SnippetStore {
     // MARK: - Rich V2 CRUD
 
     func syncInlineRows(_ rows: [(id: UUID?, trigger: String, body: String)]) -> [UUID?] {
+        guard !archiveUnavailable else { return rows.map(\.id) }
         lock.lock()
         let existingByID = Dictionary(uniqueKeysWithValues: orderedSnippets.map { ($0.id, $0) })
         let now = Date()
@@ -369,6 +381,7 @@ final class SnippetStore {
     }
 
     func upsert(_ snippet: SnippetV2) throws {
+        guard !archiveUnavailable else { throw SnippetStoreError.unreadableArchive }
         var cleaned = snippet
         cleaned.trigger = snippet.trigger.trimmingCharacters(in: .whitespaces)
         cleaned.updatedAt = Date()
@@ -415,6 +428,7 @@ final class SnippetStore {
     }
 
     func remove(id: UUID) {
+        guard !archiveUnavailable else { return }
         lock.lock()
         let before = orderedSnippets.count
         orderedSnippets.removeAll { $0.id == id }
@@ -431,6 +445,7 @@ final class SnippetStore {
     }
 
     func setEnabled(id: UUID, enabled: Bool) throws {
+        guard !archiveUnavailable else { throw SnippetStoreError.unreadableArchive }
         lock.lock()
         guard let idx = orderedSnippets.firstIndex(where: { $0.id == id }) else {
             lock.unlock()
@@ -465,6 +480,7 @@ final class SnippetStore {
     }
 
     func setAll(_ pairs: [(String, String)]) {
+        guard !archiveUnavailable else { return }
         lock.lock()
         let existing = orderedSnippets
         var remainingByCanon: [String: [SnippetV2]] = [:]

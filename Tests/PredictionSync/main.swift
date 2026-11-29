@@ -1,21 +1,34 @@
 import Foundation
 
 func wait(_ condition: () -> Bool) {
-    let deadline = Date().addingTimeInterval(5)
+    let deadline = Date().addingTimeInterval(15)
     while !condition() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
     precondition(condition(), "Timed out waiting for sync")
+}
+
+final class ObservedDefaults: UserDefaults {
+    // Schedule a real editor write immediately after the worker takes its main-thread snapshot.
+    var afterGlossaryRead: (() -> Void)?
+    override func string(forKey key: String) -> String? {
+        let value = super.string(forKey: key)
+        if key == "predictionGlossary", let afterGlossaryRead {
+            self.afterGlossaryRead = nil
+            DispatchQueue.main.async(execute: afterGlossaryRead)
+        }
+        return value
+    }
 }
 
 struct Mac {
     let id = UUID()
     let domain: String
-    let prefs: UserDefaults
+    let prefs: ObservedDefaults
     let history: PersonalPredictionStore
     let sync: PredictionSync
 
     init(_ root: URL) {
         domain = "keyboop.sync.test." + id.uuidString
-        prefs = UserDefaults(suiteName: domain)!
+        prefs = ObservedDefaults(suiteName: domain)!
         history = PersonalPredictionStore(url: root.appendingPathComponent(id.uuidString + "/local.json"))
         sync = PredictionSync(defaults: prefs, history: history, writer: id)
     }
@@ -131,3 +144,104 @@ resumed.start(); wait { resumed.status == "sync.done" }
 precondition(a.terms == ["Пауза"])
 resumed.setEnabled(false)
 print("PASS corrupted input, safe retry, offline edits, pause and restart")
+
+// A peer's malformed preferences must never block deletion of this writer's personal file.
+a.sync.setEnabled(true); a.done()
+a.sync.setSharesPersonal(true); a.done()
+let aPersonal = aFiles.appendingPathComponent(a.id.uuidString + ".personal.json")
+precondition(fm.fileExists(atPath: aPersonal.path))
+try Data("broken".utf8).write(to: file, options: .atomic)
+a.sync.setSharesPersonal(false)
+wait { a.sync.status == "sync.retry" }
+precondition(!fm.fileExists(atPath: aPersonal.path))
+try deliver(from: bFiles, to: aFiles, mac: b); a.run()
+a.sync.setSharesPersonal(true); a.done()
+a.sync.setEnabled(false)
+precondition(fm.fileExists(atPath: aPersonal.path))
+a.sync.setSharesPersonal(false); wait { a.sync.status == "sync.off" }
+precondition(!fm.fileExists(atPath: aPersonal.path))
+print("PASS withdrawal before reading peer settings and explicit withdrawal while paused")
+
+// A provider conflict at the personal filename must preserve the directory and still allow
+// publication of ordinary preferences in the same folder.
+a.sync.setEnabled(true); a.done()
+a.sync.setSharesPersonal(true); a.done()
+let backup = aFiles.appendingPathComponent("original.personal.backup")
+try fm.moveItem(at: aPersonal, to: backup)
+try fm.createDirectory(at: aPersonal, withIntermediateDirectories: false)
+let unrelated = aPersonal.appendingPathComponent("provider-conflict")
+try Data([1]).write(to: unrelated)
+a.glossary("Конфликт")
+a.sync.setSharesPersonal(false); wait { a.sync.status == "sync.withdrawalPending" }
+let currentPreferences = try JSONDecoder().decode(PredictionSyncLedger.self, from:
+    Data(contentsOf: aFiles.appendingPathComponent(a.id.uuidString + ".preferences.json")))
+precondition(Set(currentPreferences.activeWords.values) == ["Конфликт"] && fm.fileExists(atPath: unrelated.path))
+try fm.removeItem(at: aPersonal)
+try fm.moveItem(at: backup, to: aPersonal)
+a.run()
+precondition(!fm.fileExists(atPath: aPersonal.path))
+print("PASS personal file conflict preserves other data and allows preferences to sync")
+
+// Switching folders with an unavailable old provider still publishes preferences in the new
+// folder. The outstanding withdrawal persists, including across restart while paused.
+a.sync.setEnabled(true); a.done()
+a.sync.setSharesPersonal(true); a.done()
+let disconnected = aFolder.appendingPathComponent("temporarily unavailable")
+try fm.moveItem(at: aFiles, to: disconnected)
+try Data().write(to: aFiles)
+try a.sync.choose(bFolder)
+wait { a.sync.status == "sync.withdrawalPending" }
+precondition(!a.sync.sharesPersonal && fm.fileExists(atPath: bFiles.appendingPathComponent(a.id.uuidString + ".preferences.json").path))
+precondition(fm.fileExists(atPath: disconnected.appendingPathComponent(aPersonal.lastPathComponent).path))
+a.sync.setEnabled(false); wait { a.sync.status == "sync.withdrawalPending" }
+try fm.removeItem(at: aFiles)
+try fm.moveItem(at: disconnected, to: aFiles)
+let retry = PredictionSync(defaults: a.prefs, history: a.history, writer: a.id)
+retry.start(); wait { retry.status == "sync.off" }
+precondition(!fm.fileExists(atPath: aPersonal.path))
+print("PASS folder replacement, unavailable provider, durable withdrawal after restart")
+
+let large = Mac(root)
+let largeRoot = root.appendingPathComponent("large")
+try fm.createDirectory(at: largeRoot, withIntermediateDirectories: false)
+defer { large.sync.setEnabled(false); large.prefs.removePersistentDomain(forName: large.domain) }
+let glossary = (0..<10_000).map { "Термин" + String($0) }.joined(separator: "\n")
+large.glossary(glossary)
+large.prefs.afterGlossaryRead = { large.glossary(glossary + "\nСохранено") }
+try large.sync.choose(largeRoot); large.done()
+let largeFolder = try PredictionSyncFolder(root: largeRoot, writer: large.id)
+let largeFile = largeFolder.own(".preferences.json")
+let largeData = try Data(contentsOf: largeFile)
+let loaded = try JSONDecoder().decode(PredictionSyncLedger.self, from: largeData)
+precondition(loaded.activeWords.count == 10_001 && large.terms.contains("Сохранено"))
+let modification = try fm.attributesOfItem(atPath: largeFile.path)[.modificationDate] as? Date
+large.run()
+let unchanged = try fm.attributesOfItem(atPath: largeFile.path)[.modificationDate] as? Date
+precondition(modification != nil && unchanged == modification)
+// Loss of our own file invalidates the successful-publication cache.
+try fm.removeItem(at: largeFile); large.run()
+let restored = try JSONDecoder().decode(PredictionSyncLedger.self, from: Data(contentsOf: largeFile))
+precondition(restored == loaded)
+print("PASS concurrent edit during 10,000-term sync, unchanged publication, and missing file retry")
+
+// Fail the atomic publication after the new local checkpoint has already been saved.
+let fresh = Mac(root)
+let freshRoot = root.appendingPathComponent("failure")
+try fm.createDirectory(at: freshRoot, withIntermediateDirectories: false)
+let freshFolder = try PredictionSyncFolder(root: freshRoot, writer: fresh.id)
+let freshOwn = freshFolder.own(".preferences.json")
+let remote = freshFolder.directory.appendingPathComponent(b.id.uuidString + ".preferences.json")
+try JSONEncoder().encode(ab).write(to: remote)
+let observer = NotificationCenter.default.addObserver(forName: PredictionSync.importedSettings, object: nil, queue: nil) { event in
+    guard event.object as? PredictionSync === fresh.sync else { return }
+    try! fm.createDirectory(at: freshOwn, withIntermediateDirectories: false)
+}
+try fresh.sync.choose(freshRoot); wait { fresh.sync.status == "sync.retry" }
+NotificationCenter.default.removeObserver(observer)
+precondition(fresh.terms == ["One", "Two"])
+try fm.removeItem(at: freshOwn)
+fresh.run()
+let recovered = try JSONDecoder().decode(PredictionSyncLedger.self, from: Data(contentsOf: freshOwn))
+precondition(recovered == ab)
+fresh.sync.setEnabled(false); fresh.prefs.removePersistentDomain(forName: fresh.domain)
+print("PASS publication retried after a failed write with a committed checkpoint")

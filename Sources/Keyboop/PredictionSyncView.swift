@@ -52,9 +52,9 @@ final class PredictionSyncView: NSStackView {
     @objc private func refresh() {
         toggle.isHidden = sync.folderPath == nil
         toggle.title = L10n.t(sync.enabled ? "sync.pause" : "sync.resume")
-        now.isHidden = !sync.enabled
+        now.isHidden = !sync.enabled && sync.status != "sync.withdrawalPending"
         now.isEnabled = sync.status != "sync.working"
-        personal.isEnabled = sync.enabled
+        personal.isEnabled = sync.enabled || sync.sharesPersonal
         personal.state = sync.sharesPersonal ? .on : .off
         var lines = [sync.folderPath, L10n.t(sync.status)].compactMap { $0 }
         if sync.enabled, sync.sharesPersonal, !AppSettings.shared.personalPredictionEnabled {

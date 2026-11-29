@@ -189,6 +189,11 @@ else
     echo "  Bundle оставляю без изменений."
     exit 1
   fi
+fi
+python3 script/configure-updates.py
+bash script/prepare-build-deps.sh --check
+if [ "$FRESH_BUILD" != 1 ]; then
+  [ -z "$(keyboop_process_pids "$EXECUTABLE" blocking)" ] || { echo "Bundle became active" >&2; exit 1; }
   rm -rf "$APP"
 fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -291,6 +296,7 @@ fi
 
 # Языковые данные (триграммы/словари) в bundle Resources
 cp THIRD_PARTY.md "$APP/Contents/Resources/THIRD_PARTY.md"
+bash tools/package-notices.sh "$APP"
 cp Sources/Keyboop/Resources/*.json "$APP/Contents/Resources/" 2>/dev/null || echo "  (нет Resources/*.json — детектор будет без данных)"
 # Знак Keyboop (template) для waveform в строке меню
 cp Sources/Keyboop/Resources/menubar-mark.png "$APP/Contents/Resources/" 2>/dev/null || echo "  (нет menubar-mark.png — значок будет вектором-фолбэком)"
@@ -374,7 +380,6 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>NSHumanReadableCopyright</key><string>Keyboop — free &amp; open source</string>
     <!-- Sparkle (автообновления). В форке апстримный appcast keyboop.com отключён по умолчанию
          и для dev, и для release-сборок; при необходимости свой URL можно передать через KEYBOOP_FEED_URL. -->
-    <key>SUPublicEDKey</key>                   <string>JHgcY6qatoAU6Tdo02B7mHgfceMyfdPWXqwWQiMESmY=</string>
     <key>SUEnableAutomaticChecks</key>         <true/>
     <key>SUAutomaticallyUpdate</key>           <true/>
     <key>SUEnableSystemProfiling</key>         <false/>
@@ -416,10 +421,7 @@ PLIST
 BUILD_STAMP="$(date '+%Y-%m-%d %H:%M')"
 sed -i '' "s/__BUILD_STAMP__/$BUILD_STAMP/" "$APP/Contents/Info.plist"
 
-if [ "${KEYBOOP_RELEASE:-}" = "1" ] && [ -n "${KEYBOOP_FEED_URL:-}" ]; then
-  /usr/libexec/PlistBuddy -c "Add :SUFeedURL string $KEYBOOP_FEED_URL" "$APP/Contents/Info.plist" 2>/dev/null \
-    || /usr/libexec/PlistBuddy -c "Set :SUFeedURL $KEYBOOP_FEED_URL" "$APP/Contents/Info.plist"
-fi
+python3 script/configure-updates.py "$APP/Contents/Info.plist"
 
 # M4 (фикс инцидента 14.06): dev-сборкам — ОТДЕЛЬНЫЙ bundle id, чтобы они физически НЕ могли
 # перехватить TCC/Accessibility у боевой ru.keyboop.app (две сборки с одним id, но разной подписью →
@@ -486,7 +488,7 @@ fi
 # Битый бандл → trustd видит сломанную подпись → TCC переспрашивает Accessibility каждый раз.
 # Прецедент (2026-06-09): ручной 'cp -R Keyboop.app /Applications/Keyboop.app' при существующем
 # приёмнике вложил бандл внутрь (Keyboop.app/Keyboop.app) → unsealed contents → слетал TCC, и
-# запускалась СТАРАЯ версия. Установку делать ТОЛЬКО через install-local.sh (rm -rf + cp -R).
+# запускалась СТАРАЯ версия. DEV устанавливается через install-local.sh с проверкой staging на целевом томе и атомарной заменой.
 if codesign --verify --deep --strict "$APP" 2>/dev/null; then
   echo "  проверка: codesign --deep --strict OK (бандл запечатан, TCC стабилен)"
 else
@@ -495,5 +497,10 @@ else
   exit 1
 fi
 
+if [ "${KEYBOOP_RELEASE:-}" = "1" ]; then
+  # A release is distributable only if the app was signed with a Developer ID Application certificate.
+  codesign --verify --strict -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$APP"
+fi
+
 echo "✓ Готово: $APP"
-echo "  Запуск:  open \"$APP\"  (или bash install-local.sh — чистая установка в /Applications)"
+echo "  Запуск:  open \"$APP\"  (или bash install-local.sh — проверенная установка в /Applications/Keyboop Dev.app)"

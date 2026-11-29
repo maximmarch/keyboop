@@ -4,6 +4,14 @@
 
 - Add GigaAM v4 for Russian and English and GigaAM Multilingual v2 for 21 languages. Both offer local INT8 CPU recognition and, on Apple Silicon with macOS 15 or later, FP16 Core ML encoders with GPU support.
 
+- Preserve audio at file boundaries, distinguish incomplete recognition, and recover interrupted calls using a stable session identifier.
+- Validate the target before deferred text insertion, release hold-to-talk when the input hook loses state, and preserve unrelated Caps Lock mappings.
+- Confirm bulk history deletion, retry pending clip cleanup after restarting, and preserve unreadable snippet data for recovery.
+- Move glossary exchange off the main thread, retry revocation of shared personal vocabulary, and protect numbers and negations in proofreading.
+- Store external transcription post-processing credentials in Keychain, require HTTPS for remote endpoints, and keep the original transcript when a server signals truncation.
+- Build the language picker from the selected ASR model. Keep private Chrome domains out of extension session storage and reject stale tab reports.
+- Verify native dependency versions and include their notices in packaged builds. Development installs use a separate app path and roll back on failure. Release builds can select their own Sparkle feed and public key.
+
 ## 0.6.2 — 2026-11-22
 
 - Sync predictive typing glossaries and five preferences through a user-selected shared folder. Concurrent word additions merge, and deletions propagate across Macs.

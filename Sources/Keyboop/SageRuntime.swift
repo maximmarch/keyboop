@@ -84,6 +84,26 @@ final class SageRuntime {
     private var downloadJob: Download?
     private var correction: Correction?
     private var stateValue: State = .missing
+    // Owned exclusively by the serial correction worker. Replacements and in-place edits
+    // change the file identity even when the downloaded model keeps the same filename.
+    private struct TokenizerFile: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let changedSeconds: Int
+        let changedNanoseconds: Int
+
+        init(_ url: URL) throws {
+            var value = stat()
+            guard lstat(url.path, &value) == 0, value.st_mode & S_IFMT == S_IFREG else { throw Failure.integrity }
+            device = value.st_dev
+            inode = value.st_ino
+            size = value.st_size
+            changedSeconds = value.st_ctimespec.tv_sec
+            changedNanoseconds = value.st_ctimespec.tv_nsec
+        }
+    }
+    private var cachedTokenizer: (files: [TokenizerFile], value: SageTokenizer)?
 
     static let maxInputBytes = 4096
     static let dictationBudget: TimeInterval = 3
@@ -145,6 +165,7 @@ final class SageRuntime {
                 if FileManager.default.fileExists(atPath: self.directory.path) {
                     try FileManager.default.removeItem(at: self.directory)
                 }
+                self.worker.async { self.cachedTokenizer = nil }
                 self.update(self.installedState())
             } catch {
                 self.update(.failed(.install))
@@ -162,6 +183,7 @@ final class SageRuntime {
                         try FileManager.default.removeItem(at: directory)
                     }
                     try FileManager.default.moveItem(at: job.staging, to: directory)
+                    worker.async { self.cachedTokenizer = nil }
                 }
                 finishDownload(job, state: .ready)
             } catch {
@@ -294,9 +316,18 @@ final class SageRuntime {
     private func runCorrection(_ text: String, job: Correction) throws -> String {
         let tokenizer: SageTokenizer
         do {
-            tokenizer = try SageTokenizer(vocabulary: directory.appendingPathComponent("vocab.json"),
-                                          merges: directory.appendingPathComponent("merges.txt"))
+            let vocabulary = directory.appendingPathComponent("vocab.json")
+            let merges = directory.appendingPathComponent("merges.txt")
+            let files = try [TokenizerFile(vocabulary), TokenizerFile(merges)]
+            if let cachedTokenizer, cachedTokenizer.files == files {
+                tokenizer = cachedTokenizer.value
+            } else {
+                tokenizer = try SageTokenizer(vocabulary: vocabulary, merges: merges)
+                guard try files == [TokenizerFile(vocabulary), TokenizerFile(merges)] else { throw Failure.integrity }
+                cachedTokenizer = (files, tokenizer)
+            }
         } catch {
+            cachedTokenizer = nil
             throw Failure.integrity
         }
         let ids: [Int64]
@@ -384,6 +415,7 @@ final class SageRuntime {
         queue.sync {
             discardDownload()
             cancelCorrection()
+            worker.async { self.cachedTokenizer = nil }
             update(installedState())
         }
     }

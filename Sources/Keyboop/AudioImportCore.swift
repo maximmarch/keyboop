@@ -61,7 +61,7 @@ final class AudioChunker {
     private var buffer: [Float] = []           // текущий кусок (только с момента первой речи)
     private var frameRMS: [Float] = []         // RMS кадров текущего куска, по одному на кадр
     private var speechSeen = false
-    private var silenceRun = 0                 // подряд тихих кадров в конце буфера
+    private var silentSamples = 0              // подряд тихих сэмплов в конце буфера
     private var gapFrames = 0                  // тихих кадров, отрезанных перед текущим куском
     private var consumed = 0                   // сколько сэмплов принято всего
     private var chunkStart = 0                 // индекс сэмпла, с которого начался буфер
@@ -81,39 +81,45 @@ final class AudioChunker {
         return out
     }
 
-    /// Остаток после конца файла. nil, если в остатке не было речи.
-    func flush() -> AudioChunk? {
+    /// The last, possibly short frame can itself cross a split. Deliver both the split
+    /// and any remaining speech, without inventing samples beyond the input.
+    func flush() -> [AudioChunk] {
+        var chunks: [AudioChunk] = []
         if !pending.isEmpty {
-            let tail = pending; pending = []
-            let padded = tail + [Float](repeating: 0, count: max(0, frame - tail.count))
-            _ = push(frame: padded)
+            let last = pending
+            pending.removeAll()
+            if let ready = push(frame: last) { chunks.append(ready) }
         }
-        guard speechSeen, !buffer.isEmpty else { return nil }
-        let chunk = emit(upTo: buffer.count - silenceRun * frame)
-        buffer.removeAll(); frameRMS.removeAll(); speechSeen = false; silenceRun = 0
-        return chunk
+        if speechSeen && buffer.count > silentSamples {
+            chunks.append(emit(upTo: buffer.count - silentSamples))
+        }
+        buffer.removeAll()
+        frameRMS.removeAll()
+        speechSeen = false
+        silentSamples = 0
+        return chunks
     }
 
     private func push(frame slice: [Float]) -> AudioChunk? {
-        consumed += frame
+        consumed += slice.count
         let rms = Self.rms(slice)
         let quiet = rms < P.silenceRMS
         if !speechSeen {
             if quiet { gapFrames += 1; return nil }   // ведущую тишину не копим, только считаем
             speechSeen = true
-            chunkStart = consumed - frame
+            chunkStart = consumed - slice.count
         }
         buffer.append(contentsOf: slice)
         frameRMS.append(rms)
-        silenceRun = quiet ? silenceRun + 1 : 0
+        silentSamples = quiet ? silentSamples + slice.count : 0
 
         let seconds = Double(buffer.count) / Double(P.sampleRate)
-        if seconds >= P.minChunkSeconds, Double(silenceRun) * P.frameSeconds >= P.silenceMinSeconds {
+        if seconds >= P.minChunkSeconds, Double(silentSamples) / Double(P.sampleRate) >= P.silenceMinSeconds {
             // Режем по началу тишины: кусок заканчивается сразу после речи, тишина уходит в gap.
-            let chunk = emit(upTo: buffer.count - silenceRun * frame)
-            gapFrames = silenceRun
+            let chunk = emit(upTo: buffer.count - silentSamples)
+            gapFrames = silentSamples / frame
             buffer.removeAll(keepingCapacity: true); frameRMS.removeAll(keepingCapacity: true)
-            speechSeen = false; silenceRun = 0
+            speechSeen = false; silentSamples = 0
             return chunk
         }
         if seconds >= P.maxChunkSeconds {
@@ -128,9 +134,9 @@ final class AudioChunker {
             buffer = tail; frameRMS = tailRMS
             chunkStart += cut
             gapFrames = 0
-            silenceRun = tailRMS.reversed().prefix { $0 < P.silenceRMS }.count
+            silentSamples = tailRMS.reversed().prefix { $0 < P.silenceRMS }.count * frame
             speechSeen = tailRMS.contains { $0 >= P.silenceRMS }
-            if !speechSeen { buffer.removeAll(); frameRMS.removeAll(); gapFrames = tailRMS.count; silenceRun = 0 }
+            if !speechSeen { buffer.removeAll(); frameRMS.removeAll(); gapFrames = tailRMS.count; silentSamples = 0 }
             return chunk
         }
         return nil

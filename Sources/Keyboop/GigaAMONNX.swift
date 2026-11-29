@@ -6,17 +6,72 @@ import Metal
 /// Full-context GigaAM RNN-T recognition using the bundled ONNX Runtime.
 /// Each instance is confined to the transcription queue except for cancellation.
 final class GigaAMONNX {
+    /// Each asynchronous Metal prediction owns its inputs. A late framework completion
+    /// can only finish that request, even if a new utterance has already started.
+    private final class Prediction {
+        private final class Request {
+            var task: Task<Void, Never>?
+            var finished = false
+            var output: MLFeatureProvider?
+        }
+
+        private let condition = NSCondition()
+        private var current: Request?
+        private var cancelled = false
+
+        func setCancelled(_ value: Bool) {
+            condition.lock()
+            cancelled = value
+            let task = value ? current?.task : nil
+            if value {
+                condition.broadcast()
+            }
+            condition.unlock()
+            task?.cancel()
+        }
+
+        @available(macOS 14, *)
+        func run(_ model: MLModel, inputs: MLDictionaryFeatureProvider) -> MLFeatureProvider? {
+            condition.lock()
+            defer { condition.unlock() }
+            guard !cancelled else { return nil }
+            let request = Request()
+            current = request
+            request.task = Task.detached {
+                let output = try? await model.prediction(from: inputs)
+                self.complete(request, output: output)
+            }
+            while !request.finished && !cancelled { condition.wait() }
+            current = nil
+            request.task = nil
+            return cancelled ? nil : request.output
+        }
+
+        private func complete(_ request: Request, output: MLFeatureProvider?) {
+            condition.lock()
+            defer { condition.unlock() }
+            guard current === request else { return }
+            request.output = output
+            request.finished = true
+            condition.signal()
+        }
+    }
+
+    private let prediction = Prediction()
     private struct API {
         typealias Open = @convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>, UnsafePointer<CChar>, Int32) -> OpaquePointer?
         typealias OpenCoreML = @convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>, UnsafePointer<CChar>, Int32, Bool) -> OpaquePointer?
         typealias Close = @convention(c) (OpaquePointer) -> Void
         typealias Run = @convention(c) (OpaquePointer, UnsafePointer<Float>, Int32, Int32) -> UnsafePointer<CChar>?
+        typealias Predict = @convention(c) (UnsafeMutableRawPointer, UnsafeMutableRawPointer, UnsafeMutableRawPointer) -> UnsafeMutableRawPointer?
+        typealias SetPredictor = @convention(c) (OpaquePointer, UnsafeMutableRawPointer, Predict) -> Void
         typealias Abort = @convention(c) (OpaquePointer, Bool) -> Void
 
         let open: Open
         let openCoreML: OpenCoreML
         let close: Close
         let run: Run
+        let setPredictor: SetPredictor
         let abort: Abort
 
         init?() {
@@ -29,6 +84,7 @@ final class GigaAMONNX {
                   let openCoreML = dlsym(handle, "keyboop_gigaam_open_coreml"),
                   let close = dlsym(handle, "keyboop_gigaam_close"),
                   let run = dlsym(handle, "keyboop_gigaam_run"),
+                  let setPredictor = dlsym(handle, "keyboop_gigaam_set_predictor"),
                   let abort = dlsym(handle, "keyboop_gigaam_abort") else {
                 dlclose(handle)
                 return nil
@@ -37,6 +93,7 @@ final class GigaAMONNX {
             self.openCoreML = unsafeBitCast(openCoreML, to: OpenCoreML.self)
             self.close = unsafeBitCast(close, to: Close.self)
             self.run = unsafeBitCast(run, to: Run.self)
+            self.setPredictor = unsafeBitCast(setPredictor, to: SetPredictor.self)
             self.abort = unsafeBitCast(abort, to: Abort.self)
         }
     }
@@ -58,6 +115,14 @@ final class GigaAMONNX {
             guard let loaded = Self.loadCoreML(in: root, open: { url in
                 api.openCoreML(url.path, advance, tokenizer, Int32(threads), cpuOnly)
             }) else { return nil }
+            api.setPredictor(loaded, Unmanaged.passUnretained(prediction).toOpaque()) { context, model, inputs in
+                guard #available(macOS 14, *) else { return nil }
+                let runner = Unmanaged<Prediction>.fromOpaque(context).takeUnretainedValue()
+                let network = Unmanaged<MLModel>.fromOpaque(model).takeUnretainedValue()
+                let features = Unmanaged<MLDictionaryFeatureProvider>.fromOpaque(inputs).takeUnretainedValue()
+                guard let output = runner.run(network, inputs: features) else { return nil }
+                return Unmanaged.passRetained(output as AnyObject).toOpaque()
+            }
             self.handle = loaded
             backend = cpuOnly ? "coreml-cpu" : "coreml-cpu+gpu"
             maxSamples = 16 * 16_000
@@ -94,7 +159,10 @@ final class GigaAMONNX {
 
     deinit { api.close(handle) }
 
-    func setAborted(_ value: Bool) { api.abort(handle, value) }
+    func setAborted(_ value: Bool) {
+        api.abort(handle, value)
+        prediction.setCancelled(value)
+    }
 
     func transcribe(samples: [Float], language: String) -> String? {
         guard !samples.isEmpty else { return "" }
@@ -111,7 +179,8 @@ final class GigaAMONNX {
                 let piece = String(cString: result)
                     .replacingOccurrences(of: "▁", with: " ")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                if !piece.isEmpty { text.append(piece) }
+                guard let complete = VoiceRecognitionOutput.validated(piece, samples: samples[offset..<end]) else { return nil }
+                if !complete.isEmpty { text.append(complete) }
                 offset = end
             }
             return text.joined(separator: " ")

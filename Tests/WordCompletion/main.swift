@@ -1,5 +1,10 @@
 import Foundation
 
+precondition(WordCompletionRequest.acceptsFocus(owner: 1, foreground: 1, isBrowser: false) { fatalError() })
+precondition(WordCompletionRequest.acceptsFocus(owner: 2, foreground: 1, isBrowser: true) { true })
+precondition(!WordCompletionRequest.acceptsFocus(owner: 2, foreground: 1, isBrowser: true) { false })
+precondition(!WordCompletionRequest.acceptsFocus(owner: 2, foreground: 1, isBrowser: false) { fatalError() })
+
 let index = WordCompletionIndex(words: [
     "пожалуйста", "подтверждение", "schedule", "school", "отчётность", "отчет", "своими", "свойство"
 ])

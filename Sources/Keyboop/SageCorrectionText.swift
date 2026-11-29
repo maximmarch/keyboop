@@ -77,7 +77,8 @@ enum SageCorrectionText {
 
     static func typingEdit(from original: String, to answer: String) -> TypingEdit? {
         guard answer.utf16.count <= typingWindowLength,
-              let corrected = validated(answer, for: original) else { return nil }
+              let corrected = validated(answer, for: original),
+              preservesMeaningMarkers(original, corrected) else { return nil }
         // A typing correction should make local spelling or punctuation edits.
         let before = Array(original)
         let after = Array(corrected)
@@ -135,7 +136,8 @@ enum SageCorrectionText {
     static func validatedDictation(_ answer: String, for original: String) -> String? {
         guard supports(original), original.utf8.count <= dictationChunkBytes,
               answer.utf8.count <= 2 * dictationChunkBytes,
-              let corrected = validated(answer, for: original) else { return nil }
+              let corrected = validated(answer, for: original),
+              preservesMeaningMarkers(original, corrected) else { return nil }
         let source = Array(original)
         let output = Array(corrected)
         let allowedEdits = max(2, source.count / 5)
@@ -182,6 +184,38 @@ enum SageCorrectionText {
 
     private static func protectedFragments(in text: String) -> [String] {
         TypographyContextAnalyzer.findProtectedRanges(in: text).map { String(text[$0]) }
+    }
+
+    // Automatic corrections keep each quantity with its sign, currency and adjacent unit.
+    // An unfamiliar unit is treated conservatively as the word that follows the number.
+    private static let quantityPattern = try! NSRegularExpression(
+        pattern: #"""
+        (?:(?:от|до|более|менее|около|свыше|минус|плюс)\b\h+)?
+        (?:[+\-−–—≈<>≤≥~\p{Sc}]\h*)* \d+(?:[.,]\d+)*
+        (?:\h*(?:тыс|тысяч[аи]?|млн|миллион(?:а|ов)?|млрд|миллиард(?:а|ов)?|трлн)\.?\h+)?
+        (?:\h*(?:[%‰‱\p{Sc}]|°\h*\p{L}*|[\p{L}\p{No}]+(?:[/·][\p{L}\p{No}]+)*))?
+        """#,
+        options: [.caseInsensitive, .allowCommentsAndWhitespace])
+    private static let wordPattern = try! NSRegularExpression(pattern: #"[\p{L}\p{N}]+"#)
+    private static let negations: Set<String> = ["не", "ни", "нет", "нельзя", "без", "никогда", "никто", "ничто", "нигде"]
+
+    private static func preservesMeaningMarkers(_ original: String, _ corrected: String) -> Bool {
+        func markers(_ text: String) -> (quantities: [String], negationPositions: [Int: String]) {
+            let source = text as NSString
+            let range = NSRange(location: 0, length: source.length)
+            let quantities = quantityPattern.matches(in: text, range: range).map {
+                source.substring(with: $0.range).filter { !$0.isWhitespace }
+            }
+            var positions: [Int: String] = [:]
+            for (index, match) in wordPattern.matches(in: text, range: range).enumerated() {
+                let word = source.substring(with: match.range).lowercased()
+                if negations.contains(word) { positions[index] = word }
+                else if word.hasPrefix("не") || word.hasPrefix("ни") { positions[index] = String(word.prefix(2)) }
+            }
+            return (quantities, positions)
+        }
+        let before = markers(original), after = markers(corrected)
+        return before.quantities == after.quantities && before.negationPositions == after.negationPositions
     }
 
     // Preserve names such as Keyboop and PR, and avoid changing numeric values.

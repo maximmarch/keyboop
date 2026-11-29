@@ -874,13 +874,23 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 // MARK: - Sidebar: перетекающее выделение (Liquid-Glass morph) с правильными отступами
 
 /// Строка sidebar: иконка + подпись с явными внутренними отступами (а не «прилипшие»).
-final class SidebarRow: NSView {
+final class SidebarRow: NSButton {
     let icon = NSImageView()
     let label = NSTextField(labelWithString: "")
     var onClick: (() -> Void)?
+    var moveSelection: ((Int) -> Void)?
 
     init(symbol: String, title: String) {
         super.init(frame: .zero)
+        self.title = ""
+        isBordered = false
+        setButtonType(.momentaryChange)
+        target = self
+        action = #selector(activateRow)
+        setAccessibilityRole(.radioButton)
+        setAccessibilityLabel(title)
+        icon.setAccessibilityElement(false)
+        label.setAccessibilityElement(false)
         icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
         icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: DS.iconPointSize, weight: .medium)
         icon.contentTintColor = .secondaryLabelColor
@@ -904,9 +914,23 @@ final class SidebarRow: NSView {
     }
     required init?(coder: NSCoder) { fatalError("no xib") }
 
-    override func mouseDown(with event: NSEvent) { onClick?() }
+    @objc private func activateRow() { onClick?() }
+
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 125: moveSelection?(1)
+        case 126: moveSelection?(-1)
+        default: super.keyDown(with: event)
+        }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
 
     func setSelected(_ on: Bool) {
+        setAccessibilitySelected(on)
+        setAccessibilityValue(NSNumber(value: on))
         icon.contentTintColor = on ? DS.coral : .secondaryLabelColor
         label.textColor = on ? DS.coral : .labelColor
     }
@@ -1013,6 +1037,11 @@ final class SidebarVC: NSViewController {
         for (i, sec) in SettingsSection.sidebarCases.enumerated() {
             let row = SidebarRow(symbol: sec.symbol, title: L10n.t(sec.l10nKey))
             row.onClick = { [weak self] in self?.select(i) }
+            row.moveSelection = { [weak self] offset in
+                guard let self, self.rows.indices.contains(i + offset) else { return }
+                self.select(i + offset)
+                self.view.window?.makeFirstResponder(self.rows[i + offset])
+            }
             rows.append(row)
             root.addSubview(row)
         }
@@ -1093,6 +1122,7 @@ final class SidebarVC: NSViewController {
             attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.secondaryLabelColor])
         for (i, sec) in SettingsSection.sidebarCases.enumerated() {
             rows[i].label.stringValue = L10n.t(sec.l10nKey)
+            rows[i].setAccessibilityLabel(rows[i].label.stringValue)
         }
     }
 
@@ -1144,6 +1174,7 @@ final class DetailVC: NSViewController {
     private weak var ppBaseURLField: NSTextField?
     private weak var ppModelField: NSTextField?
     private weak var ppKeyField: NSSecureTextField?
+    private var ppKeyEdited = false
     private weak var sitesTableView: SiteRulesTableView?
     private weak var sitesBridgeStatusLabel: NSTextField?
     private weak var sitesBridgeOutcomeLabel: NSTextField?
@@ -1585,7 +1616,7 @@ final class DetailVC: NSViewController {
     /// Дешёвая сигнатура файлов моделей на диске (имя+размер+mtime). Меняется ровно тогда, когда
     /// модель скачали/удалили/подменили — включая удаление ИЗВНЕ через Finder.
     private func modelsSignature() -> String {
-        let dir = (VoiceController.modelPath("") as NSString).deletingLastPathComponent
+        let dir = VoiceController.modelsDir.path
         let fm = FileManager.default
         let names = (try? fm.contentsOfDirectory(atPath: dir)) ?? []
         let filesSig = names.sorted().map { n -> String in
@@ -2447,6 +2478,7 @@ final class DetailVC: NSViewController {
 
     @objc private func toggleSiteTrackIncognito(_ s: NSSwitch) {
         SiteRuleStore.shared.trackIncognito = (s.state == .on)
+        WebsiteContextProvider.shared.privateRulePreferenceChanged()
     }
 
     @objc private func addSiteRuleClicked() {
@@ -2512,6 +2544,8 @@ final class DetailVC: NSViewController {
                 return nil
             } catch let err as SnippetStoreError {
                 switch err {
+                case .unreadableArchive:
+                    return L10n.t("snip.archiveUnavailable")
                 case .emptyTrigger:
                     return L10n.t("snip.tpl.errEmptyTrigger")
                 case .triggerContainsWhitespace:
@@ -2591,7 +2625,7 @@ final class DetailVC: NSViewController {
             blockTitle("snip.title"),
             sub(L10n.t("snip.sub")),
             group(DS.itemGap - 6),
-            editor,                      // список «что заменять | на что | корзина», правка по клику
+            snippets.archiveUnavailable ? hint(L10n.t("snip.archiveUnavailable")) : editor, // список «что заменять | на что | корзина», правка по клику
             group(8),
             sectionTitle(L10n.t("snip.expandOn")),
             keys,                        // [Пробел] [Enter] [Tab]
@@ -3533,6 +3567,10 @@ final class DetailVC: NSViewController {
         let checkBtn = NSButton(title: L10n.t("upd.check"), target: self, action: #selector(checkForUpdates))
         checkBtn.bezelStyle = .rounded; checkBtn.controlSize = .regular
 
+        guard UpdaterController.hasFeed else {
+            checkBtn.title = L10n.t("upd.releases")
+            return vstack([blockTitle("upd.title"), sub(L10n.t("upd.manualOnly")), group(8), card([buttonRow([checkBtn])])])
+        }
         let silent = settings.silentAutoUpdate
         let checkOn = silent ? true : UpdaterController.shared.automaticChecks   // при silent — форс ВКЛ
         return vstack([
@@ -4344,6 +4382,7 @@ final class DetailVC: NSViewController {
     /// Сделать модель активной и прогреть её в `VoiceController`.
     private func activateModel(_ m: UnifiedModel) {
         settings.voiceModel = m.id
+        settings.voiceLanguage = ModelDownloader.languageHint(settings.voiceLanguage, for: m.id)
         VoiceController.shared.preload()
         // Кнопка «Использовать» живёт в ПЕРЕСОБИРАЕМОЙ строке — снос из её же action это тот самый
         // класс, который на macOS 26 роняет приложение (см. toggleSilentUpdate). Откладываем на такт.
@@ -4699,18 +4738,27 @@ final class DetailVC: NSViewController {
         }
     }
 
-    private let voiceLangCodes = ["auto", "ru", "en"]
     private func voiceLangControl() -> NSView {
         let pop = NSPopUpButton()
-        pop.addItems(withTitles: [L10n.t("voice.langAuto"), "Русский", "English"])
-        let idx = voiceLangCodes.firstIndex(of: settings.voiceLanguage) ?? 1
-        pop.selectItem(at: idx)
-        pop.target = self; pop.action = #selector(voiceLangChanged(_:))
+        let preferred = settings.voiceModel
+        let active = ModelDownloader.shared.isInstalled(preferred) ? preferred : (ModelDownloader.firstInstalledModelId() ?? preferred)
+        let locale = Locale(identifier: L10n.current == .ru ? "ru" : "en")
+        let codes = ModelDownloader.languageChoices(for: active)
+        let languages = ModelDownloader.model(id: active)?.languages ?? []
+        for code in codes {
+            let displayCode = languages.count == 1 ? languages[0] : code
+            let title = displayCode == "auto" ? L10n.t("voice.langAuto") : (locale.localizedString(forIdentifier: displayCode) ?? displayCode)
+            pop.addItem(withTitle: title)
+            pop.lastItem?.representedObject = code
+        }
+        pop.selectItem(at: codes.firstIndex(of: settings.voiceLanguage) ?? 0)
+        pop.isEnabled = codes.count > 1
+        pop.target = self
+        pop.action = #selector(voiceLangChanged(_:))
         return pop
     }
-    @objc private func voiceLangChanged(_ s: NSPopUpButton) {
-        let i = s.indexOfSelectedItem
-        if i >= 0, i < voiceLangCodes.count { settings.voiceLanguage = voiceLangCodes[i] }
+    @objc private func voiceLangChanged(_ sender: NSPopUpButton) {
+        if let code = sender.selectedItem?.representedObject as? String { settings.voiceLanguage = code }
     }
 
     // MARK: - Очистка текста, фоновая нарезка и AI-постобработка
@@ -4751,6 +4799,7 @@ final class DetailVC: NSViewController {
             keyField.font = .systemFont(ofSize: 12)
             keyField.delegate = self
             keyField.widthAnchor.constraint(equalToConstant: 210).isActive = true
+            ppKeyEdited = false
             ppKeyField = keyField
 
             rows.append(controlRow(L10n.t("voice.postprocess.baseURL"), urlField, key: "voice.postprocess.baseURL"))
@@ -5996,7 +6045,7 @@ final class DetailVC: NSViewController {
     @objc private func warmDurationChanged(_ s: NSPopUpButton) {
         settings.voiceWarmSeconds = warmSecondsOptions[s.indexOfSelectedItem]
     }
-    @objc private func clearVoiceHistory() { VoiceHistory.reportFailure(VoiceHistory.shared.clear()) }
+    @objc private func clearVoiceHistory() { VoiceHistoryWindowController.confirmClear(in: view.window) }
     @objc private func showVoiceHistory() {
         if historyWC == nil { historyWC = VoiceHistoryWindowController() }
         historyWC?.show()
@@ -6546,8 +6595,18 @@ extension DetailVC: NSTextFieldDelegate, NSTextViewDelegate {
         } else if field === ppModelField {
             settings.voicePostProcessModel = field.stringValue
         } else if field === ppKeyField {
-            settings.voicePostProcessAPIKey = field.stringValue
+            ppKeyEdited = true
         }
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        guard let field = obj.object as? NSSecureTextField, field === ppKeyField, ppKeyEdited else { return }
+        ppKeyEdited = false
+        guard !PostProcessCredential.shared.save(field.stringValue) else { return }
+        field.stringValue = settings.voicePostProcessAPIKey
+        let alert = NSAlert()
+        alert.messageText = L10n.t("voice.postprocess.err.keychain")
+        if let window = field.window { alert.beginSheetModal(for: window) }
     }
 
     func textDidChange(_ notification: Notification) {

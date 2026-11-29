@@ -3,6 +3,12 @@ import Foundation
 final class WordCompletionRequest {
     enum WriteResult { case skipped, confirmed, unconfirmed }
 
+    /// WebContent can own the editor even though the browser owns the active window.
+    static func acceptsFocus(owner: pid_t, foreground: pid_t, isBrowser: @autoclosure () -> Bool,
+                             browserConfirms: () -> Bool) -> Bool {
+        owner == foreground || (isBrowser() && browserConfirms())
+    }
+
     private let lock = NSLock()
     private var cancelled = false
     private var inference: URLSessionDataTask?

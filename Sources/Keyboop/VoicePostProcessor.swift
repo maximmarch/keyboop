@@ -40,11 +40,24 @@ enum VoicePostProcessError: Error {
     case emptyInput
     case unavailable(String)
     case invalidEndpoint
-    case httpError(Int, String)
+    case httpError(Int)
     case invalidResponse
     case timedOut
     case cancelled
     case failed(String)
+
+    var diagnosticCode: String {
+        switch self {
+        case .emptyInput: return "empty_input"
+        case .unavailable: return "unavailable"
+        case .invalidEndpoint: return "invalid_endpoint"
+        case .httpError(let code): return "http_\(code)"
+        case .invalidResponse: return "invalid_response"
+        case .timedOut: return "timeout"
+        case .cancelled: return "cancelled"
+        case .failed: return "failed"
+        }
+    }
 
     var message: String {
         switch self {
@@ -54,8 +67,8 @@ enum VoicePostProcessError: Error {
             return reason
         case .invalidEndpoint:
             return L10n.t("voice.postprocess.err.url")
-        case .httpError(let code, let detail):
-            return detail.isEmpty ? "HTTP \(code)" : "HTTP \(code): \(detail)"
+        case .httpError(let code):
+            return "HTTP \(code)"
         case .invalidResponse:
             return L10n.t("voice.postprocess.err.response")
         case .timedOut:
@@ -81,6 +94,9 @@ final class VoicePostProcessor {
         config.httpShouldSetCookies = false
         return URLSession(configuration: config, delegate: LoopbackModelRequestDelegate(), delegateQueue: nil)
     }()
+
+    private static let externalSession = URLSession(configuration: .ephemeral,
+                                                    delegate: LoopbackModelRequestDelegate(), delegateQueue: nil)
 
     static let defaultPrompt = """
     Clean up this dictated transcript.
@@ -145,7 +161,7 @@ final class VoicePostProcessor {
         case .local:
             let trimmedURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
             let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
-            if makeChatCompletionsURL(from: trimmedURL) == nil {
+            if PostProcessResponsePolicy.makeChatCompletionsURL(from: trimmedURL) == nil {
                 return .unavailable(L10n.t("voice.postprocess.err.url"))
             }
             if trimmedModel.isEmpty {
@@ -317,22 +333,6 @@ final class VoicePostProcessor {
         return text
     }
 
-    static func makeChatCompletionsURL(from rawBaseURL: String) -> URL? {
-        var s = rawBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !s.isEmpty else { return nil }
-        while s.hasSuffix("/") { s.removeLast() }
-        if !s.hasSuffix("/chat/completions") {
-            s += "/chat/completions"
-        }
-        guard let url = URL(string: s),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              url.host != nil else {
-            return nil
-        }
-        return url
-    }
-
     // MARK: - Providers
 
     private func runAppleIntelligence(
@@ -376,7 +376,7 @@ final class VoicePostProcessor {
         timeoutSeconds: Double,
         managed: Bool = false
     ) async throws -> String {
-        guard let url = Self.makeChatCompletionsURL(from: baseURL) else {
+        guard let url = PostProcessResponsePolicy.makeChatCompletionsURL(from: baseURL) else {
             throw VoicePostProcessError.invalidEndpoint
         }
         let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -404,24 +404,16 @@ final class VoicePostProcessor {
         if managed { payload["max_tokens"] = 1536 }
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        let session = managed ? Self.managedSession : URLSession.shared
+        let session = managed ? Self.managedSession : Self.externalSession
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw VoicePostProcessError.invalidResponse
         }
         guard (200...299).contains(http.statusCode) else {
-            let bodySnippet = String(data: data, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .prefix(160) ?? ""
-            throw VoicePostProcessError.httpError(http.statusCode, String(bodySnippet))
+            throw VoicePostProcessError.httpError(http.statusCode)
         }
 
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let choices = json["choices"] as? [[String: Any]],
-              let first = choices.first,
-              !managed || first["finish_reason"] as? String == "stop",
-              let message = first["message"] as? [String: Any],
-              let content = message["content"] as? String else {
+        guard let content = PostProcessResponsePolicy.content(in: data, managed: managed) else {
             throw VoicePostProcessError.invalidResponse
         }
         return content

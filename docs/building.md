@@ -1,85 +1,49 @@
 # Сборка Keyboop на macOS
 
-Понадобятся Xcode Command Line Tools, CMake и зависимости в `vendor/`.
-Сборка упаковывает runtimes llama.cpp и ONNX Runtime с проверкой контрольных
-сумм. Веса моделей загружаются отдельно из настроек приложения.
+Понадобятся Git, CMake, Xcode с SDK, содержащим FoundationModels, и Python 3. Для arm64 приложение поддерживает macOS 14 и новее, для Intel — macOS 13 и новее. Веса моделей скачиваются отдельно в настройках.
 
-### 1. `transcribe.cpp` (статическая сборка)
+## Подготовка на новом Mac
 
-```bash
-mkdir -p vendor
-git clone https://github.com/handy-computer/transcribe.cpp vendor/transcribe.cpp
-
-# Срез arm64 (Metal GPU, macOS 14+)
-cmake -S vendor/transcribe.cpp -B vendor/transcribe.cpp/build-macos14 \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
-  -DCMAKE_OSX_ARCHITECTURES=arm64 \
-  -DTRANSCRIBE_BUILD_SHARED=OFF \
-  -DTRANSCRIBE_METAL=ON \
-  -DGGML_METAL_EMBED_LIBRARY=ON
-cmake --build vendor/transcribe.cpp/build-macos14 --parallel
-cmake --install vendor/transcribe.cpp/build-macos14 --prefix vendor/transcribe.cpp/install-macos14
-```
-
-⚠️ Флаг `-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0` обязателен: без него `cmake` берёт
-версию текущей macOS, и `ggml-metal` жёстко линкуется к системным символам, из-за
-чего приложение падает до `main()` на macOS 14.
-
-Если нужна universal-сборка с поддержкой Intel (`KEYBOOP_UNIVERSAL=1`),
-дополнительно собери CPU-срез `x86_64`:
+Из корня репозитория выполните:
 
 ```bash
-cmake -S vendor/transcribe.cpp -B vendor/transcribe.cpp/build-x86 \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
-  -DCMAKE_OSX_ARCHITECTURES=x86_64 \
-  -DTRANSCRIBE_BUILD_SHARED=OFF \
-  -DTRANSCRIBE_METAL=OFF \
-  -DTRANSCRIBE_X86_CONSERVATIVE=ON \
-  -DGGML_AVX2=ON \
-  -DGGML_FMA=ON \
-  -DGGML_F16C=ON
-cmake --build vendor/transcribe.cpp/build-x86 --parallel
-cmake --install vendor/transcribe.cpp/build-x86 --prefix vendor/transcribe.cpp/install-x86
-```
-
-### 2. `Sparkle.framework`
-
-Скачай [релиз Sparkle](https://github.com/sparkle-project/Sparkle/releases) и
-положи `Sparkle.framework` в `vendor/sparkle/Sparkle.framework`.
-
-### 3. Сборка приложения
-
-```bash
-# Отдельная dev-сборка. Скрипт выведет путь к Keyboop.app.
+bash script/prepare-build-deps.sh
 KEYBOOP_BUILD_FRESH=1 KEYBOOP_SIGN_ID=- bash build-app.sh
-
-# Проверка готового dev-бандла
-bash script/check-app-bundle.sh /path/to/Keyboop.app
-
-# Сборка с локальным сертификатом "Keyboop Dev" (если создан в Keychain)
-bash build-app.sh
-
 ```
 
-Для релизной сборки с Developer ID и своим Sparkle-фидом при необходимости можно
-передать `KEYBOOP_RELEASE=1` и `KEYBOOP_FEED_URL=https://...`.
+Первый скрипт берёт закреплённую ревизию transcribe.cpp, собирает статические библиотеки и проверяет архив Sparkle по SHA-256 из манифеста его издателя. Повторный запуск использует ту же ревизию. Если в `vendor/transcribe.cpp` уже есть другая ветка или правки, скрипт сообщает о несовпадении и сохраняет их. Для проверки уже подготовленных библиотек без сети выполните `bash script/prepare-build-deps.sh --check`.
 
-## Проверки
+| Компонент | Зафиксированный источник | Архитектуры |
+|---|---|---|
+| transcribe.cpp 0.4.2 | `adfc50210a3f026a655a3e19937d90ef2bf0728c`, включая встроенный ggml | arm64 с Metal, опционально x86_64 на CPU |
+| Sparkle 2.10.1 | `Sparkle-for-Swift-Package-Manager.zip`, SHA-256 `4c2e48a3e50ebcc2c88a58a4c7264a1a99c3c31857ce754357afb9cdb323022a` | Universal |
+| llama.cpp b11490 | Архивы релиза и SHA-256 для каждой архитектуры в [package-llama.sh](../tools/package-llama.sh) | arm64 и опциональный x86_64 helper |
+| ONNX Runtime 1.22.1 | Universal-архив и SHA-256 в [package-sage.sh](../tools/package-sage.sh) | arm64 или Universal |
+
+Для универсальной сборки передайте `KEYBOOP_UNIVERSAL=1` **обеим** командам. Для проверки Intel требуется соответствующий Mac. При первом запуске упаковщик догружает архивы llama.cpp и ONNX Runtime. Эти архивы можно заранее положить в каталоги кеша из соответствующих скриптов.
+
+## Локальная установка
+
+Свежая сборка печатает точный путь к приложению. Чтобы установить dev-копию в `/Applications/Keyboop Dev.app`, используйте `bash install-local.sh`. Готовый бандл предварительно проверяется на целевом томе. Установщик выполняет атомарную замену с возможностью отката. Рабочая production-копия использует путь `/Applications/Keyboop.app`.
+
+## Сборка для распространения и обновления
+
+Релизная сборка требует сертификат Developer ID Application в связке ключей. После сборки скрипт проверяет тип сертификата, которым подписан бандл. Нотаризация и прикрепление билета выполняются отдельно перед распространением.
 
 ```bash
-./script/test-build-destination.sh
-./script/test-check-app-bundle.sh
-./script/test-voice-history.sh
-./script/test-clipboard-transfer.sh
-./Tests/SageRuntime/run.sh
-./Tests/WordCompletion/run.sh
-./Tests/PredictionRuntime/run.sh
-./Tests/PredictionSync/run.sh
+KEYBOOP_RELEASE=1 KEYBOOP_SIGN_ID="Developer ID Application: ВАШ ИЗДАТЕЛЬ (TEAM_ID)" bash build-app.sh
 ```
 
-Наборы данных и команды для проверки качества подсказок описаны
-в [руководстве по тестированию](../Tests/PredictionEval/README.md).
+По умолчанию фид отсутствует. Команда проверки обновлений открывает GitHub Releases. Чтобы включить Sparkle в релизе, дополнительно задайте `KEYBOOP_FEED_URL` с HTTPS-адресом своего appcast и `KEYBOOP_PUBLIC_ED_KEY` с соответствующим публичным ключом Ed25519 Sparkle в Base64. Для подписи appcast и архива обновления используйте закрытый ключ издателя в его окружении выпуска. Проверка структуры ключа при сборке подтверждает формат. Перед публикацией проверьте пару реально подписанных версий N → N+1 с тестовым фидом, включая отказ при неверной подписи.
+
+## Проверка готового бандла
+
+```bash
+./script/check-app-bundle.sh /path/to/Keyboop.app arm64
+./script/test-check-app-bundle.sh /path/to/Keyboop.app
+./Tests/SageNative/run.sh /path/to/Keyboop.app/Contents/Helpers/sage/KeyboopSage
+```
+
+Для универсального бандла в первой команде укажите `universal`. Команды текущих регрессионных тестов перечислены в [workflow](../.github/workflows/macos-core.yml); для измерения качества предиктивного ввода есть [отдельное руководство](../Tests/PredictionEval/README.md).
 
 [Главная](../README.md)

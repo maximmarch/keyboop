@@ -3,12 +3,13 @@ import Darwin
 import Foundation
 
 enum VoiceHistorySaveResult: Equatable {
-    case saved, disabled, unavailable, encryptionFailed, writeFailed
+    case saved, disabled, unavailable, encryptionFailed, writeFailed, changed
 
     var messageKey: String {
         switch self {
         case .disabled: return "hist.saveDisabled"
         case .unavailable: return "hist.saveUnavailable"
+        case .changed: return "hist.clearChanged"
         case .encryptionFailed, .writeFailed: return "hist.saveFailed"
         case .saved: return "hist.saveDone"
         }
@@ -21,7 +22,9 @@ struct VoiceHistoryArchive {
     private(set) var entries: [HistoryEntry] = []
     private(set) var unavailable = false
     private var ciphertext: Data?
-    private var pendingCleanup: Set<String> = []
+
+    static func cleanupURL(for archive: URL) -> URL { archive.appendingPathExtension("cleanup") }
+    private static let cleanupContext = Data("Keyboop.clip-cleanup.v1".utf8)
 
     private static func read(_ url: URL) throws -> Data? {
         do { return try Data(contentsOf: url) }
@@ -64,6 +67,37 @@ struct VoiceHistoryArchive {
             }
         } catch { return .writeFailed }
 
+        let journal = Self.cleanupURL(for: url)
+        let referenced = Set(proposed.compactMap(\.audio))
+        let removed = Set(entries.compactMap(\.audio)).subtracting(referenced)
+        var pending = Set<String>()
+        do {
+            if let blob = try Self.read(journal) {
+                // Keep an orphaned/damaged journal for recovery. Only deletions verified
+                // with the current archive key may affect files or become part of a new journal.
+                var verified: Set<String>?
+                if ciphertext != nil {
+                    guard let k = key() else { return .unavailable }
+                    if let box = try? AES.GCM.SealedBox(combined: blob),
+                       let clear = try? AES.GCM.open(box, using: k, authenticating: Self.cleanupContext) {
+                        verified = try? JSONDecoder().decode(Set<String>.self, from: clear)
+                    }
+                }
+                if let verified { pending = verified }
+                else { try FileManager.default.moveItem(at: journal, to: journal.appendingPathExtension(UUID().uuidString)) }
+            }
+            if !removed.isSubset(of: pending) {
+                guard let k = key() else { return .unavailable }
+                pending.formUnion(removed)
+                let clear = try JSONEncoder().encode(pending)
+                let box = try AES.GCM.seal(clear, using: k, authenticating: Self.cleanupContext)
+                guard let blob = box.combined else { return .encryptionFailed }
+                // Write ahead. If the archive replacement fails, the old archive still references
+                // these clips and the next retry will keep them.
+                try blob.write(to: journal, options: .atomic)
+            }
+        } catch { return .writeFailed }
+
         if proposed != entries {
             guard let key = key() else { return .unavailable }
             let sealed: Data
@@ -75,14 +109,16 @@ struct VoiceHistoryArchive {
             do { try write(sealed, url) }
             catch { return .writeFailed }
 
-            let retained = Set(proposed.compactMap(\.audio))
-            pendingCleanup.formUnion(Set(entries.compactMap(\.audio)).subtracting(retained))
-            pendingCleanup.subtract(retained)
             entries = proposed
             ciphertext = sealed
         }
 
-        pendingCleanup = Set(pendingCleanup.filter { !deleteClip($0) })
+        if !pending.isEmpty {
+            let stillPending = pending.subtracting(referenced).filter { !deleteClip($0) }
+            // Missing files count as removed. Keeping the full journal after a partial failure
+            // makes retries idempotent, including crashes between unlink and journal removal.
+            if stillPending.isEmpty { try? FileManager.default.removeItem(at: journal) }
+        }
         return .saved
     }
 }

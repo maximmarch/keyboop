@@ -28,6 +28,8 @@ struct HistoryEntry: Codable, Equatable {
     var kind: HistoryKind? = nil
     /// Источник для подписи и поиска: имя программы у записи буфера, имя файла у импорта.
     var app: String? = nil
+    /// Stable identity of a recorded call, shared by normal completion and crash recovery.
+    var sessionID: String? = nil
 
     var resolvedKind: HistoryKind { kind ?? .dictation }
     var isClipboard: Bool { resolvedKind == .clipboard }
@@ -37,7 +39,7 @@ struct HistoryEntry: Codable, Equatable {
 }
 
 extension HistoryEntry {
-    private enum CodingKeys: String, CodingKey { case date, text, audio, wave, kind, app }
+    private enum CodingKeys: String, CodingKey { case date, text, audio, wave, kind, app, sessionID }
 
     /// Чтение написано руками ради одного: неизвестное значение `kind` из более новой версии
     /// читается как nil (диктовка), а не роняет ВСЮ историю. `VoiceHistory.load()` оборачивает
@@ -51,6 +53,7 @@ extension HistoryEntry {
         wave = try c.decodeIfPresent([UInt8].self, forKey: .wave)
         kind = (try? c.decodeIfPresent(HistoryKind.self, forKey: .kind)) ?? nil
         app = try c.decodeIfPresent(String.self, forKey: .app)
+        sessionID = try c.decodeIfPresent(String.self, forKey: .sessionID)
     }
 }
 
@@ -115,6 +118,23 @@ enum HistoryPolicy {
 
     static func visibleVoiceEntries(_ entries: [HistoryEntry]) -> [HistoryEntry] {
         entries.filter { !$0.isClipboard }
+    }
+
+    static func clearingVoice(in entries: [HistoryEntry], confirmed snapshot: [HistoryEntry]) -> [HistoryEntry]? {
+        guard visibleVoiceEntries(entries) == snapshot else { return nil }
+        return entries.filter(\.isClipboard)
+    }
+
+    /// A restarted recorder may finish a session whose card was already committed.
+    static func replayCall(_ entry: HistoryEntry, in entries: [HistoryEntry], allowAudio: Bool) -> [HistoryEntry]? {
+        guard entry.kind == .call, let id = entry.sessionID,
+              let index = entries.firstIndex(where: { $0.kind == .call && $0.sessionID == id }) else { return nil }
+        let existing = entries[index]
+        guard allowAudio, existing.audio == nil, entry.audio != nil else { return entries }
+        var updated = entries
+        updated[index] = HistoryEntry(date: existing.date, text: entry.text, audio: entry.audio, wave: entry.wave,
+                                      kind: .call, app: existing.app, sessionID: id)
+        return updated
     }
 
     /// Поиск по обоим типам сразу: по тексту и по имени программы, без учёта регистра.

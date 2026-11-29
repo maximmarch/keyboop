@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -22,6 +23,12 @@ constexpr int hopSize = 160;
 constexpr int melBins = 64;
 constexpr int frequencyBins = windowSize / 2 + 1;
 constexpr int languageSlots = 32;
+
+using CoreMLPredictor = void *(*)(void *context, void *model, void *inputs);
+
+void checkCancellation(const std::atomic<bool> &cancelled) {
+    if (cancelled.load(std::memory_order_relaxed)) throw std::runtime_error("Recognition cancelled");
+}
 
 class MelFrontend {
     using DFT = std::unique_ptr<vDSP_DFT_SetupStruct, decltype(&vDSP_DFT_DestroySetup)>;
@@ -51,11 +58,12 @@ public:
         }
     }
 
-    std::vector<float> compute(const float *pcm, int count, int64_t frames) const {
+    std::vector<float> compute(const float *pcm, int count, int64_t frames, const std::atomic<bool> &cancelled) const {
         std::array<float, windowSize> input{}, zero{}, real{}, imaginary{};
         std::array<float, frequencyBins> power{};
         std::vector<float> features(melBins * frames);
         for (int64_t frame = 0; frame < frames; ++frame) {
+            if (frame % 16 == 0) checkCancellation(cancelled);
             for (int i = 0; i < windowSize; ++i) {
                 const int64_t index = frame * hopSize + i;
                 input[i] = index < count && std::isfinite(pcm[index]) ? pcm[index] * window[i] : 0;
@@ -166,7 +174,8 @@ std::runtime_error coreMLError(NSError *error) {
 // The two pinned MLPrograms have fixed-size input buffers and a separate valid length.
 // Keep both projection heads for the original RNN-T advance graph, trimming its padded tail.
 std::vector<Ort::Value> encodeCoreML(MLModel *model, const float *features, int64_t frames,
-                                      const std::array<float, languageSlots> &language) {
+                                      const std::array<float, languageSlots> &language,
+                                      CoreMLPredictor predictor, void *context) {
     @autoreleasepool {
         constexpr int capacity = 1600;
         if (frames < 1 || frames > capacity) throw std::runtime_error("GigaAM Core ML frame limit exceeded");
@@ -196,7 +205,10 @@ std::vector<Ort::Value> encodeCoreML(MLModel *model, const float *features, int6
         }
         auto provider = [[MLDictionaryFeatureProvider alloc] initWithDictionary:inputs error:&error];
         if (!provider) throw coreMLError(error);
-        auto result = [model predictionFromFeatures:provider error:&error];
+        // The app supplies a Swift async prediction with operation-scoped cancellation.
+        id<MLFeatureProvider> result = predictor
+            ? (__bridge_transfer id<MLFeatureProvider>)predictor(context, (__bridge void *)model, (__bridge void *)provider)
+            : [model predictionFromFeatures:provider error:&error];
         if (!result) throw coreMLError(error);
         auto heads = [result featureValueForName:@"head_outputs"].multiArrayValue;
         auto lengths = [result featureValueForName:@"encoded_lengths"].multiArrayValue;
@@ -236,6 +248,9 @@ struct Recognizer {
     MelFrontend frontend;
     std::vector<std::string> pieces;
     MLModel *coreML;
+    std::atomic<bool> cancelled{false};
+    CoreMLPredictor predictor = nullptr;
+    void *predictionContext = nullptr;
     Ort::Session encoder{nullptr};
     Ort::Session advance;
     Ort::RunOptions runOptions;
@@ -268,11 +283,13 @@ struct Recognizer {
     void run(const float *pcm, int count, int languageSlot) {
         const int paddedCount = std::max(count, sampleRate);
         const int64_t frames = 1 + (paddedCount - windowSize) / hopSize;
-        auto features = frontend.compute(pcm, count, frames);
+        auto features = frontend.compute(pcm, count, frames, cancelled);
+        checkCancellation(cancelled);
         std::array<float, languageSlots> language{};
         language[std::clamp(languageSlot, 0, languageSlots - 1)] = 1;
-        auto encoded = coreML ? encodeCoreML(coreML, features.data(), frames, language)
+        auto encoded = coreML ? encodeCoreML(coreML, features.data(), frames, language, predictor, predictionContext)
                               : encodeONNX(features, frames, language);
+        checkCancellation(cancelled);
         const char *advanceInputs[] = {"projected", "lengths"};
         const char *advanceOutputs[] = {"tokens"};
         auto decoded = advance.Run(runOptions, advanceInputs, encoded.data(), encoded.size(), advanceOutputs, 1);
@@ -324,6 +341,12 @@ extern "C" void *keyboop_gigaam_open_coreml(const char *compiledPath, const char
     }
 }
 
+extern "C" void keyboop_gigaam_set_predictor(void *recognizer, void *context, CoreMLPredictor predictor) {
+    auto &model = *static_cast<Recognizer *>(recognizer);
+    model.predictionContext = context;
+    model.predictor = predictor;
+}
+
 extern "C" const char *keyboop_gigaam_run(void *recognizer, const float *pcm, int count, int languageSlot) {
     auto &model = *static_cast<Recognizer *>(recognizer);
     try {
@@ -336,7 +359,9 @@ extern "C" const char *keyboop_gigaam_run(void *recognizer, const float *pcm, in
 }
 
 extern "C" void keyboop_gigaam_abort(void *recognizer, bool abort) {
-    auto &run = static_cast<Recognizer *>(recognizer)->runOptions;
+    auto &model = *static_cast<Recognizer *>(recognizer);
+    model.cancelled.store(abort, std::memory_order_relaxed);
+    auto &run = model.runOptions;
     try {
         // ONNX Runtime permits changing this flag from the thread that cancels Run().
         if (abort) run.SetTerminate();

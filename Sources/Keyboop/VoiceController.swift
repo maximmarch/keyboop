@@ -35,6 +35,17 @@ final class VoiceController {
     private var sessionForcePostProcess = false
     /// Активное приложение в момент начала диктовки (для контекстных профилей).
     private var sessionTargetBundleID = ""
+    private var sessionTarget: TextReplacer.Target?
+    private var sessionRecognition = VoiceRecognitionJob()
+    private var sessionModelID = ""
+    private var sessionLanguage = "auto"
+    private var previewJob = VoiceRecognitionJob()
+    private var finalTasks: [Int: Task<Void, Never>] = [:]
+    // Accessed exclusively on transcribeQueue.
+    private var streamOwner: Int?
+    private var streamSampleCount = 0
+    private let loadedStateLock = NSLock()
+    private var readyModelID: String?
     /// Фоновая нарезка длинных диктовок на естественных паузах во время записи.
     private var pauseSession: LivePauseSession?
 
@@ -50,11 +61,8 @@ final class VoiceController {
     private var previewTailSamples: [Float] = []
     private var previewCommittedPrefix = ""
     private var previewLastAttemptAt: CFAbsoluteTime = 0
-    private var previewLastSampleCount = 0
     private var previewInFlight = false
     private var lastLiveHudText = ""
-    private let abortBridgeLock = NSLock()
-    private weak var abortBridgeRef: TranscribeBridge?
 
     /// Снять невостребованную пометку «только в историю».
     ///
@@ -81,13 +89,13 @@ final class VoiceController {
             kbLog("voice: запись оборвалась (вход недоступен) — диктовка завершена")
             VoiceGate.set(false)
             self.invalidateLiveSession()
-            self.requestCurrentBridgeAbort()
+            self.sessionRecognition.cancel()
             self.recorder.setChunkHook(nil)
             self.recorder.setDraftHook(nil)
             self.recorder.setPauseChunkHook(nil)
             self.pauseSession?.cancel()
             self.pauseSession = nil
-            self.cancelNativeStreamOnQueue()
+            self.cancelNativeStreamOnQueue(owner: self.recordingSessionToken)
             self.sessionForcePostProcess = false
             self.playCue(self.failSound)
             self.setState(.idle)
@@ -107,7 +115,7 @@ final class VoiceController {
         let src = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
         src.setEventHandler { [weak self] in
             guard let self else { return }
-            guard self.engine != nil, self.transcribing == 0, !self.isActive, !self.recorder.isRecording
+            guard self.loadedStateLock.withLock({ self.readyModelID != nil }), self.transcribing == 0, !self.isActive, !self.recorder.isRecording
             else { return }   // заняты диктовкой — не дёргаем; таймер/следующее событие доберёт
             // КАРУСЕЛЬ ПЕРЕЗАГРУЗОК (баг-репорт): крупная модель сама создаёт
             // warning-давление → мы выгружаем → следующая диктовка платит за перезагрузку →
@@ -181,7 +189,9 @@ final class VoiceController {
         starting = true
         abortStart = false
         sessionForcePostProcess = forcePostProcess
+        sessionTarget = TextReplacer.Target.capture()
         sessionTargetBundleID = Engine.frontmostBundleID()
+        sessionRecognition = VoiceRecognitionJob()
         lastVoiceUseAt = Date()        // маркер «пользователь диктует» для анти-карусели pressure-выгрузки
         Task { @MainActor in
             defer { starting = false }
@@ -208,6 +218,8 @@ final class VoiceController {
             // не нужна, а транскрипция встаёт на transcribeQueue ПОЗАДИ загрузки — порядок гарантирует
             // сама очередь. Параллельно: старт мгновенный, загрузка прячется под время речи.
             let activeId = effectiveModelId()
+            sessionModelID = activeId
+            sessionLanguage = languageForTranscribe(modelID: activeId)
             transcribeQueue.async { [weak self] in self?.loadModelIfNeeded(activeId) }
             if abortStart { VoiceGate.set(false); sessionForcePostProcess = false; setState(.idle); return }
             MicVolume.raiseIfEnabled()
@@ -218,7 +230,7 @@ final class VoiceController {
                 }
                 self.recordingSessionToken &+= 1
                 let sessionToken = self.recordingSessionToken
-                let streamLang = self.languageForTranscribe()
+                let streamLang = self.sessionLanguage
                 let wantStreamingHUD = self.settings.voiceStreaming
                 let nativeStreamCapable = wantStreamingHUD
                     && (ModelDownloader.model(id: activeId)?.capabilities.streaming == true)
@@ -240,7 +252,7 @@ final class VoiceController {
                 self.recorder.setPauseChunkHook(nil)
                 self.pauseSession?.cancel()
                 self.pauseSession = nil
-                self.cancelNativeStreamOnQueue()
+                self.cancelNativeStreamOnQueue(owner: self.recordingSessionToken)
                 sessionForcePostProcess = false
                 VoiceGate.set(false); setState(.idle)
             }
@@ -256,7 +268,12 @@ final class VoiceController {
             return
         }
         guard recorder.isRecording else { VoiceGate.set(false); sessionForcePostProcess = false; dropPendingHistoryOnly(); return }
-        noteSendGesture()         // правый ⌘ в момент отпускания = «отправить» (задача 124)
+        let target = sessionTarget
+        sessionTarget = nil
+        let autoEnter = settings.voiceAutoEnter || sendGestureRequested()
+        let returnMods = CGEventFlags(rawValue: settings.voiceAutoEnterMods)
+        let job = sessionRecognition
+        let sessionID = recordingSessionToken
         let wantPostProcess = settings.voicePostProcessEnabled || sessionForcePostProcess
         let wantProofreading = settings.sageEnabled && settings.voiceSageProofreading && SageRuntime.shared.state == .ready
         sessionForcePostProcess = false
@@ -264,21 +281,20 @@ final class VoiceController {
         recordingSessionToken &+= 1
         let (usedNativeStream, trailingStreamSamples) = consumeNativeStreamTrailing()
         invalidateLiveSession()
-        requestCurrentBridgeAbort()
         recorder.setChunkHook(nil)
         recorder.setDraftHook(nil)
         recorder.setPauseChunkHook(nil)
         let activePauseSession = pauseSession
         pauseSession = nil
-        let samples = recorder.stop()
+        let (samples, rms) = recorder.stopWithLevel()
+        let duration = Double(samples.count) / 16_000
         // Отсчёт «сколько человек ждал»: от отпускания клавиши до текста в поле. Время самого
         // whisper пишет WhisperBridge, но оно отвечает лишь за часть ожидания, а спрашивают всегда
         // про всё ожидание целиком.
-        stopStamp = CFAbsoluteTimeGetCurrent()
+        let stopStamp = CFAbsoluteTimeGetCurrent()
         VoiceGate.set(false)      // ЗАПИСЬ окончена → можно сразу начинать НОВУЮ (транскрипция идёт в фоне)
         playCue(stopSound)    // нисходящее «тук-тук» — запись остановлена (до транскрипции)
-        let rms = samples.isEmpty ? 0 : (samples.map { $0 * $0 }.reduce(0, +) / Float(samples.count)).squareRoot()
-        kbLog("voice: \(samples.count) сэмплов, \(String(format: "%.1f", recorder.duration))с, RMS=\(String(format: "%.4f", rms))")
+        kbLog("voice: \(samples.count) сэмплов, \(String(format: "%.1f", duration))с, RMS=\(String(format: "%.4f", rms))")
         // ⚠️ ПОМЕТКА «ТОЛЬКО В ИСТОРИЮ» ОБЯЗАНА СНИМАТЬСЯ НА КАЖДОМ ВЫХОДЕ ОТСЮДА (баг-репорт,
         // 03.08.2026, подтверждён логом трижды).
         //
@@ -302,27 +318,29 @@ final class VoiceController {
         // человек как раз и не просил.
 
         // Слишком короткое нажатие (< 0.3 c) — просто отмена, без шума.
-        guard recorder.duration >= 0.3 else {
+        guard duration >= 0.3 else {
+            job.cancel()
             activePauseSession?.cancel()
-            if usedNativeStream { cancelNativeStreamOnQueue() }
+            if usedNativeStream { cancelNativeStreamOnQueue(owner: sessionID) }
             dropPendingHistoryOnly()
-            kbLog("voice: слишком коротко (\(String(format: "%.2f", recorder.duration))с) — отмена")
+            kbLog("voice: слишком коротко (\(String(format: "%.2f", duration))с) — отмена")
             recorder.releaseNow()   // отзыв #114: отброшенный подход не должен держать микрофон тёплым
             refreshIndicator(); return
         }
         // Тишина (нет сигнала) — не зовём whisper (иначе галлюцинации «Продолжение следует»).
         guard rms > 0.001 else {
+            job.cancel()
             activePauseSession?.cancel()
-            if usedNativeStream { cancelNativeStreamOnQueue() }
+            if usedNativeStream { cancelNativeStreamOnQueue(owner: sessionID) }
             dropPendingHistoryOnly()
             kbLog("voice: тишина (RMS \(String(format: "%.4f", rms))) — пропуск (микрофон молчал — мог быть занят другим приложением)")
             recorder.releaseNow()   // то же, что и у слишком короткой: держать микрофон не за чем
             refreshIndicator(); playCue(failSound)
             return
         }
-        let lang = languageForTranscribe()
-        let activeId = effectiveModelId()
-        let cold = (engine == nil || loadedModelId != activeId)
+        let lang = sessionLanguage
+        let activeId = sessionModelID
+        let cold = loadedStateLock.withLock { readyModelID != activeId }
         let contextDecision = VoiceContextProfileStore.shared.resolve(
             bundleID: targetBundleID,
             enabled: settings.voiceContextProfilesEnabled,
@@ -335,27 +353,38 @@ final class VoiceController {
             kbLog("voice: профиль=\(contextDecision.category.rawValue) (\(contextDecision.appName.isEmpty ? contextDecision.bundleID : contextDecision.appName))")
         }
         let extraBudget = (wantPostProcess ? 18.0 : 0) + (wantProofreading ? SageRuntime.dictationBudget : 0)
-        let gen = beginTranscription(duration: recorder.duration, coldLoad: cold, extraBudget: extraBudget)
+        let gen = beginTranscription(duration: duration, coldLoad: cold, extraBudget: extraBudget, job: job, pause: activePauseSession)
         refreshIndicator()   // НЕ setState(.processing) напрямую: отменённую диктовку считаем молча
 
         kbLog("voice: transcribe.cpp · модель=\(activeId) язык=\(lang) cold=\(cold) stream=\(usedNativeStream) aiPost=\(wantPostProcess)")
-        Task { [weak self] in
+        finalTasks[gen] = Task { [weak self] in
             guard let self else { return }
-            var text = ""
-            if let activePauseSession, let assembled = await activePauseSession.finishAndAssemble() {
+            let text: String?
+            if let activePauseSession, let assembled = await activePauseSession.finishAndAssemble(expectedSamples: samples.count) {
                 text = assembled
                 kbLog("voice: pause-chunking собрал \(assembled.count) симв.")
             } else if usedNativeStream,
-                      let streamed = await self.finishNativeStreamOnQueue(trailingSamples: trailingStreamSamples,
-                                                                          fallbackSamples: samples,
-                                                                          language: lang,
-                                                                          modelId: activeId) {
+                      let streamed = await self.finishNativeStreamOnQueue(sessionID: sessionID, trailingSamples: trailingStreamSamples,
+                                                                          expectedCount: samples.count, job: job,
+                                                                          modelId: activeId),
+                      !streamed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 text = streamed
                 kbLog("voice: stream финал \(streamed.count) симв.")
             } else {
-                text = await self.transcribeWithEngine(samples: samples, language: lang, modelId: activeId)
+                text = await self.transcribeWithEngine(samples: samples, language: lang, modelId: activeId, job: job)
             }
 
+            guard let text else {
+                await MainActor.run {
+                    guard self.endTranscription(gen) else { return }
+                    self.historyOnlyGens.remove(gen)
+                    self.refreshIndicator()
+                    self.scheduleModelRelease()
+                    VoiceIndicator.shared.showToast(L10n.t("voice.recognitionFailed"))
+                }
+                return
+            }
+            guard !Task.isCancelled, !job.isCancelled else { return }
             let ghostsCleaned = WhisperGhosts.clean(text).trimmingCharacters(in: .whitespacesAndNewlines)
             let cleaned = VoiceTextCleaner.clean(
                 ghostsCleaned,
@@ -395,12 +424,13 @@ final class VoiceController {
                     case .failure(let err):
                         if case .cancelled = err { break }
                         if case .emptyInput = err { break }
-                        kbLog("voice: ai-post отказ (\(err.message)) — отдаю исходный текст")
+                        kbLog("voice: ai-post отказ (\(err.diagnosticCode)) — отдаю исходный текст")
                         showFallbackToast = true
                     }
                 }
             }
 
+            guard !Task.isCancelled, !job.isCancelled else { return }
             // Кодируем и шифруем в фоне, а не на main.
             let clip = VoiceClips.save(samples: samples)
             let deliveredText = finalText
@@ -409,7 +439,7 @@ final class VoiceController {
                 guard self.endTranscription(gen) else { clip.map { VoiceClips.delete($0.id) }; return }
                 let historyOnly = self.historyOnlyGens.remove(gen) != nil
                 self.deliver(
-                    deliveredText,
+                    deliveredText, target: target, autoEnter: autoEnter, returnMods: returnMods, stopStamp: stopStamp,
                     historyOnly: historyOnly,
                     alreadyCleaned: true,
                     languageHint: lang,
@@ -432,34 +462,42 @@ final class VoiceController {
             liveTranscriptions.contains(generation) && !historyOnlyGens.contains(generation)
     }
 
-    private func transcribeWithEngine(samples: [Float], language: String, modelId: String) async -> String {
-        await withCheckedContinuation { (c: CheckedContinuation<String, Never>) in
-            self.transcribeQueue.async { [weak self] in
-                guard let self else { return c.resume(returning: "") }
-                self.loadModelIfNeeded(modelId)
-                guard let bridge = self.engine else { return c.resume(returning: "") }
-                c.resume(returning: bridge.transcribe(samples: samples, language: language))
+    private func transcribeWithEngine(samples: [Float], language: String, modelId: String,
+                                      job: VoiceRecognitionJob) async -> String? {
+        await withTaskCancellationHandler(operation: {
+            await withCheckedContinuation { continuation in
+                transcribeQueue.async { [weak self] in
+                    guard let self, !job.isCancelled else { return continuation.resume(returning: nil) }
+                    self.loadModelIfNeeded(modelId)
+                    guard let bridge = self.engine else { return continuation.resume(returning: nil) }
+                    self.resetStreamOnQueue()
+                    let text = job.run(prepare: bridge.clearAbort, interrupt: bridge.requestAbort) {
+                        bridge.transcribe(samples: samples, language: language)
+                    }
+                    continuation.resume(returning: text)
+                }
             }
-        }
+        }, onCancel: { job.cancel() })
     }
 
-    private func beginTranscription(duration: Double, coldLoad: Bool = false, extraBudget: Double = 0) -> Int {
+    private func beginTranscription(duration: Double, coldLoad: Bool, extraBudget: Double,
+                                    job: VoiceRecognitionJob, pause: LivePauseSession?) -> Int {
         transcribing += 1
         transcribeGen += 1
         let gen = transcribeGen
         liveTranscriptions.insert(gen)
         var timeout = min(90, max(15, duration * 1.5)) + extraBudget
         if coldLoad { timeout += 60 }
-        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self, weak pause] in
             guard let self, self.liveTranscriptions.remove(gen) != nil else { return }
             self.transcribing -= 1
             self.historyOnlyGens.remove(gen)
             kbLog("voice: транскрипция №\(gen) висит >\(Int(timeout))с — бросаю (поздний результат отброшу)")
             VoiceIndicator.shared.showToast(L10n.t("voice.stuck"))
             self.refreshIndicator()
-            self.transcribeQueue.async { [weak self] in
-                self?.unloadEngineOnQueue()
-            }
+            job.cancel()
+            pause?.cancel()
+            self.finalTasks.removeValue(forKey: gen)?.cancel()
         }
         return gen
     }
@@ -468,6 +506,7 @@ final class VoiceController {
     private func endTranscription(_ gen: Int) -> Bool {
         guard liveTranscriptions.remove(gen) != nil else { return false }
         transcribing -= 1
+        finalTasks.removeValue(forKey: gen)
         return true
     }
 
@@ -536,15 +575,16 @@ final class VoiceController {
             end()
             return
         }
+        let owner = recordingSessionToken
         recordingSessionToken &+= 1
         invalidateLiveSession()
-        requestCurrentBridgeAbort()
+        sessionRecognition.cancel()
         recorder.setChunkHook(nil)
         recorder.setDraftHook(nil)
         recorder.setPauseChunkHook(nil)
         pauseSession?.cancel()
         pauseSession = nil
-        cancelNativeStreamOnQueue()
+        cancelNativeStreamOnQueue(owner: owner)
         sessionForcePostProcess = false
         _ = recorder.stop()
         VoiceGate.set(false)
@@ -561,15 +601,17 @@ final class VoiceController {
             sessionForcePostProcess = false
             return
         }
+        guard recorder.isRecording else { VoiceGate.set(false); return }
+        let owner = recordingSessionToken
         recordingSessionToken &+= 1
         invalidateLiveSession()
-        requestCurrentBridgeAbort()
+        sessionRecognition.cancel()
         recorder.setChunkHook(nil)
         recorder.setDraftHook(nil)
         recorder.setPauseChunkHook(nil)
         pauseSession?.cancel()
         pauseSession = nil
-        cancelNativeStreamOnQueue()
+        cancelNativeStreamOnQueue(owner: owner)
         sessionForcePostProcess = false
         if recorder.isRecording {
             _ = recorder.stop()
@@ -654,21 +696,19 @@ final class VoiceController {
     ///
     /// Второе условие — диктовка должна висеть на УДЕРЖАНИИ модификатора. При «нажал-сказал-нажал»
     /// момента «отпускания с дожатым ⌘» просто не существует, и жест был бы случайным.
-    private var sendGestureArmed = false
 
-    private func noteSendGesture() {
-        sendGestureArmed = false
-        guard UserDefaults.standard.bool(forKey: "voiceSendGesture") else { return }
-        guard settings.voiceHotkeyMode == "modkey" else { return }
+    private func sendGestureRequested() -> Bool {
+        guard UserDefaults.standard.bool(forKey: "voiceSendGesture") else { return false }
+        guard settings.voiceHotkeyMode == "modkey" else { return false }
         // ⚠️ Спрашиваем СОСТОЯНИЕ КЛАВИШ, а не флаги последнего события: событие отпускания придёт
         // позже и уже без ⌘. И именно правый: `maskCommand` горит от любого из двух, а бит
         // 0x000010 — device-dependent признак правой клавиши (тот же приём, что у сторон
         // модификаторов в EventTap).
         let flags = CGEventSource.flagsState(.combinedSessionState)
         let rightCommand: UInt64 = 0x000010
-        guard flags.rawValue & rightCommand != 0 else { return }
-        sendGestureArmed = true
+        guard flags.rawValue & rightCommand != 0 else { return false }
         kbLog("voice: жест отправки (правый ⌘) — после вставки нажму Enter")
+        return true
     }
 
     /// Опции вывода (#41). Порядок важен: сначала убираем точку, потом регистр — иначе строка из
@@ -704,11 +744,8 @@ final class VoiceController {
         VoiceOutputCase.lowercasedSentenceStarts(text, keepsCase: VoiceDictionary.shared.keepsCase)
     }
 
-    /// Когда закончилась запись. Нужно только для строки «ожидание=…мс» в логе.
-    private var stopStamp: CFAbsoluteTime?
-
     private func deliver(
-        _ text: String,
+        _ text: String, target: TextReplacer.Target?, autoEnter: Bool, returnMods: CGEventFlags, stopStamp: CFAbsoluteTime,
         historyOnly: Bool = false,
         alreadyCleaned: Bool = false,
         languageHint: String? = nil,
@@ -765,10 +802,7 @@ final class VoiceController {
         // движке. Корень исследован (whisper «no-punctuation mode» / Parakeet не эмитит знак-токены на
         // тихих хвостах). Коррелировать с длительностью/noSpeechMax из строк выше.
         let punct = clean.reduce(0) { $0 + (".,!?;:…—–".contains($1) ? 1 : 0) }
-        if let t0 = stopStamp {
-            kbLog("voice: ожидание от конца записи до текста \(Int((CFAbsoluteTimeGetCurrent() - t0) * 1000))мс")
-            stopStamp = nil
-        }
+        kbLog("voice: ожидание от конца записи до текста \(Int((CFAbsoluteTimeGetCurrent() - stopStamp) * 1000))мс")
         kbLog("voice: распознано \(clean.count) симв., пунктуация=\(punct)")
         noteVoiceStats(clean)
         // Пробел в конце — чтобы следующая фраза не слиплась с этой (предложил пользователь).
@@ -780,18 +814,25 @@ final class VoiceController {
         // с громкостями при «Звуки выкл»).
         // Скрытый жест «сказал и отправил» (задача 124): к обычной настройке добавляется разовое
         // намерение, заявленное правым ⌘ в момент окончания диктовки.
-        let autoEnter = settings.voiceAutoEnter || sendGestureArmed
-        sendGestureArmed = false
         let out = Self.applyOutputOptions(clean, context: contextDecision) + ((settings.voiceTrailingSpace && !autoEnter) ? " " : "")
         // См. второй post ниже по файлу: время НАЧАЛА вставки нужно получателю, чтобы отличить
         // «человек ещё ничего не печатал» от «человек уже набрал слово, пока мы печатали своё».
         let insertT0 = ProcessInfo.processInfo.systemUptime
-        TextReplacer.insert(out, thenReturn: autoEnter,
-                            returnMods: CGEventFlags(rawValue: settings.voiceAutoEnterMods)) {
-            NotificationCenter.default.post(name: .keyboopVoiceInserted, object: nil,
-                                            userInfo: ["startedAt": insertT0])
+        let complete: (Bool) -> Void = { inserted in
+            if inserted {
+                NotificationCenter.default.post(name: .keyboopVoiceInserted, object: nil,
+                                                userInfo: ["startedAt": insertT0])
+            }
+            VoiceHistory.shared.add(clean, audio: audio, wave: wave) { result in
+                if !inserted, result == .saved {
+                    VoiceIndicator.shared.showToast(L10n.t("voice.focusChanged"))
+                } else if !inserted || result != .disabled {
+                    VoiceHistory.reportFailure(result)
+                }
+            }
         }
-        VoiceHistory.shared.add(clean, audio: audio, wave: wave)
+        guard let target else { complete(false); return }
+        TextReplacer.insert(out, target: target, thenReturn: autoEnter, returnMods: returnMods, completion: complete)
     }
 
     /// Копим статистику «надиктовано» для счётчика в «О программе». Считаем ТОЛЬКО длину и число слов —
@@ -809,13 +850,14 @@ final class VoiceController {
         DispatchQueue.main.async { self.modelIdleRelease?.cancel(); self.modelIdleRelease = nil }
         if engine == nil || loadedModelId != modelId {
             engine = nil
-            abortBridgeLock.withLock { abortBridgeRef = nil }
+            loadedStateLock.withLock { readyModelID = nil }
+            streamOwner = nil
             loadedModelId = ""
             let t0 = ProcessInfo.processInfo.systemUptime
             let path = Self.modelPath(modelId)
             let loaded = TranscribeBridge(modelPath: path, model: ModelDownloader.model(id: modelId))
             engine = loaded
-            abortBridgeLock.withLock { abortBridgeRef = loaded }
+            loadedStateLock.withLock { readyModelID = loaded == nil ? nil : modelId }
             if loaded == nil {
                 kbLog("voice: модель \(modelId) не загрузилась (\(path))")
             } else {
@@ -829,7 +871,7 @@ final class VoiceController {
         modelIdleRelease?.cancel(); modelIdleRelease = nil
         if settings.voiceUnloadAfterDictation { releaseModelsNow(); return }
         let minutes = settings.voiceModelIdleMinutes
-        guard minutes > 0, engine != nil else { return }
+        guard minutes > 0, loadedStateLock.withLock({ readyModelID != nil }) else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             guard self.transcribing == 0, !self.isActive, !self.recorder.isRecording else {
@@ -861,26 +903,22 @@ final class VoiceController {
     }
 
     /// Язык для transcribe.cpp — из настроек. "auto" → авто-определение.
-    private func languageForTranscribe() -> String { settings.voiceLanguage }
+    private func languageForTranscribe(modelID: String) -> String {
+        ModelDownloader.languageHint(settings.voiceLanguage, for: modelID)
+    }
 
     // MARK: - Импорт файла (задача 229)
 
     func transcribeImported(_ samples: [Float]) async -> String? {
-        let lang = languageForTranscribe()
-        let activeId = effectiveModelId()
-        await MainActor.run {
+        let selected: (String, String)? = await MainActor.run {
+            guard self.hasUsableModel else { return nil }
             self.lastVoiceUseAt = Date()
             self.modelIdleRelease?.cancel(); self.modelIdleRelease = nil
+            let activeId = self.effectiveModelId()
+            return (activeId, self.languageForTranscribe(modelID: activeId))
         }
-        guard await MainActor.run(body: { self.hasUsableModel }) else { return nil }
-        return await withCheckedContinuation { (c: CheckedContinuation<String?, Never>) in
-            transcribeQueue.async { [weak self] in
-                guard let self else { return c.resume(returning: nil) }
-                self.loadModelIfNeeded(activeId)
-                guard let bridge = self.engine else { return c.resume(returning: nil) }
-                c.resume(returning: bridge.transcribe(samples: samples, language: lang))
-            }
-        }
+        guard let (activeId, lang) = selected else { return nil }
+        return await transcribeWithEngine(samples: samples, language: lang, modelId: activeId, job: VoiceRecognitionJob())
     }
 
     /// Импорт закончился: вернуть модели обычный режим выгрузки по простою.
@@ -907,15 +945,12 @@ final class VoiceController {
         engine?.cancelStream()
         engine = nil
         loadedModelId = ""
-        abortBridgeLock.withLock { abortBridgeRef = nil }
-    }
-
-    private func requestCurrentBridgeAbort() {
-        abortBridgeLock.withLock { abortBridgeRef?.requestAbort() }
+        loadedStateLock.withLock { readyModelID = nil }
+        streamOwner = nil
     }
 
     private func invalidateLiveSession() {
-        liveLock.withLock {
+        let oldPreview = liveLock.withLock {
             nativeStreamSessionId = 0
             nativeStreamStarted = false
             nativeStreamSamples.removeAll()
@@ -925,8 +960,9 @@ final class VoiceController {
             previewCommittedPrefix = ""
             previewInFlight = false
             lastLiveHudText = ""
-            requestCurrentBridgeAbort()
+            return previewJob
         }
+        oldPreview.cancel()
     }
 
     private func consumeNativeStreamTrailing() -> (active: Bool, samples: [Float]) {
@@ -948,6 +984,7 @@ final class VoiceController {
         invalidateLiveSession()
 
         if nativeStreamCapable {
+            let job = sessionRecognition
             liveLock.withLock {
                 nativeStreamSessionId = sessionToken
                 nativeStreamStarted = false
@@ -960,12 +997,14 @@ final class VoiceController {
                 self.loadModelIfNeeded(modelId)
                 guard let bridge = self.engine, bridge.supportsStreaming else { return }
                 if bridge.beginStream(language: language) {
+                    self.streamOwner = sessionToken
+                    self.streamSampleCount = 0
                     self.liveLock.withLock {
                         if self.nativeStreamSessionId == sessionToken {
                             self.nativeStreamStarted = true
                         }
                     }
-                    self.drainNativeStreamOnQueue(sessionId: sessionToken)
+                    self.drainNativeStreamOnQueue(sessionId: sessionToken, job: job)
                 }
             }
             recorder.setChunkHook { [weak self] buf in
@@ -983,7 +1022,7 @@ final class VoiceController {
                 }
                 if shouldSchedule {
                     self.transcribeQueue.async { [weak self] in
-                        self?.drainNativeStreamOnQueue(sessionId: sessionToken)
+                        self?.drainNativeStreamOnQueue(sessionId: sessionToken, job: job)
                     }
                 }
             }
@@ -997,9 +1036,10 @@ final class VoiceController {
                     self?.handlePauseProgress(assembled, sessionToken: sessionToken)
                 }
             }
-            let pSession = LivePauseSession(onProgress: progressCb) { [weak self] pieceSamples async -> String in
-                guard let self else { return "" }
-                return await self.transcribeWithEngine(samples: pieceSamples, language: language, modelId: modelId)
+            let job = sessionRecognition
+            let pSession = LivePauseSession(onProgress: progressCb) { [weak self] pieceSamples async -> String? in
+                guard let self else { return nil }
+                return await self.transcribeWithEngine(samples: pieceSamples, language: language, modelId: modelId, job: job)
             }
             self.pauseSession = pSession
             recorder.setPauseChunkHook { [weak pSession] buf in pSession?.append(buf) }
@@ -1007,6 +1047,7 @@ final class VoiceController {
 
         if wantStreamingHUD {
             liveLock.withLock {
+                previewJob = VoiceRecognitionJob()
                 previewSessionId = sessionToken
                 previewTailSamples.removeAll(keepingCapacity: true)
                 previewCommittedPrefix = ""
@@ -1044,19 +1085,20 @@ final class VoiceController {
         }
     }
 
-    private func drainNativeStreamOnQueue(sessionId: Int) {
+    private func drainNativeStreamOnQueue(sessionId: Int, job: VoiceRecognitionJob) {
         let batch: [Float] = liveLock.withLock {
-            guard nativeStreamSessionId == sessionId else {
-                nativeStreamDrainScheduled = false
-                return []
-            }
+            guard nativeStreamSessionId == sessionId else { return [] }
             nativeStreamDrainScheduled = false
             let out = nativeStreamSamples
             nativeStreamSamples.removeAll(keepingCapacity: true)
             return out
         }
         guard !batch.isEmpty, let bridge = engine else { return }
-        let (rawText, changed) = bridge.feedStream(samples: batch)
+        guard streamOwner == sessionId else { return }
+        streamSampleCount += batch.count
+        guard let (rawText, changed) = job.run(prepare: bridge.clearAbort, interrupt: bridge.requestAbort, perform: {
+            bridge.feedStream(samples: batch)
+        }) else { return }
         if changed {
             let clean = WhisperGhosts.clean(rawText).trimmingCharacters(in: .whitespacesAndNewlines)
             if !clean.isEmpty {
@@ -1065,31 +1107,37 @@ final class VoiceController {
         }
     }
 
-    private func finishNativeStreamOnQueue(
-        trailingSamples: [Float],
-        fallbackSamples: [Float],
-        language: String,
-        modelId: String
-    ) async -> String? {
-        await withCheckedContinuation { (c: CheckedContinuation<String?, Never>) in
+    private func finishNativeStreamOnQueue(sessionID: Int, trailingSamples: [Float],
+                                           expectedCount: Int, job: VoiceRecognitionJob,
+                                           modelId: String) async -> String? {
+        await withCheckedContinuation { continuation in
             transcribeQueue.async { [weak self] in
-                guard let self else { return c.resume(returning: nil) }
-                self.loadModelIfNeeded(modelId)
-                guard let bridge = self.engine else { return c.resume(returning: nil) }
-                if !trailingSamples.isEmpty {
-                    _ = bridge.feedStream(samples: trailingSamples)
+                guard let self, self.streamOwner == sessionID, self.loadedModelId == modelId, let bridge = self.engine else {
+                    return continuation.resume(returning: nil)
                 }
-                if let finalized = bridge.finalizeStream() {
-                    return c.resume(returning: finalized)
+                defer { self.resetStreamOnQueue() }
+                guard self.streamSampleCount + trailingSamples.count == expectedCount else {
+                    return continuation.resume(returning: nil)
                 }
-                c.resume(returning: bridge.transcribe(samples: fallbackSamples, language: language))
+                let text = job.run(prepare: bridge.clearAbort, interrupt: bridge.requestAbort) {
+                    if !trailingSamples.isEmpty { _ = bridge.feedStream(samples: trailingSamples) }
+                    return bridge.finalizeStream()
+                }
+                continuation.resume(returning: text)
             }
         }
     }
 
-    private func cancelNativeStreamOnQueue() {
+    private func resetStreamOnQueue() {
+        if streamOwner != nil { engine?.cancelStream() }
+        streamOwner = nil
+        streamSampleCount = 0
+    }
+
+    private func cancelNativeStreamOnQueue(owner: Int) {
         transcribeQueue.async { [weak self] in
-            self?.engine?.cancelStream()
+            guard let self, self.streamOwner == owner else { return }
+            self.resetStreamOnQueue()
         }
     }
 
@@ -1108,17 +1156,14 @@ final class VoiceController {
                     }
                 }
             }
-            let activeNow = self.liveLock.withLock { self.previewSessionId == sessionId }
-            guard activeNow else { return }
+            guard let job = self.liveLock.withLock({ self.previewSessionId == sessionId ? self.previewJob : nil }),
+                  !job.isCancelled else { return }
             self.loadModelIfNeeded(modelId)
             guard let bridge = self.engine else { return }
-            let canStart: Bool = self.liveLock.withLock {
-                guard self.previewSessionId == sessionId else { return false }
-                bridge.clearAbort()
-                return true
-            }
-            guard canStart else { return }
-            guard let raw = bridge.transcribePreview(samples: samples, language: language) else { return }
+            self.resetStreamOnQueue()
+            guard let raw = job.run(prepare: bridge.clearAbort, interrupt: bridge.requestAbort, perform: {
+                bridge.transcribePreview(samples: samples, language: language)
+            }) else { return }
             let cleanTail = WhisperGhosts.clean(raw).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleanTail.isEmpty else { return }
 

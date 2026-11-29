@@ -9,7 +9,10 @@ struct SageTokenizer {
     static let maximumOutputTokens = 768
     enum Failure: Error { case inputTooLong, invalidOutput }
 
-    init(vocabulary: URL, merges: URL) throws {}
+    private static let lock = NSLock()
+    private static var loads = 0
+    static var loadCount: Int { lock.withLock { loads } }
+    init(vocabulary: URL, merges: URL) throws { Self.lock.withLock { Self.loads += 1 } }
 
     func encode(_ text: String) throws -> [Int64] {
         if text == "token budget" { throw Failure.inputTooLong }
@@ -84,6 +87,12 @@ check(runtime, String(repeating: "я", count: 4096)) { checkFailure($0, .tooLong
 check(runtime, "token budget") { checkFailure($0, .tooLong) }
 check(runtime, "Я не знал, что ты придёшь.") {
     precondition(try! $0.get() == "Я не знал, что ты придёшь.")
+}
+precondition(SageTokenizer.loadCount == 1)
+for (index, filename) in ["merges.txt", "vocab.json"].enumerated() {
+    try Data([2]).write(to: model.appendingPathComponent(filename), options: .atomic)
+    check(runtime, "Повторная проверка.") { precondition(try! $0.get() == "Повторная проверка.") }
+    precondition(SageTokenizer.loadCount == index + 2)
 }
 
 try helperScript("exit 3")

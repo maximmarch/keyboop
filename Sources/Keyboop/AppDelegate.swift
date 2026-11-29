@@ -270,6 +270,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { self?.promptModelDownload() }
         }
         VoiceController.shared.preload()   // прогрев модели в фоне → первое нажатие диктовки без задержки
+        VoiceHistory.shared.resumePendingCleanup()
         CallRecorder.recoverUnfinishedSessions()   // запись звонка, оборванная крэшем или выключением (230)
 
         // Dev-помощник: запуск с --settings[=snippets] сразу открывает Настройки (на нужном разделе).
@@ -797,9 +798,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Живой пробник (состояние тапа, НЕ TCC — см. AppHealth.blockingProblem про то, почему
         // спрашивать AXIsProcessTrusted первым нельзя).
         // Мы сами сняли перехват предохранителем — это не поломка, воскрешать нечего.
+        let tapAvailable = !AppHealth.tapSuspended && AppHealth.engineRunning
+        engine.checkHeldVoice(tapAvailable: tapAvailable)
         guard !AppHealth.tapSuspended else { return }
 
-        guard !AppHealth.engineRunning else {
+        guard !tapAvailable else {
             // ⚠️ Обнуляем back-off только после УСТОЙЧИВОГО здоровья, а не по одному удачному тику:
             // при шторме «мёртв/жив» чередуются, и сброс по первому же «жив» превращал потолок в
             // фикцию, а back-off — в постоянные две секунды (аудит 31.07).

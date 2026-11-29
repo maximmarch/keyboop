@@ -23,6 +23,23 @@ import CoreMedia
 /// voiceMicUID мигрирует без конвертации: CoreAudio kAudioDevicePropertyDeviceUID и
 /// AVCaptureDevice.uniqueID — побайтово одна строка (проверено: built-in / USB / Continuity / BT).
 final class AudioRecorder: NSObject {
+    /// Accessed under the capture lock. Finishing transfers the array to its consumer.
+    struct RecordingBuffer {
+        private var samples: [Float] = []
+        private var sumSquares = 0.0
+
+        mutating func append(_ buffer: UnsafeBufferPointer<Float>, rms: Float) {
+            samples.append(contentsOf: buffer)
+            sumSquares += Double(rms) * Double(rms) * Double(buffer.count)
+        }
+
+        mutating func finish() -> (samples: [Float], rms: Float) {
+            let rms = samples.isEmpty ? Float.zero : Float(sqrt(sumSquares / Double(samples.count)))
+            let result = (samples, rms)
+            self = RecordingBuffer()
+            return result
+        }
+    }
     private var session: AVCaptureSession?
     private var pinnedUID = ""                 // voiceMicUID, на котором собрана текущая сессия
     private var activeDeviceUID = ""           // uniqueID устройства, реально открытого сессией
@@ -43,7 +60,7 @@ final class AudioRecorder: NSObject {
     private let sampleQueue  = DispatchQueue(label: "ru.keyboop.capture.samples")
 
     private let lock = NSLock()
-    private var samples: [Float] = []
+    private var buffer = RecordingBuffer()
     private var loggedInput = false
     private var firstBufferSeen = false        // сторож «буферы реально идут» — читать/писать под lock
     /// Был ли хоть один НЕнулевой сэмпл. Живой микрофон всегда даёт шум ≠ 0; РОВНЫЙ цифровой ноль
@@ -83,12 +100,8 @@ final class AudioRecorder: NSObject {
     func setLevelHook(_ cb: ((Float) -> Void)?) { lock.lock(); _onLevel = cb; lock.unlock() }
 
     // isRecording = именно АКТИВНАЯ диктовка (а не «сессия ещё тёплая и крутится вхолостую»).
-    // ОБА геттера — под lock (ревью 21.07, №1): samples пишется делегатом на sampleQueue под lock,
-    // несинхронизированный count на main = гонка на Swift Array (COW-реаллокация) → UB/краш; а запись
-    // capturing без lock не давала happens-before с чтением в делегате → протухший true мог дописать
-    // хвост ПОСЛЕ снапшота stop(). Пишем capturing только через setCapturing().
+    // Защищаем capturing тем же lock, что и PCM, чтобы после stop() не дописался хвост.
     var isRecording: Bool { lock.lock(); defer { lock.unlock() }; return capturing }
-    var duration: Double { lock.lock(); defer { lock.unlock() }; return Double(samples.count) / 16_000.0 }
     private func setCapturing(_ v: Bool) { lock.lock(); capturing = v; lock.unlock() }
 
     static func requestAccess() async -> Bool {
@@ -102,7 +115,7 @@ final class AudioRecorder: NSObject {
 
     func start() throws {
         warmRelease?.cancel(); warmRelease = nil
-        lock.lock(); samples.removeAll(keepingCapacity: true); loggedInput = false; firstBufferSeen = false; nonZeroSeen = false; lock.unlock()
+        lock.lock(); buffer = RecordingBuffer(); loggedInput = false; firstBufferSeen = false; nonZeroSeen = false; lock.unlock()
         // Тёплое окно — но с ПРОВЕРКОЙ АКТУАЛЬНОСТИ: смена микрофона в меню/настройках ничего не
         // постит, поэтому тёплая сессия могла быть собрана на другом устройстве. Сравнение двух
         // строк — ноль обращений к CoreAudio на горячем пути (регресс 0.2.53 не повторяем).
@@ -391,11 +404,15 @@ final class AudioRecorder: NSObject {
     }
 
     @discardableResult
-    func stop() -> [Float] {
-        setCapturing(false)   // под lock: happens-before с чтением в делегате — хвост не допишется после снапшота
+    func stop() -> [Float] { stopWithLevel().samples }
+
+    func stopWithLevel() -> (samples: [Float], rms: Float) {
+        let capture = lock.withLock {
+            capturing = false
+            return buffer.finish()
+        }
         watchdog?.cancel(); watchdog = nil
         deadSignalWatchdog?.cancel(); deadSignalWatchdog = nil
-        lock.lock(); let out = samples; lock.unlock()
         // Тёплое окно (opt-in): держим сессию живой ещё warmSeconds — повторная диктовка стартует
         // мгновенно. Оранжевый индикатор горит это время (честно: микрофон формально открыт,
         // буферы молча отбрасываются). Иначе — сразу отпускаем.
@@ -404,7 +421,7 @@ final class AudioRecorder: NSObject {
         } else {
             releaseEngine()
         }
-        return out
+        return capture
     }
 
     /// Полностью отпустить сессию и устройство (гасит оранжевый индикатор).
@@ -480,9 +497,10 @@ extension AudioRecorder: AVCaptureAudioDataOutputSampleBufferDelegate {
                 if deadStrikes != 0 { deadStrikes = 0 }
             }           // вход реально живой (а не пустой поток)
             guard capturing else { lock.unlock(); return }   // тёплый холостой ход: отбрасываем молча
-            let chunk = Array(UnsafeBufferPointer(start: ch, count: n))
-            samples.append(contentsOf: chunk)
+            let frames = UnsafeBufferPointer(start: ch, count: n)
+            buffer.append(frames, rms: rms)
             let cb = _onChunk, lv = _onLevel, draft = _onDraft, pauseCb = _onPauseChunk
+            let chunk = cb != nil || draft != nil || pauseCb != nil ? Array(frames) : []
             let logNow = !loggedInput
             if logNow { loggedInput = true }
             lock.unlock()
