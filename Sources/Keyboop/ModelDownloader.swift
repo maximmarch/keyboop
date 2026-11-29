@@ -21,6 +21,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
     }()
     static let defaultModelId = "gigaam-v3-e2e-rnnt"
     static let defaultOnboardingModelId = "gigaam-v3-e2e-rnnt"
+    private static let legacyWhisperIDs = ["large-v3-turbo", "medium", "small", "base", "tiny"]
     static let upstreamCatalogURL = URL(string: "https://raw.githubusercontent.com/cjpais/Handy/main/src-tauri/src/catalog/catalog.json")!
     private static let mirrorBase = "https://blob.handy.computer"
 
@@ -110,16 +111,19 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
             return [hf, mirror].compactMap { $0 }
         }
 
-        func isInstalled(in directory: URL) -> Bool {
-            guard let root = ModelDownloader.modelURL(filename, in: directory) else { return false }
-            guard let gigaAMFiles else { return ModelDownloader.isRegularFile(root) }
-            return gigaAMFiles.artifacts.allSatisfy { artifact in
-                let file = root.appendingPathComponent(artifact.installPath)
-                guard file.resolvingSymlinksInPath().path == file.standardizedFileURL.path,
-                      let attributes = try? FileManager.default.attributesOfItem(atPath: file.path) else { return false }
-                return attributes[.type] as? FileAttributeType == .typeRegular
-                    && (attributes[.size] as? NSNumber)?.int64Value == artifact.size
+        func installedURL(in directory: URL) -> URL? {
+            if let gigaAMFiles {
+                guard let root = ModelDownloader.modelURL(filename, in: directory) else { return nil }
+                let complete = gigaAMFiles.artifacts.allSatisfy { artifact in
+                    let file = root.appendingPathComponent(artifact.installPath)
+                    return file.resolvingSymlinksInPath().path == file.standardizedFileURL.path
+                        && ModelDownloader.modelFileSize(file) == artifact.size
+                }
+                return complete ? root : nil
             }
+            if let file = ModelDownloader.modelURL(filename, in: directory),
+               ModelDownloader.modelFileSize(file) == sizeBytes { return file }
+            return ModelDownloader.legacyModelURL(for: id, in: directory, ggufSize: sizeBytes)
         }
     }
 
@@ -404,8 +408,59 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         return url
     }
 
-    private static func isRegularFile(_ url: URL) -> Bool {
-        (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+    private static func modelFileSize(_ url: URL) -> Int64? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = (attributes[.size] as? NSNumber)?.int64Value, size > 0 else { return nil }
+        return size
+    }
+
+    private static func legacyModelURL(for id: String, in directory: URL, ggufSize: Int64?) -> URL? {
+        guard validComponent(id) else { return nil }
+        if let file = modelURL("\(id).gguf", in: directory), let size = modelFileSize(file),
+           ggufSize.map({ $0 == size }) ?? hasLegacyHeader(file, size: size) { return file }
+        // Only old Whisper releases used GGML. A .bin file cannot stand in for a catalogued GGUF.
+        guard ggufSize == nil, let file = modelURL("ggml-\(id).bin", in: directory),
+              let size = modelFileSize(file), hasLegacyHeader(file, size: size) else { return nil }
+        return file
+    }
+
+    // Older or manually installed files have no expected catalog size. Verify bounded header
+    // fields and enough room for the sections they declare, without reading the full weights.
+    private static func hasLegacyHeader(_ file: URL, size: Int64) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return false }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: 56), header.count == 56 else { return false }
+        func word(_ index: Int) -> Int64 {
+            header.withUnsafeBytes { Int64(Int32(littleEndian: $0.loadUnaligned(fromByteOffset: index * 4, as: Int32.self))) }
+        }
+        if file.pathExtension == "gguf" {
+            guard header.starts(with: "GGUF".utf8), (2...3).contains(word(1)) else { return false }
+            func count(at offset: Int) -> Int64 {
+                header.withUnsafeBytes { Int64(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: Int64.self)) }
+            }
+            let tensors = count(at: 8), metadata = count(at: 16), firstKeyLength = count(at: 24)
+            // Each tensor descriptor needs at least 24 bytes. Each metadata field needs
+            // a string length, a type and at least one value byte. Reserve a tensor data byte.
+            return tensors > 0 && tensors <= (size - 25) / 24
+                && metadata > 0 && metadata <= (size - 25 - tensors * 24) / 13
+                && firstKeyLength > 0 && firstKeyLength <= size - 37
+        }
+
+        // whisper.cpp stores eleven Int32 parameters followed by the mel filter dimensions.
+        guard header.starts(with: [0x6c, 0x6d, 0x67, 0x67]), (1...10).allSatisfy({ word($0) > 0 }),
+              word(3) == word(7), word(3) % word(4) == 0, word(7) % word(8) == 0,
+              word(11) >= 0, word(12) == word(10), word(13) > 0 else { return false }
+        let filterElements = word(12) * word(13)
+        guard filterElements <= (size - 60) / 4 else { return false }
+        let vocabOffset = 56 + filterElements * 4
+        do {
+            try handle.seek(toOffset: UInt64(vocabOffset))
+            guard let bytes = try handle.read(upToCount: 4), bytes.count == 4 else { return false }
+            let tokens = bytes.withUnsafeBytes { Int64(Int32(littleEndian: $0.loadUnaligned(as: Int32.self))) }
+            // Token length words must fit, with bytes left for at least a tensor header and its data.
+            return tokens > 0 && tokens <= (size - vocabOffset - 4 - 13) / 4
+        } catch { return false }
     }
 
     private static func candidates(for id: String) -> [URL] {
@@ -418,26 +473,23 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
     }
 
     static func resolvedModelPath(for id: String) -> String {
-        let urls = candidates(for: id)
-        if let entry = model(id: id), entry.gigaAMFiles != nil {
-            let directory = VoiceController.modelsDir
-            guard entry.isInstalled(in: directory) else { return "" }
-            return modelURL(entry.filename, in: directory)?.path ?? ""
+        let directory = VoiceController.modelsDir
+        if let entry = model(id: id) {
+            return entry.installedURL(in: directory)?.path ?? ""
         }
-        return (urls.first(where: isRegularFile) ?? urls.first)?.path ?? ""
+        // Older preferences can store the file's basename instead of the catalog ID.
+        let expectedSize = catalog.first { $0.filename == "\(id).gguf" }?.sizeBytes
+        return legacyModelURL(for: id, in: directory, ggufSize: expectedSize)?.path ?? ""
     }
 
     static func firstInstalledModelId() -> String? {
         let directory = VoiceController.modelsDir
-        return catalog.first(where: { $0.isInstalled(in: directory) })?.id
-            ?? ["large-v3-turbo", "medium", "small", "base", "tiny"].first { id in
-                modelURL("ggml-\(id).bin", in: directory).map(isRegularFile) == true
-            }
+        return catalog.first(where: { $0.installedURL(in: directory) != nil })?.id
+            ?? legacyWhisperIDs.first { !resolvedModelPath(for: $0).isEmpty }
     }
 
     func isInstalled(_ id: String) -> Bool {
-        if let entry = Self.model(id: id) { return entry.isInstalled(in: VoiceController.modelsDir) }
-        return Self.candidates(for: id).contains(where: Self.isRegularFile)
+        !Self.resolvedModelPath(for: id).isEmpty
     }
 
     /// v4's bilingual encoder does not expose a language vector. Multilingual v2 does.

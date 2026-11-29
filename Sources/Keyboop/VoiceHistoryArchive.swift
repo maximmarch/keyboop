@@ -50,6 +50,7 @@ struct VoiceHistoryArchive {
     }
 
     mutating func commit(_ proposed: [HistoryEntry], to url: URL, key: () -> SymmetricKey?,
+                         newClip: (id: String, write: () throws -> Void)? = nil,
                          write: (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) },
                          deleteClip: (String) -> Bool) -> VoiceHistorySaveResult {
         guard !unavailable else { return .unavailable }
@@ -69,7 +70,14 @@ struct VoiceHistoryArchive {
 
         let journal = Self.cleanupURL(for: url)
         let referenced = Set(proposed.compactMap(\.audio))
-        let removed = Set(entries.compactMap(\.audio)).subtracting(referenced)
+        var cleanupCandidates = Set(entries.compactMap(\.audio)).subtracting(referenced)
+        if let newClip {
+            guard referenced.contains(newClip.id), !entries.contains(where: { $0.audio == newClip.id }) else {
+                return .writeFailed
+            }
+            // A crash between writing the clip and its archive reference leaves it eligible for cleanup.
+            cleanupCandidates.insert(newClip.id)
+        }
         var pending = Set<String>()
         do {
             if let blob = try Self.read(journal) {
@@ -86,9 +94,9 @@ struct VoiceHistoryArchive {
                 if let verified { pending = verified }
                 else { try FileManager.default.moveItem(at: journal, to: journal.appendingPathExtension(UUID().uuidString)) }
             }
-            if !removed.isSubset(of: pending) {
+            if !cleanupCandidates.isSubset(of: pending) {
                 guard let k = key() else { return .unavailable }
-                pending.formUnion(removed)
+                pending.formUnion(cleanupCandidates)
                 let clear = try JSONEncoder().encode(pending)
                 let box = try AES.GCM.seal(clear, using: k, authenticating: Self.cleanupContext)
                 guard let blob = box.combined else { return .encryptionFailed }
@@ -106,8 +114,13 @@ struct VoiceHistoryArchive {
                 guard let combined = try AES.GCM.seal(clear, using: key).combined else { return .encryptionFailed }
                 sealed = combined
             } catch { return .encryptionFailed }
-            do { try write(sealed, url) }
-            catch { return .writeFailed }
+            do {
+                try newClip?.write()
+                try write(sealed, url)
+            } catch {
+                if let newClip { _ = deleteClip(newClip.id) }
+                return .writeFailed
+            }
 
             entries = proposed
             ciphertext = sealed

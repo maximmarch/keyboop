@@ -23,11 +23,11 @@ def run(*args):
 
 
 baseline = run("--dictionary")["dictionary", "all"]
-assert (baseline["cases"], baseline["shown"], baseline["wrong_shows"]) == ("38", "25", "13"), baseline
+assert (baseline["cases"], baseline["shown"], baseline["wrong_shows"]) == ("38", "23", "10"), baseline
 results = run("--pipeline")
 original = results["pipeline", "all"]
-assert (original["cases"], original["shown"], original["wrong_shows"], original["misses"]) == ("38", "25", "13", "12"), original
-assert original["dictionary_shows"] == "25" and original["model_shows"] == "0", original
+assert (original["cases"], original["shown"], original["wrong_shows"], original["misses"]) == ("38", "23", "10", "14"), original
+assert original["dictionary_shows"] == "23" and original["model_shows"] == "0", original
 assert results["pipeline", "trigger:completion"]["cases"] == "18"
 assert results["pipeline", "trigger:next-word"]["cases"] == "20"
 right = results["pipeline-edges", "right-text"]
@@ -113,8 +113,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), ModelServer) as server:
         thread.join()
 
 original = live["pipeline", "all"]
-assert original["dictionary_shows"] == "25" and original["model_shows"] == "1", original
-assert original["hit_%"] == "34.2", original
+assert original["dictionary_shows"] == "23" and original["model_shows"] == "1", original
+assert original["hit_%"] == "36.8", original
 cancelled = live["pipeline-edges", "cancelled"]
 assert (cancelled["interrupted"], cancelled["shown"], cancelled["errors"]) == ("2", "0", "0"), cancelled
 assert "Проверю в письме" in ModelServer.prompts, ModelServer.prompts

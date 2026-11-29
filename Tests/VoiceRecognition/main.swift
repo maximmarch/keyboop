@@ -88,3 +88,36 @@ tail.withUnsafeBufferPointer { recording.append($0, rms: 1) }
 let another = recording.finish()
 precondition(another.samples == tail && another.rms == 1 && first.samples.first == 0.5)
 print("PASS 10-minute PCM capture, weighted RMS, detach and reuse (stop \(elapsed) ms)")
+
+// A quiet word followed by a long pause must survive release of the dictation hotkey.
+// Use callback sizes that do not divide the 20 ms analysis frame.
+func feed(_ samples: [Float], packetSize: Int, to recording: inout AudioRecorder.RecordingBuffer) {
+    samples.withUnsafeBufferPointer { pcm in
+        for start in stride(from: 0, to: pcm.count, by: packetSize) {
+            let packet = UnsafeBufferPointer(rebasing: pcm[start..<min(start + packetSize, pcm.count)])
+            let rms = sqrt(packet.reduce(Float.zero) { $0 + $1 * $1 } / Float(packet.count))
+            recording.append(packet, rms: rms)
+        }
+    }
+}
+
+var paused = AudioRecorder.RecordingBuffer()
+let tone = (0..<16_000).map { Float(0.01 * sqrt(2.0) * sin(2.0 * .pi * 400 * Double($0) / 16_000)) }
+feed(tone, packetSize: 157, to: &paused)
+for _ in 0..<119 {
+    silent.withUnsafeBufferPointer { paused.append($0, rms: 0) }
+}
+let quietWord = paused.finish()
+precondition(quietWord.samples.count == 120 * 16_000 && quietWord.rms < 0.001 && quietWord.hasSignal)
+
+// Reusing the recorder resets the decision. Two adjacent loud frames and a separate
+// click cannot satisfy the sustained-signal gate, including when all arrive in one callback.
+var clicks = [Float](repeating: 0, count: 160_000)
+for index in [0, 320, 960] { clicks[index] = 0.2 }
+feed(clicks, packetSize: clicks.count, to: &paused)
+precondition(!paused.finish().hasSignal)
+feed(silent, packetSize: 257, to: &paused)
+precondition(!paused.finish().hasSignal)
+feed([Float](repeating: 0.002, count: 16_000), packetSize: 257, to: &paused)
+precondition(paused.finish().hasSignal, "preserve the original whole-recording RMS gate")
+print("PASS quiet word followed by 119 seconds of silence, irregular callbacks, isolated clicks and silence")

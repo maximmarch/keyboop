@@ -5,21 +5,32 @@ import LocalAuthentication
 
 /// Encrypted voice history with export-only legacy clipboard records.
 final class VoiceHistory {
-    static let shared = VoiceHistory()
+    static let shared = VoiceHistory(fileURL: supportDir().appendingPathComponent("history.enc"),
+                                     readKeys: existingKeys, writeKey: key)
     private let settings = AppSettings.shared
     private let fileURL: URL
     private let queue = DispatchQueue(label: "ru.keyboop.voice-history", qos: .utility)
+    private let clipQueue: DispatchQueue
+    private let readKeys: () -> [SymmetricKey]
+    private let writeKey: () -> SymmetricKey?
+    private let now: () -> Date
     private var archive = VoiceHistoryArchive()
     private lazy var didLoad: Void = {
-        if let key = archive.load(from: fileURL, keys: Self.existingKeys) {
+        if let key = archive.load(from: fileURL, keys: readKeys) {
             Self.keyLock.withLock { Self.cachedKey = key }
         }
     }()
 
     typealias Entry = HistoryEntry
 
-    private init() {
-        fileURL = Self.supportDir().appendingPathComponent("history.enc")
+    init(fileURL: URL, readKeys: @escaping () -> [SymmetricKey], writeKey: @escaping () -> SymmetricKey?,
+         now: @escaping () -> Date = Date.init,
+         clipQueue: DispatchQueue = DispatchQueue(label: "ru.keyboop.dictation-audio", qos: .utility)) {
+        self.fileURL = fileURL
+        self.readKeys = readKeys
+        self.writeKey = writeKey
+        self.now = now
+        self.clipQueue = clipQueue
     }
 
     static var storageKey: SymmetricKey? { key() }
@@ -36,10 +47,22 @@ final class VoiceHistory {
         queue.sync { _ = didLoad; return archive.unavailable }
     }
 
-    /// All mutations are serialized. A result is delivered on the main queue.
-    func add(_ text: String, audio: String? = nil, wave: [UInt8]? = nil,
+    struct DictationAudio {
+        let samples: [Float]
+        let permission: UInt64
+
+        init?(samples: [Float], permission: UInt64?) {
+            guard let permission, !samples.isEmpty else { return nil }
+            self.samples = samples
+            self.permission = permission
+        }
+    }
+
+    /// Main-queue completion reports the committed text. Optional audio can arrive later.
+    func add(_ text: String, recording: DictationAudio?,
              completion: ((VoiceHistorySaveResult) -> Void)? = nil) {
-        enqueue(Entry(date: Date(), text: text, audio: audio, wave: wave, kind: .dictation)) { result in
+        let id = recording == nil ? nil : UUID().uuidString
+        enqueue(Entry(date: now(), text: text, kind: .dictation, sessionID: id), recording: recording) { result in
             if let completion { completion(result) }
             else if result != .disabled { Self.reportFailure(result) }
         }
@@ -52,7 +75,7 @@ final class VoiceHistory {
                 completion: completion)
     }
 
-    private func enqueue(_ entry: Entry, completion: @escaping (VoiceHistorySaveResult) -> Void) {
+    private func enqueue(_ entry: Entry, recording: DictationAudio? = nil, completion: @escaping (VoiceHistorySaveResult) -> Void) {
         queue.async { [self] in
             _ = didLoad
             let result: VoiceHistorySaveResult
@@ -76,19 +99,46 @@ final class VoiceHistory {
                 VoiceClips.delete(clip)
             }
             DispatchQueue.main.async { completion(result) }
+            if result == .saved, let recording, let id = entry.sessionID {
+                attachAudio(recording, to: id)
+            }
         }
+    }
+
+    private func attachAudio(_ recording: DictationAudio, to id: String) {
+        let permission = recording.permission
+        clipQueue.async { [self] in
+            guard queue.sync(execute: { acceptsAudio(id: id, permission: permission) }),
+                  let clip = VoiceClips.prepare(samples: recording.samples) else { return }
+            queue.async { [self] in
+                guard settings.dictationAudioPermission == permission, !archive.unavailable else { return }
+                var entries = retained(archive.entries)
+                guard let index = entries.firstIndex(where: { $0.kind == .dictation && $0.sessionID == id && $0.audio == nil }) else { return }
+                entries[index].audio = id
+                entries[index].wave = clip.wave
+                let result = commit(entries, newClip: (id: id, write: { try VoiceClips.write(clip, id: id) }))
+                if result != .saved { kbLog("voice history: dictation text saved without its audio attachment") }
+            }
+        }
+    }
+
+    private func acceptsAudio(id: String, permission: UInt64) -> Bool {
+        guard !archive.unavailable, settings.dictationAudioPermission == permission else {
+            return false
+        }
+        return archive.entries.contains { $0.kind == .dictation && $0.sessionID == id && $0.audio == nil }
     }
 
     private func retained(_ entries: [Entry], minutes: Int? = nil) -> [Entry] {
         let minutes = minutes ?? settings.voiceHistoryMinutes
         guard minutes > 0 else { return entries }
-        let cutoff = Date().addingTimeInterval(-Double(minutes) * 60)
+        let cutoff = now().addingTimeInterval(-Double(minutes) * 60)
         return entries.filter { !HistoryPolicy.isExpired($0, before: cutoff) }
     }
 
-    private func commit(_ proposed: [Entry]) -> VoiceHistorySaveResult {
+    private func commit(_ proposed: [Entry], newClip: (id: String, write: () throws -> Void)? = nil) -> VoiceHistorySaveResult {
         let changed = proposed != archive.entries
-        let result = archive.commit(proposed, to: fileURL, key: Self.key, write: { data, url in
+        let result = archive.commit(proposed, to: fileURL, key: writeKey, newClip: newClip, write: { data, url in
             try data.write(to: url, options: .atomic)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }, deleteClip: VoiceClips.removeUnreferenced)

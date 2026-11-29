@@ -35,6 +35,31 @@ for test in prefixCases {
 precondition(WordCompletionIndex(words: ["отправить", "отправляю"]).suffix(for: "отправ") == nil)
 precondition(WordCompletionIndex(words: ["пожалу", "пожалуйста"]).suffix(for: "пожалу") == nil)
 
+// Two frequency lists favour different forms in different domains. An independent
+// ranking can confirm a close call only when it also covers at least one competitor.
+let closeForms = ["северный": 100, "северная": 90, "северное": 70]
+let clearForms = ["северный": 100, "северная": 55, "северное": 10]
+func formsIndex(_ primary: [String: Int], reference: [String: Int]) -> WordCompletionIndex {
+    WordCompletionIndex(words: Set(primary.keys), languageWeights: [.ru: .init(counts: primary, corroborating: reference)])
+}
+let agreement = formsIndex(closeForms, reference: clearForms)
+let sparse = formsIndex(closeForms, reference: ["северный": 100])
+let disagreement = formsIndex(clearForms, reference: ["северный": 10, "северная": 100])
+let shortRivals = formsIndex(["света": 80, "светлый": 10], reference: ["света": 10, "светлый": 80])
+let corpusChecks: [(index: WordCompletionIndex, prefix: String, preferred: String?, expected: String?)] = [
+    (agreement, "СЕВЕ", nil, "РНЫЙ"), (sparse, "севе", nil, nil),
+    (disagreement, "севе", nil, nil), (disagreement, "севе", "северное", "рное"),
+    (shortRivals, "све", nil, nil)
+]
+for check in corpusChecks {
+    precondition(check.index.suffix(for: check.prefix, preferredWord: check.preferred) == check.expected)
+}
+
+let mixedPrompt = "В README записано севе"
+precondition(PredictionDecision.resolve(before: mixedPrompt, after: "", startsAtFieldStart: true,
+                                         trigger: .completion(useContext: true), index: disagreement, next: nil) ==
+             .model(before: mixedPrompt, prefix: "севе", contextWord: "севе"))
+
 let layoutData = LayoutData.shared
 precondition(layoutData.isLoaded, "Set KEYBOOP_DATA_DIR to Sources/Keyboop/Resources")
 let bundled = WordCompletionIndex(words: layoutData.wordsRu.union(layoutData.wordsEn))
@@ -480,7 +505,7 @@ checkStream("", "", false, pieces: [(" детали завтра", 0.9)], expect
 checkStream("", "", false, expected: [.failed("prediction.unavailable")], status: 400, infill: seam)
 checkStream("", "", false, expected: [.failed("prediction.timeout")], stall: true, infill: seam)
 checkStream("", "", false, expected: [.finished(nil)], stall: true, cancelAfter: .milliseconds(30), infill: seam)
-print("Word suggestions: \(suffixCases.count + prefixCases.count + nextCases.count + rankedCases.count + corpusCases.count + modelChecks + fieldCases.count + 56) checks passed")
+print("Word suggestions: \(suffixCases.count + prefixCases.count + nextCases.count + rankedCases.count + corpusCases.count + corpusChecks.count + modelChecks + fieldCases.count + 57) checks passed")
 
 // Same routing as the live opt-in source. Only a current, unambiguous message may win.
 let replyBody = "Встреча 25 ноября. Проект «Кассиопея» ведёт Кожемякина."

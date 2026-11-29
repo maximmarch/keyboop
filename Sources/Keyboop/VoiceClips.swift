@@ -91,8 +91,13 @@ enum VoiceClips {
         return peaks.map { UInt8(max(0, min(15, Int((($0 / top).squareRoot() * 15).rounded())))) }
     }
 
-    /// Сохранить запись. Возвращает идентификатор клипа и огибающую для волны.
-    static func save(samples: [Float]) -> (id: String, wave: [UInt8])? {
+    struct Prepared {
+        let ciphertext: Data
+        let wave: [UInt8]
+    }
+
+    /// Keep the encrypted attachment in memory until the history queue verifies its owner.
+    static func prepare(samples: [Float]) -> Prepared? {
         guard AppSettings.shared.voiceSaveAudio, !samples.isEmpty else { return nil }
         guard let key = VoiceHistory.storageKey else { return nil }
 
@@ -107,15 +112,26 @@ enum VoiceClips {
         do {
             let sealed = try AES.GCM.seal(raw, using: key)
             guard let combined = sealed.combined else { return nil }
-            let id = UUID().uuidString
-            try combined.write(to: url(id), options: [.atomic])
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url(id).path)
-            kbLog("аудио диктовки: сохранено \(combined.count / 1024) КБ за \(String(format: "%.1f", Double(samples.count) / 16_000))с")
-            return (id, envelope(samples: samples))
+            return Prepared(ciphertext: combined, wave: envelope(samples: samples))
         } catch {
             kbLog("аудио диктовки: не зашифровать (\(error))")
             return nil
         }
+    }
+
+    static func write(_ clip: Prepared, id: String) throws {
+        let destination = url(id)
+        try clip.ciphertext.write(to: destination, options: [.atomic])
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+    }
+
+    static func save(samples: [Float]) -> (id: String, wave: [UInt8])? {
+        guard let clip = prepare(samples: samples) else { return nil }
+        let id = UUID().uuidString
+        do {
+            try write(clip, id: id)
+            return (id, clip.wave)
+        } catch { return nil }
     }
 
     /// Формат клипа, общий для диктовки и импорта файла (задача 229): AAC 16 кГц моно, на выходе

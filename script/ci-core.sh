@@ -49,6 +49,7 @@ run ./Tests/Spelling/run.sh
 run ./Tests/SageRuntime/run.sh
 
 swift_suite CaretGeometry Sources/Keyboop/CaretLocator.swift
+swift_suite VoicePreview Sources/Keyboop/VoicePreview.swift
 swift_suite PredictionPhrase Sources/Keyboop/{PredictionPhrase,KeystrokeBuffer,WordCompletionIndex}.swift
 swift_suite SageCorrection Sources/Keyboop/{SageCorrectionText,TypographyContextAnalyzer,TypographyRule}.swift
 swift_suite SageTokenizer Sources/Keyboop/SageTokenizer.swift

@@ -70,7 +70,110 @@ try Data("fixture".utf8).write(to: outside)
 try FileManager.default.createSymbolicLink(at: VoiceController.modelsDir.appendingPathComponent("link.gguf"), withDestinationURL: outside)
 precondition(!ModelDownloader.shared.isInstalled("link"))
 precondition(ModelDownloader.resolvedModelPath(for: "../untouched").isEmpty)
+
+let directory = VoiceController.modelsDir
+func checkInstalled(_ id: String, at url: URL?) {
+    precondition(ModelDownloader.shared.isInstalled(id) == (url != nil))
+    precondition(ModelDownloader.resolvedModelPath(for: id) == (url?.resolvingSymlinksInPath().path ?? ""))
+}
+
+// Use sparse files to exercise the exact shipped GGUF size without downloading weights.
+func setSize(_ size: Int64, at url: URL) throws {
+    if !FileManager.default.fileExists(atPath: url.path) { try Data().write(to: url) }
+    let handle = try FileHandle(forWritingTo: url)
+    defer { try? handle.close() }
+    try handle.truncate(atOffset: UInt64(size))
+}
+let v3 = ModelDownloader.model(id: ModelDownloader.defaultModelId)!
+let canonical = directory.appendingPathComponent(v3.filename)
+let basename = canonical.deletingPathExtension().lastPathComponent
+let legacyWhisper = directory.appendingPathComponent("ggml-small.bin")
+checkInstalled(v3.id, at: nil)
+let wrongFormat = directory.appendingPathComponent("ggml-\(v3.id).bin")
+try Data([1]).write(to: wrongFormat)
+checkInstalled(v3.id, at: nil)
+func words(_ values: [UInt32]) -> Data {
+    var data = Data()
+    for value in values { withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) } }
+    return data
+}
+let legacyMagic = UInt32(0x67676d6c)
+let emptyParameters = words([legacyMagic] + Array(repeating: 0, count: 11))
+try Data(repeating: 1, count: 48).write(to: legacyWhisper)
+checkInstalled("small", at: nil)
+try emptyParameters.write(to: legacyWhisper)
+checkInstalled("small", at: nil)
+precondition(ModelDownloader.firstInstalledModelId() == nil)
+// whisper.cpp small model parameters followed by its mel dimensions, filter bank,
+// one vocabulary entry and one float tensor for the header-level discovery checks.
+let legacyHeader = words([legacyMagic, 51865, 1500, 768, 12, 12, 448, 768, 12, 12, 80, 1, 80, 201])
+try legacyHeader.write(to: legacyWhisper)
+checkInstalled("small", at: nil)
+var legacyFixture = legacyHeader + Data(repeating: 0, count: 80 * 201 * 4)
+try (legacyFixture + Data(repeating: 0, count: 20)).write(to: legacyWhisper)
+checkInstalled("small", at: nil)
+legacyFixture.append(words([1, 1]) + Data("x".utf8))
+legacyFixture.append(words([1, 1, 0, 1]) + Data("w".utf8) + words([0]))
+try legacyFixture.write(to: wrongFormat)
+checkInstalled(v3.id, at: nil)
+try legacyFixture.write(to: legacyWhisper)
+checkInstalled("small", at: legacyWhisper)
+
+let custom = directory.appendingPathComponent("custom.gguf")
+let ggufHeader = Data("GGUF".utf8) + words([3, 1, 0, 1, 0])
+for invalid in [Data([1]), Data(repeating: 0, count: 80), ggufHeader,
+                Data("GGUF".utf8) + words([3, 0, 0, 0, 0]) + Data(repeating: 0, count: 48)] {
+    try invalid.write(to: custom)
+    checkInstalled("custom", at: nil)
+}
+// GGUF v3 with one string metadata field and one scalar float tensor.
+let metadataKey = Data("general.architecture".utf8)
+var gguf = ggufHeader + words([UInt32(metadataKey.count), 0]) + metadataKey
+gguf.append(words([8, 7, 0]) + Data("whisper".utf8))
+gguf.append(words([1, 0]) + Data("w".utf8) + words([1, 1, 0, 0, 0, 0]))
+gguf.append(Data(repeating: 0, count: (32 - gguf.count % 32) % 32 + 4))
+try gguf.write(to: custom)
+checkInstalled("custom", at: custom)
+for size in [0, 128, v3.sizeBytes - 1, v3.sizeBytes + 1] {
+    try setSize(size, at: canonical)
+    checkInstalled(v3.id, at: nil)
+    checkInstalled(basename, at: nil)
+    precondition(ModelDownloader.firstInstalledModelId() == "small")
+}
+try setSize(v3.sizeBytes, at: canonical)
+checkInstalled(v3.id, at: canonical)
+checkInstalled(basename, at: canonical)
+precondition(ModelDownloader.firstInstalledModelId() == v3.id)
+
+let alternate = directory.appendingPathComponent("\(v3.id).gguf")
+try FileManager.default.moveItem(at: canonical, to: alternate)
+checkInstalled(v3.id, at: alternate)
+try setSize(0, at: alternate)
+checkInstalled(v3.id, at: nil)
+try setSize(0, at: legacyWhisper)
+checkInstalled("small", at: nil)
+precondition(ModelDownloader.firstInstalledModelId() == nil)
+try setSize(v3.sizeBytes, at: outside)
+try FileManager.default.createSymbolicLink(at: canonical, withDestinationURL: outside)
+checkInstalled(v3.id, at: nil)
+precondition(ModelDownloader.firstInstalledModelId() == nil)
+
+// A refreshed catalog can name "tiny.gguf"; its basename must observe the catalog size
+// in both explicit selection and legacy fallback, even when the catalog ID differs.
+var aliasEntry = models.first(where: { $0["id"] as? String == originalID })!
+let quant = aliasEntry["quant"] as! String
+var files = aliasEntry["files"] as! [String: [String: Any]]
+files[quant]!["filename"] = "tiny.gguf"
+aliasEntry["files"] = files
+root["models"] = [aliasEntry]
+try JSONSerialization.data(withJSONObject: root).write(to: ModelDownloader.cachedCatalogURL)
+ModelDownloader.invalidateCatalogCache()
+let alias = directory.appendingPathComponent("tiny.gguf")
+try Data([1]).write(to: alias)
+checkInstalled("tiny", at: nil)
+precondition(ModelDownloader.firstInstalledModelId() == nil)
+
 let codes = ModelDownloader.languageChoices(for: "gigaam-multilingual-v2-e2e-rnnt")
 precondition(codes.count == 22 && codes.contains("fr") && codes.contains("kk"))
 precondition(ModelDownloader.languageHint("fr", for: "gigaam-v4-e2e-rnnt") == "auto")
-print("Model paths, language choices, credential migration, transport and response checks passed.")
+print("Model size, fallback, paths, language choices, credential migration, transport and response checks passed.")

@@ -556,7 +556,25 @@ final class AppSettings {
     /// Уровень полупрозрачности окна истории при включённом режиме (0.15…1).
     var voiceWinOpacity: Double { get { d.double(forKey: "voiceWinOpacity") } set { d.set(newValue, forKey: "voiceWinOpacity") } }
     /// Сохранять небольшую историю диктовок (зашифровано). По умолчанию включено.
-    var voiceHistoryEnabled: Bool { get { d.object(forKey: "voiceHistoryEnabled") == nil ? true : d.bool(forKey: "voiceHistoryEnabled") } set { d.set(newValue, forKey: "voiceHistoryEnabled") } }
+    private let audioPermissionLock = NSLock()
+    private var audioPermissionGeneration: UInt64 = 0
+
+    /// A pending dictation uses the permission that was active when its text was delivered.
+    var dictationAudioPermission: UInt64? {
+        audioPermissionLock.withLock {
+            voiceHistoryEnabled && voiceSaveAudio ? audioPermissionGeneration : nil
+        }
+    }
+
+    private func setHistoryPreference(_ enabled: Bool, key: String) {
+        d.set(enabled, forKey: key)
+        if !enabled { audioPermissionLock.withLock { audioPermissionGeneration &+= 1 } }
+    }
+
+    var voiceHistoryEnabled: Bool {
+        get { d.object(forKey: "voiceHistoryEnabled") == nil ? true : d.bool(forKey: "voiceHistoryEnabled") }
+        set { setHistoryPreference(newValue, key: "voiceHistoryEnabled") }
+    }
     /// Сколько минут хранить историю диктовок (0 = без удаления). По умолчанию 60 мин (1 час).
     /// Миграция с voiceHistoryDays: конвертим дни → минуты, cap 480 (8ч).
     var voiceHistoryMinutes: Int {
@@ -724,7 +742,10 @@ final class AppSettings {
     /// Сохранять исходную запись диктовки рядом с текстом (задача 101).
     /// ⚠️ ПО УМОЛЧАНИЮ ВЫКЛЮЧЕНО и таким должно остаться: это единственная наша функция, которая
     /// заводит на диске часы человеческого голоса. Подробности — в `VoiceClips`.
-    var voiceSaveAudio: Bool { get { d.bool(forKey: "voiceSaveAudio") } set { d.set(newValue, forKey: "voiceSaveAudio") } }
+    var voiceSaveAudio: Bool {
+        get { d.bool(forKey: "voiceSaveAudio") }
+        set { setHistoryPreference(newValue, key: "voiceSaveAudio") }
+    }
 
     /// До какого уровня поднимать, в процентах. 90 по умолчанию, а не 100: у части устройств верх
     /// шкалы это уже перегруз, и «на максимум» из коробки было бы плохим советом.

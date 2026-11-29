@@ -58,10 +58,8 @@ final class VoiceController {
     private var nativeStreamSamples: [Float] = []
     private var nativeStreamDrainScheduled = false
     private var previewSessionId = 0
-    private var previewTailSamples: [Float] = []
+    private var preview: VoicePreview?
     private var previewCommittedPrefix = ""
-    private var previewLastAttemptAt: CFAbsoluteTime = 0
-    private var previewInFlight = false
     private var lastLiveHudText = ""
 
     /// Снять невостребованную пометку «только в историю».
@@ -286,7 +284,9 @@ final class VoiceController {
         recorder.setPauseChunkHook(nil)
         let activePauseSession = pauseSession
         pauseSession = nil
-        let (samples, rms) = recorder.stopWithLevel()
+        let capture = recorder.stopWithLevel()
+        let samples = capture.samples
+        let rms = capture.rms
         let duration = Double(samples.count) / 16_000
         // Отсчёт «сколько человек ждал»: от отпускания клавиши до текста в поле. Время самого
         // whisper пишет WhisperBridge, но оно отвечает лишь за часть ожидания, а спрашивают всегда
@@ -328,7 +328,7 @@ final class VoiceController {
             refreshIndicator(); return
         }
         // Тишина (нет сигнала) — не зовём whisper (иначе галлюцинации «Продолжение следует»).
-        guard rms > 0.001 else {
+        guard capture.hasSignal else {
             job.cancel()
             activePauseSession?.cancel()
             if usedNativeStream { cancelNativeStreamOnQueue(owner: sessionID) }
@@ -431,12 +431,10 @@ final class VoiceController {
             }
 
             guard !Task.isCancelled, !job.isCancelled else { return }
-            // Кодируем и шифруем в фоне, а не на main.
-            let clip = VoiceClips.save(samples: samples)
             let deliveredText = finalText
             let triggerFallbackToast = showFallbackToast
             await MainActor.run {
-                guard self.endTranscription(gen) else { clip.map { VoiceClips.delete($0.id) }; return }
+                guard self.endTranscription(gen) else { return }
                 let historyOnly = self.historyOnlyGens.remove(gen) != nil
                 self.deliver(
                     deliveredText, target: target, autoEnter: autoEnter, returnMods: returnMods, stopStamp: stopStamp,
@@ -444,8 +442,7 @@ final class VoiceController {
                     alreadyCleaned: true,
                     languageHint: lang,
                     contextDecision: contextDecision,
-                    audio: clip?.id,
-                    wave: clip?.wave
+                    recording: VoiceHistory.DictationAudio(samples: samples, permission: self.settings.dictationAudioPermission)
                 )
                 self.refreshIndicator()
                 if triggerFallbackToast && !historyOnly {
@@ -750,8 +747,7 @@ final class VoiceController {
         alreadyCleaned: Bool = false,
         languageHint: String? = nil,
         contextDecision: VoiceContextDecision? = nil,
-        audio: String? = nil,
-        wave: [UInt8]? = nil
+        recording: VoiceHistory.DictationAudio?
     ) {
         let clean: String
         if alreadyCleaned {
@@ -771,10 +767,9 @@ final class VoiceController {
         // иначе сохранение выглядело бы как то, что программа проигнорировала отмену.
         if historyOnly {
             guard !clean.isEmpty else {
-                audio.map(VoiceClips.delete)   // текста нет — клипу не к чему прикрепляться
                 kbLog("voice: отменённая диктовка пустая — в историю нечего класть"); return
             }
-            VoiceHistory.shared.add(clean, audio: audio, wave: wave) { result in
+            VoiceHistory.shared.add(clean, recording: recording) { result in
                 if result == .saved { VoiceIndicator.shared.showToast(L10n.t("voice.escSaved")) }
                 else { VoiceHistory.reportFailure(result) }
             }
@@ -782,7 +777,6 @@ final class VoiceController {
             return
         }
         guard !clean.isEmpty else {
-            audio.map(VoiceClips.delete)   // осиротевший клип: текста, к которому его прикрепить, нет
             kbLog("voice: пустой результат — ничего не вставляю")
             playCue(failSound)   // мягкий нисходящий сигнал «не вышло», чтобы не было тихо
             return
@@ -790,7 +784,7 @@ final class VoiceController {
         // Поле пароля/системный диалог украли фокус (инцидент 23.07.2026): печатать нельзя,
         // но распознанное НЕ теряем — история + честный тост вместо молчаливой пропажи.
         if !SecureInputPolicy.canWrite("диктовка \(clean.count) симв.") {
-            VoiceHistory.shared.add(clean, audio: audio, wave: wave) { result in
+            VoiceHistory.shared.add(clean, recording: recording) { result in
                 if result == .saved { VoiceIndicator.shared.showToast(L10n.t("voice.securePwd")) }
                 else { VoiceHistory.reportFailure(result) }
             }
@@ -802,7 +796,6 @@ final class VoiceController {
         // движке. Корень исследован (whisper «no-punctuation mode» / Parakeet не эмитит знак-токены на
         // тихих хвостах). Коррелировать с длительностью/noSpeechMax из строк выше.
         let punct = clean.reduce(0) { $0 + (".,!?;:…—–".contains($1) ? 1 : 0) }
-        kbLog("voice: ожидание от конца записи до текста \(Int((CFAbsoluteTimeGetCurrent() - stopStamp) * 1000))мс")
         kbLog("voice: распознано \(clean.count) симв., пунктуация=\(punct)")
         noteVoiceStats(clean)
         // Пробел в конце — чтобы следующая фраза не слиплась с этой (предложил пользователь).
@@ -820,10 +813,11 @@ final class VoiceController {
         let insertT0 = ProcessInfo.processInfo.systemUptime
         let complete: (Bool) -> Void = { inserted in
             if inserted {
+                kbLog("voice: ожидание от конца записи до вставки \(Int((CFAbsoluteTimeGetCurrent() - stopStamp) * 1000))мс")
                 NotificationCenter.default.post(name: .keyboopVoiceInserted, object: nil,
                                                 userInfo: ["startedAt": insertT0])
             }
-            VoiceHistory.shared.add(clean, audio: audio, wave: wave) { result in
+            VoiceHistory.shared.add(clean, recording: recording) { result in
                 if !inserted, result == .saved {
                     VoiceIndicator.shared.showToast(L10n.t("voice.focusChanged"))
                 } else if !inserted || result != .disabled {
@@ -956,9 +950,8 @@ final class VoiceController {
             nativeStreamSamples.removeAll()
             nativeStreamDrainScheduled = false
             previewSessionId = 0
-            previewTailSamples.removeAll()
+            preview = nil
             previewCommittedPrefix = ""
-            previewInFlight = false
             lastLiveHudText = ""
             return previewJob
         }
@@ -1032,8 +1025,8 @@ final class VoiceController {
         if settings.voicePauseChunking {
             var progressCb: LivePauseSession.ProgressCallback?
             if wantStreamingHUD {
-                progressCb = { [weak self] assembled in
-                    self?.handlePauseProgress(assembled, sessionToken: sessionToken)
+                progressCb = { [weak self] assembled, endSample in
+                    self?.handlePauseProgress(assembled, through: endSample, sessionToken: sessionToken)
                 }
             }
             let job = sessionRecognition
@@ -1042,40 +1035,30 @@ final class VoiceController {
                 return await self.transcribeWithEngine(samples: pieceSamples, language: language, modelId: modelId, job: job)
             }
             self.pauseSession = pSession
-            recorder.setPauseChunkHook { [weak pSession] buf in pSession?.append(buf) }
+            if !wantStreamingHUD {
+                recorder.setPauseChunkHook { [weak pSession] buf in pSession?.append(buf) }
+            }
         }
 
         if wantStreamingHUD {
+            let window = VoicePreview(isGigaAM: modelId.hasPrefix("gigaam-"), now: ProcessInfo.processInfo.systemUptime)
             liveLock.withLock {
                 previewJob = VoiceRecognitionJob()
                 previewSessionId = sessionToken
-                previewTailSamples.removeAll(keepingCapacity: true)
+                preview = window
                 previewCommittedPrefix = ""
-                previewLastAttemptAt = CFAbsoluteTimeGetCurrent()
-                previewInFlight = false
             }
-            let maxTailSamples = 16_000 * 9
-            recorder.setDraftHook { [weak self] buf in
+            // Both consumers use the same first sample and offsets, including during cold capture startup.
+            recorder.setDraftHook { [weak self, weak pauseSession] buf in
                 guard let self, !buf.isEmpty else { return }
-                let now = CFAbsoluteTimeGetCurrent()
-                let snapshot: [Float]? = self.liveLock.withLock {
+                let draft: VoicePreview.Draft? = self.liveLock.withLock {
                     guard self.previewSessionId == sessionToken else { return nil }
-                    self.previewTailSamples.append(contentsOf: buf)
-                    if self.previewTailSamples.count > maxTailSamples {
-                        self.previewTailSamples.removeFirst(self.previewTailSamples.count - maxTailSamples)
-                    }
-                    guard !self.previewInFlight,
-                          self.previewTailSamples.count >= 16_000,
-                          now - self.previewLastAttemptAt >= 1.25 else {
-                        return nil
-                    }
-                    self.previewInFlight = true
-                    self.previewLastAttemptAt = now
-                    return self.previewTailSamples
+                    return self.preview?.append(buf, now: ProcessInfo.processInfo.systemUptime)
                 }
-                if let snapshot {
+                pauseSession?.append(buf)
+                if let draft {
                     self.scheduleSpeculativePreviewOnQueue(
-                        samples: snapshot,
+                        draft: draft,
                         language: language,
                         modelId: modelId,
                         sessionId: sessionToken
@@ -1142,7 +1125,7 @@ final class VoiceController {
     }
 
     private func scheduleSpeculativePreviewOnQueue(
-        samples: [Float],
+        draft: VoicePreview.Draft,
         language: String,
         modelId: String,
         sessionId: Int
@@ -1152,41 +1135,42 @@ final class VoiceController {
             defer {
                 self.liveLock.withLock {
                     if self.previewSessionId == sessionId {
-                        self.previewInFlight = false
+                        self.preview?.finishDraft()
                     }
                 }
             }
-            guard let job = self.liveLock.withLock({ self.previewSessionId == sessionId ? self.previewJob : nil }),
+            guard let job = self.liveLock.withLock({
+                self.previewSessionId == sessionId && self.preview?.isCurrent(draft) == true ? self.previewJob : nil
+            }),
                   !job.isCancelled else { return }
             self.loadModelIfNeeded(modelId)
             guard let bridge = self.engine else { return }
             self.resetStreamOnQueue()
             guard let raw = job.run(prepare: bridge.clearAbort, interrupt: bridge.requestAbort, perform: {
-                bridge.transcribePreview(samples: samples, language: language)
+                bridge.transcribePreview(samples: draft.samples, language: language)
             }) else { return }
             let cleanTail = WhisperGhosts.clean(raw).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleanTail.isEmpty else { return }
 
             let composed: String? = self.liveLock.withLock {
-                guard self.previewSessionId == sessionId else { return nil }
+                guard self.previewSessionId == sessionId, self.preview?.isCurrent(draft) == true else { return nil }
                 if self.previewCommittedPrefix.isEmpty {
                     return cleanTail
                 }
                 return "\(self.previewCommittedPrefix) \(cleanTail)"
             }
             if let composed {
-                self.publishLiveHUD(composed, sessionToken: sessionId)
+                self.publishLiveHUD(composed, sessionToken: sessionId, draft: draft)
             }
         }
     }
 
-    private func handlePauseProgress(_ assembled: String, sessionToken: Int) {
+    private func handlePauseProgress(_ assembled: String, through endSample: Int, sessionToken: Int) {
         let cleanPrefix = WhisperGhosts.clean(assembled).trimmingCharacters(in: .whitespacesAndNewlines)
         let textToShow: String? = liveLock.withLock {
             guard previewSessionId == sessionToken, !cleanPrefix.isEmpty else { return nil }
             previewCommittedPrefix = cleanPrefix
-            previewTailSamples.removeAll(keepingCapacity: true)
-            previewLastAttemptAt = CFAbsoluteTimeGetCurrent()
+            preview?.commit(through: endSample, now: ProcessInfo.processInfo.systemUptime)
             return cleanPrefix
         }
         if let textToShow {
@@ -1194,16 +1178,18 @@ final class VoiceController {
         }
     }
 
-    private func publishLiveHUD(_ text: String, sessionToken: Int) {
+    private func publishLiveHUD(_ text: String, sessionToken: Int, draft: VoicePreview.Draft? = nil) {
         let shouldSend = liveLock.withLock { () -> Bool in
             let validSession = (nativeStreamSessionId == sessionToken || previewSessionId == sessionToken)
             guard validSession, text != lastLiveHudText else { return false }
+            if let draft, preview?.isCurrent(draft) != true { return false }
             lastLiveHudText = text
             return true
         }
         guard shouldSend else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.recordingSessionToken == sessionToken, self.recorder.isRecording else { return }
+            guard let self, self.recordingSessionToken == sessionToken, self.recorder.isRecording,
+                  self.liveLock.withLock({ self.lastLiveHudText == text }) else { return }
             VoiceIndicator.shared.showLive(text)
         }
     }

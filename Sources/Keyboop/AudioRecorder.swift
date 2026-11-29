@@ -23,19 +23,43 @@ import CoreMedia
 /// voiceMicUID мигрирует без конвертации: CoreAudio kAudioDevicePropertyDeviceUID и
 /// AVCaptureDevice.uniqueID — побайтово одна строка (проверено: built-in / USB / Continuity / BT).
 final class AudioRecorder: NSObject {
+    struct Recording {
+        let samples: [Float]
+        let rms: Float
+        let hasSignal: Bool
+    }
+
     /// Accessed under the capture lock. Finishing transfers the array to its consumer.
     struct RecordingBuffer {
         private var samples: [Float] = []
         private var sumSquares = 0.0
+        private var consecutiveAudibleFrames = 0
+        // Three consecutive 20 ms frames retain a quiet syllable without treating one click as speech.
+        private static let requiredAudibleFrames = 3
 
         mutating func append(_ buffer: UnsafeBufferPointer<Float>, rms: Float) {
+            let previousCount = samples.count
             samples.append(contentsOf: buffer)
             sumSquares += Double(rms) * Double(rms) * Double(buffer.count)
+
+            guard consecutiveAudibleFrames < Self.requiredAudibleFrames else { return }
+            let frameSize = AudioImportPolicy.frameSamples
+            var offset = previousCount - previousCount % frameSize
+            samples.withUnsafeBufferPointer { pcm in
+                while offset + frameSize <= pcm.count {
+                    var level: Float = 0
+                    vDSP_rmsqv(pcm.baseAddress! + offset, 1, &level, vDSP_Length(frameSize))
+                    consecutiveAudibleFrames = level >= AudioImportPolicy.silenceRMS ? consecutiveAudibleFrames + 1 : 0
+                    if consecutiveAudibleFrames == Self.requiredAudibleFrames { break }
+                    offset += frameSize
+                }
+            }
         }
 
-        mutating func finish() -> (samples: [Float], rms: Float) {
+        mutating func finish() -> Recording {
             let rms = samples.isEmpty ? Float.zero : Float(sqrt(sumSquares / Double(samples.count)))
-            let result = (samples, rms)
+            let result = Recording(samples: samples, rms: rms,
+                                   hasSignal: rms > 0.001 || consecutiveAudibleFrames == Self.requiredAudibleFrames)
             self = RecordingBuffer()
             return result
         }
@@ -406,7 +430,7 @@ final class AudioRecorder: NSObject {
     @discardableResult
     func stop() -> [Float] { stopWithLevel().samples }
 
-    func stopWithLevel() -> (samples: [Float], rms: Float) {
+    func stopWithLevel() -> Recording {
         let capture = lock.withLock {
             capturing = false
             return buffer.finish()

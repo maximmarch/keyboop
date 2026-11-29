@@ -28,7 +28,7 @@ struct HistoryEntry: Codable, Equatable {
     var kind: HistoryKind? = nil
     /// Источник для подписи и поиска: имя программы у записи буфера, имя файла у импорта.
     var app: String? = nil
-    /// Stable identity of a recorded call, shared by normal completion and crash recovery.
+    /// Stable identity for deferred dictation audio and recorded-call recovery.
     var sessionID: String? = nil
 
     var resolvedKind: HistoryKind { kind ?? .dictation }

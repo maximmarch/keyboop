@@ -220,7 +220,7 @@ final class LivePauseChunker {
 /// Гарантирует строгий FIFO-порядок распознавания (модели Whisper/Parakeet не thread-safe для параллельного вызова).
 final class LivePauseSession: @unchecked Sendable {
     typealias Transcriber = @Sendable ([Float]) async -> String?
-    typealias ProgressCallback = @Sendable (String) -> Void
+    typealias ProgressCallback = @Sendable (_ text: String, _ endSample: Int) -> Void
 
     private struct WorkItem {
         let chunk: AudioChunk
@@ -362,7 +362,8 @@ final class LivePauseSession: @unchecked Sendable {
                 return TranscriptAssembler.join(pieces)
             }
             if let snapshot, !snapshot.isEmpty {
-                onProgress?(snapshot)
+                let start = Int((item.chunk.startSeconds * chunker.policy.sampleRate).rounded())
+                onProgress?(snapshot, start + item.chunk.samples.count)
             }
         }
     }

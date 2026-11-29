@@ -3,6 +3,11 @@
 ## Unreleased
 
 - Add GigaAM v4 for Russian and English and GigaAM Multilingual v2 for 21 languages. Both offer local INT8 CPU recognition and, on Apple Silicon with macOS 15 or later, FP16 Core ML encoders with GPU support.
+- Keep quiet dictation when a short phrase is followed by a long pause.
+- Offer to download a catalogued speech model again when its local file is empty or truncated.
+- Insert the transcript before encoding its optional audio attachment. The recording appears on its history entry once encoding and encryption finish.
+- Reduce repeated recognition of overlapping audio in GigaAM live previews while preserving the first draft and the final transcript.
+- Use agreement between the bundled Russian word-frequency lists to rank competing completions and suppress ambiguous suggestions.
 
 - Preserve audio at file boundaries, distinguish incomplete recognition, and recover interrupted calls using a stable session identifier.
 - Validate the target before deferred text insertion, release hold-to-talk when the input hook loses state, and preserve unrelated Caps Lock mappings.

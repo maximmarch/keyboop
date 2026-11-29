@@ -209,4 +209,28 @@ let orphaned = fresh.commit([voice], to: emptyURL, key: { key }) { _ in
 }
 check("an orphaned journal cannot remove audio or prevent a fresh archive",
       orphaned == .saved && fresh.entries == [voice])
+// Simulate losing the archive write after publishing an encrypted attachment, followed by
+// an unavailable unlink. A new process must discard the clip and preserve the dictation.
+let attachmentURL = directory.appendingPathComponent("attach.enc")
+let attachmentFile = directory.appendingPathComponent("pending-clip")
+let plain = HistoryEntry(date: date, text: "saved text", kind: .dictation, sessionID: "fixture")
+var withAudio = plain
+withAudio.audio = "fixture"
+var attachmentArchive = VoiceHistoryArchive()
+precondition(attachmentArchive.commit([plain], to: attachmentURL, key: { key }, deleteClip: { _ in true }) == .saved)
+let failure = attachmentArchive.commit([withAudio], to: attachmentURL, key: { key },
+    newClip: ("fixture", { try Data([1]).write(to: attachmentFile) }), write: failWrite, deleteClip: { _ in false })
+check("attachment failure preserves durable text and records cleanup",
+      failure == .writeFailed && attachmentArchive.entries == [plain] && fs.fileExists(atPath: attachmentFile.path))
+var afterAttachmentFailure = VoiceHistoryArchive()
+_ = afterAttachmentFailure.load(from: attachmentURL) { [key] }
+let cleaned = afterAttachmentFailure.commit(afterAttachmentFailure.entries, to: attachmentURL, key: { key }) { id in
+    precondition(id == "fixture")
+    try! fs.removeItem(at: attachmentFile)
+    return true
+}
+check("restart removes unpublished attachment and keeps its text", cleaned == .saved &&
+      afterAttachmentFailure.entries == [plain] && !fs.fileExists(atPath: attachmentFile.path))
+
+try checkDeferredDictation(in: directory, key: key)
 print("\(checks) voice-history checks passed")
