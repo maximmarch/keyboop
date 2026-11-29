@@ -524,10 +524,7 @@ final class AppSettings {
     /// Код потокового пути НЕ удалён: в 0.4 фича вернётся уже с продуманным показом (кандидаты —
     /// текущая всплывающая плашка и обыгрывание выреза у MacBook, чтобы текст полз там). Сохранённый
     /// выбор человека тоже не стираем: он пригодится, когда будет что включать.
-    /// Потоковый показ речи на плашке (live streaming / превью во время записи).
-    /// Для моделей transcribe.cpp с нативным стримингом (Nemotron Streaming, Voxtral Realtime)
-    /// работает через `transcribe_stream_*`; для остальных — через фоновые чанки и быстрое превью
-    /// с мгновенной отменой при отпускании клавиши.
+    /// Show live text for the selected model. Its loaded backend determines the recognition strategy.
     var voiceStreaming: Bool {
         get { d.object(forKey: "voiceStreaming") == nil ? true : d.bool(forKey: "voiceStreaming") }
         set { d.set(newValue, forKey: "voiceStreaming") }
@@ -615,7 +612,7 @@ final class AppSettings {
         get { d.object(forKey: "voiceCollapseStutters") == nil ? true : d.bool(forKey: "voiceCollapseStutters") }
         set { d.set(newValue, forKey: "voiceCollapseStutters") }
     }
-    /// Фоновая нарезка длинных диктовок на естественных паузах (> 10 с). По умолчанию ВКЛ.
+    /// Continue recognizing in the background when the live transcript is hidden.
     var voicePauseChunking: Bool {
         get { d.object(forKey: "voicePauseChunking") == nil ? true : d.bool(forKey: "voicePauseChunking") }
         set { d.set(newValue, forKey: "voicePauseChunking") }

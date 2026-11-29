@@ -16,6 +16,15 @@ precondition(!path.isEmpty && ModelDownloader.shared.isInstalled(modelID))
 let engine = TranscribeBridge(modelPath: path, model: model, forceCPU: true)!
 precondition(engine.supportsStreaming && engine.backend == "stream-onnx-cpu")
 
+// Fewer than one acoustic frame: the backend succeeds with no tokens. The
+// phrase assembler may retry this with context, while a standalone job stays strict.
+let subframe = [Float](repeating: 0.1, count: 319)
+precondition(engine.transcribe(samples: subframe, language: "auto", allowEmptyPhrase: true) == "")
+precondition(engine.transcribe(samples: subframe, language: "auto") == nil)
+engine.requestAbort()
+precondition(engine.transcribe(samples: subframe, language: "auto", allowEmptyPhrase: true) == nil)
+engine.clearAbort()
+
 let pcm = (0..<47_019).map { Float(sin(Double($0) * 0.1)) }
 let reference = engine.transcribe(samples: pcm, language: "auto")!
 precondition(!reference.isEmpty && engine.beginStream(language: "auto"))

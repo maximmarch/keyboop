@@ -175,9 +175,11 @@ final class TranscribeBridge {
     }
 
     /// Транскрибировать 16 kHz mono Float32 PCM. `language`: "ru" / "en" / "auto".
-    func transcribe(samples: [Float], language: String) -> String? {
+    /// Phrase assembly checks an empty successful result with the preceding speech.
+    /// Failures stay nil. Every interior chunk of a split recording is validated here.
+    func transcribe(samples: [Float], language: String, allowEmptyPhrase: Bool = false) -> String? {
         if let gigaAM {
-            return gigaAM.transcribe(samples: samples, language: language)
+            return gigaAM.transcribe(samples: samples, language: language, allowEmptyPhrase: allowEmptyPhrase)
         }
         guard !samples.isEmpty else { return "" }
         guard let session, !abortState.get() else { return nil }
@@ -191,7 +193,8 @@ final class TranscribeBridge {
             }
         }
 
-        return runSingleChunk(samples: samples, language: language, allowCPUFallback: true, activeSession: session)
+        return runSingleChunk(samples: samples, language: language, allowCPUFallback: true,
+                              activeSession: session, allowEmptyPhrase: allowEmptyPhrase)
     }
 
     /// Лёгкий прогон живого превью (не сбрасывает флаг отмены: если пользователь уже отпустил
@@ -360,7 +363,8 @@ final class TranscribeBridge {
         return nil
     }
 
-    private func runSingleChunk(samples: [Float], language: String, allowCPUFallback: Bool, activeSession: OpaquePointer) -> String? {
+    private func runSingleChunk(samples: [Float], language: String, allowCPUFallback: Bool, activeSession: OpaquePointer,
+                                allowEmptyPhrase: Bool = false) -> String? {
         guard !abortState.get() else { return nil }
         let t0 = CFAbsoluteTimeGetCurrent()
         var runParams = transcribe_run_params()
@@ -405,7 +409,8 @@ final class TranscribeBridge {
         if status == TRANSCRIBE_ERR_BACKEND && allowCPUFallback && backend != "cpu" {
             kbLog("transcribe: ошибка GPU backend (\(backend)), перегружаю на CPU")
             if load(forceCPU: true), let cpuSession = session {
-                return runSingleChunk(samples: samples, language: language, allowCPUFallback: false, activeSession: cpuSession)
+                return runSingleChunk(samples: samples, language: language, allowCPUFallback: false,
+                                      activeSession: cpuSession, allowEmptyPhrase: allowEmptyPhrase)
             }
             return nil
         }
@@ -423,12 +428,13 @@ final class TranscribeBridge {
         let langInfo = detected.isEmpty ? (hint ?? "auto") : "\(hint ?? "auto")→\(detected)"
         kbLog("transcribe: \(arch)[\(backend)] lang=\(langInfo) samples=\(samples.count) за=\(elapsedMs)мс sym=\(rawOut.count)")
 
+        var text = rawOut
         if !prompt.isEmpty {
             let (stripped, cut) = WhisperPrompt.stripEcho(rawOut, prompt: prompt)
             if cut > 0 { kbLog("transcribe: срезано эхо initial_prompt (\(cut))") }
-            return VoiceRecognitionOutput.validated(stripped, samples: samples[...])
+            text = stripped
         }
-        return VoiceRecognitionOutput.validated(rawOut, samples: samples[...])
+        return allowEmptyPhrase ? text : VoiceRecognitionOutput.validated(text, samples: samples[...])
     }
 
     private static var lastHintCount = -1

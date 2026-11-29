@@ -1,55 +1,79 @@
 import Foundation
 
 let rate = 16_000
-let capacity = 9 * rate
+func samples(_ range: Range<Int>) -> [Float] { range.map(Float.init) }
+
+// Continuous speech beyond the old nine-second window retains its opening words.
+let longPhrase = VoicePreview(now: 0)
+let firstEnd = 12 * rate
+let first = longPhrase.append(samples(0..<firstEnd), now: 12)!
+precondition(first.samples == samples(0..<firstEnd))
+longPhrase.seal(through: firstEnd, now: 12)
+precondition(!longPhrase.isCurrent(first))
+longPhrase.finishDraft()
+let nextEnd = firstEnd + 2 * rate
+precondition(longPhrase.append(samples(firstEnd..<nextEnd), now: 14) == nil)
+precondition(longPhrase.commit(through: firstEnd, now: 14))
+let resumed = longPhrase.append(samples(nextEnd..<(nextEnd + 601)), now: 14.05)!
+precondition(resumed.samples == samples(firstEnd..<(nextEnd + 601)))
+precondition(longPhrase.isCurrent(resumed))
+
+// Segmentation can run ahead of PCM delivery and queue several phrases while recognition is busy.
+let queued = VoicePreview(now: 0)
+queued.seal(through: rate, now: 1)
+queued.seal(through: 2 * rate, now: 2)
+queued.skipSilence(through: 2 * rate + 800)
+precondition(queued.commit(through: rate, now: 2.1))
+let incoming = 4 * rate
+precondition(queued.append(samples(0..<incoming), now: 4) == nil)
+precondition(queued.commit(through: 2 * rate, now: 4))
+precondition(!queued.commit(through: rate, now: 4.1))
+let after = queued.append(samples(incoming..<(incoming + 1)), now: 4.1)!
+precondition(after.samples == samples((2 * rate + 800)..<(incoming + 1)))
+queued.skipSilence(through: 2 * rate) // stale notification cannot replay old speech
+precondition(queued.isCurrent(after))
+
+// An oversized callback must never produce a suffix presented as a complete phrase. Once the
+// chunker knows the boundary, the unpublished tail spanning the ring wrap is still available.
+let cap = 2 * rate
+let backlog = VoicePreview(now: 0, maxPhraseSamples: cap)
+let late = 5 * cap + 97
+precondition(backlog.append(samples(0..<late), now: 11) == nil)
+let boundary = late - rate - 137
+backlog.seal(through: boundary, now: 11)
+precondition(backlog.commit(through: boundary, now: 11))
+let recovered = backlog.append(samples(late..<(late + 100)), now: 12.5)!
+precondition(recovered.samples == samples(boundary..<(late + 100)))
+
+// A long leading pause does not consume the capacity intended for the next spoken phrase.
+let silence = VoicePreview(now: 0, maxPhraseSamples: cap)
+silence.skipSilence(through: 100 * rate)
+precondition(silence.append([Float](repeating: 0, count: 100 * rate), now: 100) == nil)
+let speech = samples(0..<rate)
+precondition(silence.append(speech, now: 101.25)!.samples == speech)
+
+// All windowed backends share an adaptive cadence. Compare the same growing phrase with the
+// old fixed 1.25-second schedule and verify exact coverage in every draft.
+let cadence = VoicePreview(now: 0)
 let blockSize = rate / 20
-
-// An oversized audio callback can wrap the ring by more than one full revolution.
-let delayed = VoicePreview(isGigaAM: true, now: 0)
-let large = (0..<(2 * capacity + 17)).map(Float.init)
-let oldDraft = delayed.append(large, now: 20)!
-precondition(oldDraft.samples.elementsEqual(large.suffix(capacity)))
-let follow = (large.count..<(large.count + 23_000)).map(Float.init)
-precondition(delayed.append(follow, now: 22) == nil)
-let committed = large.count + 4_000
-delayed.commit(through: committed, now: 22)
-precondition(!delayed.isCurrent(oldDraft))
-delayed.finishDraft()
-let next = (large.count + follow.count..<(large.count + follow.count + 5_000)).map(Float.init)
-let newer = delayed.append(next, now: 23.25)!
-precondition(newer.samples.elementsEqual(follow.dropFirst(4_000) + next))
-precondition(delayed.isCurrent(newer))
-precondition(oldDraft.samples.elementsEqual(large.suffix(capacity)))
-
-struct Summary {
-    var times = [Double]()
-    var samples = 0
-}
-
-func replay(isGigaAM: Bool) -> Summary {
-    let window = VoicePreview(isGigaAM: isGigaAM, now: 0)
-    var summary = Summary()
-    for block in 0..<(60 * 20) {
-        let start = block * blockSize
-        let end = start + blockSize
-        let now = Double(end) / Double(rate)
-        let samples = (start..<end).map(Float.init)
-        guard let draft = window.append(samples, now: now) else { continue }
-        precondition(draft.samples.count == min(end, capacity))
-        precondition(draft.samples.enumerated().allSatisfy { $0.element == Float(end - draft.samples.count + $0.offset) })
-        summary.times.append(now)
-        summary.samples += draft.samples.count
-        window.finishDraft()
+var times = [Double]()
+var processed = 0
+var fixedSchedule = 0
+for block in 0..<(20 * 20) {
+    let start = block * blockSize
+    let end = start + blockSize
+    if (block + 1).isMultiple(of: 25) { fixedSchedule += end }
+    let now = Double(end) / Double(rate)
+    if let draft = cadence.append(samples(start..<end), now: now) {
+        precondition(draft.samples.count == end)
+        precondition(draft.samples.first == 0 && draft.samples.last == Float(end - 1))
+        times.append(now)
+        processed += draft.samples.count
+        cadence.finishDraft()
     }
-    return summary
 }
-
-let originalCadence = replay(isGigaAM: false)
-let adaptive = replay(isGigaAM: true)
-precondition(originalCadence.times.count == 48 && originalCadence.times.first == 1.25)
-precondition(adaptive.times.prefix(3).elementsEqual(originalCadence.times.prefix(3)))
-precondition(zip(adaptive.times.dropFirst(), adaptive.times).allSatisfy { $0 - $1 <= 3.05 })
-precondition(adaptive.samples * 2 < originalCadence.samples)
-print("PASS ring chronology, delayed chunk commit, stale draft and unchanged first previews")
-print("60 s input, original cadence: \(originalCadence.times.count) drafts, \(Double(originalCadence.samples) / Double(rate)) s sent to ASR")
-print("60 s input, adaptive GigaAM: \(adaptive.times.count) drafts, \(Double(adaptive.samples) / Double(rate)) s sent to ASR")
+precondition(times.first == 1.25)
+precondition(zip(times.dropFirst(), times).allSatisfy { $0 - $1 <= 3.05 })
+precondition(processed < fixedSchedule * 2 / 3)
+print("PASS complete open phrases, exact boundaries, delayed and out-of-order callbacks, bounded backlog and long pauses")
+print("20 s continuous speech: \(times.count) adaptive drafts, \(Double(processed) / Double(rate)) s sent to ASR")

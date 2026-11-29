@@ -1,23 +1,25 @@
 import Foundation
 
-/// Confined to the live session lock. Only scheduled recognitions copy the chronological tail.
+/// All offsets are relative to the start of the recording. Access is serialized by the live session lock.
 final class VoicePreview {
     struct Draft {
         let samples: [Float]
-        let committedThrough: Int
+        fileprivate let start: Int
     }
 
     private static let sampleRate = 16_000
-    private var ring = [Float](repeating: 0, count: 9 * sampleRate)
+    private var ring: [Float]
     private var received = 0
+    private var openStart = 0
+    private var sealedThrough = 0
     private var committedThrough = 0
     private var lastDraftEnd: Int?
     private var lastAttempt: TimeInterval
     private var inFlight = false
-    private let isGigaAM: Bool
 
-    init(isGigaAM: Bool, now: TimeInterval) {
-        self.isGigaAM = isGigaAM
+    init(now: TimeInterval, maxPhraseSamples: Int = 25 * 16_000) {
+        precondition(maxPhraseSamples > 0)
+        ring = [Float](repeating: 0, count: maxPhraseSamples)
         lastAttempt = now
     }
 
@@ -37,39 +39,56 @@ final class VoicePreview {
             }
         }
         received += buffer.count
-        let count = min(capacity, received - committedThrough)
-        guard !inFlight, count >= Self.sampleRate else { return nil }
+        let count = received - openStart
+        // If segmentation is behind and the beginning no longer fits, keep the visible draft.
+        // A suffix alone could erase its first words. A later boundary makes drafts possible again.
+        guard !inFlight, sealedThrough == committedThrough,
+              count >= Self.sampleRate, count <= capacity else { return nil }
 
-        // Preserve the prompt first draft. GigaAM subsequently recomputes the whole window:
-        // as it grows, let roughly a third of it change, capped at three seconds between drafts.
-        let interval = isGigaAM && lastDraftEnd != nil
+        // Full-context backends recompute the open phrase. Let more new speech accumulate as it grows.
+        let interval = lastDraftEnd != nil
             ? min(3, max(1.25, Double(count) / Double(Self.sampleRate * 3)))
             : 1.25
         guard now - lastAttempt >= interval,
-              received - (lastDraftEnd ?? committedThrough) >= Self.sampleRate else { return nil }
+              received - max(openStart, lastDraftEnd ?? 0) >= Self.sampleRate else { return nil }
         inFlight = true
         lastAttempt = now
         lastDraftEnd = received
-        let oldest = (received - count) % capacity
+        let oldest = openStart % capacity
         let contiguous = min(count, capacity - oldest)
         var samples = [Float]()
         samples.reserveCapacity(count)
         samples.append(contentsOf: ring[oldest..<(oldest + contiguous)])
         samples.append(contentsOf: ring.prefix(count - contiguous))
-        return Draft(samples: samples, committedThrough: committedThrough)
+        return Draft(samples: samples, start: openStart)
     }
 
     func finishDraft() { inFlight = false }
 
     func isCurrent(_ draft: Draft) -> Bool {
-        draft.committedThrough == committedThrough
+        sealedThrough == committedThrough && draft.start == openStart
     }
 
-    /// Keep audio captured while the completed pause chunk was waiting for recognition.
-    func commit(through end: Int, now: TimeInterval) {
-        guard end > committedThrough, end <= received else { return }
-        committedThrough = end
+    /// A queued phrase already owns this audio, even before its recognizer has produced text.
+    func seal(through end: Int, now: TimeInterval) {
+        guard end > sealedThrough else { return }
+        sealedThrough = end
+        openStart = max(openStart, end)
         lastDraftEnd = nil
         lastAttempt = now
+    }
+
+    /// The chunker can skip leading silence without producing a phrase. Its watermark can arrive
+    /// before the recording callback copies the corresponding samples into the ring.
+    func skipSilence(through end: Int) {
+        openStart = max(openStart, end)
+    }
+
+    @discardableResult
+    func commit(through end: Int, now: TimeInterval) -> Bool {
+        guard end > committedThrough else { return false }
+        seal(through: end, now: now)
+        committedThrough = end
+        return true
     }
 }

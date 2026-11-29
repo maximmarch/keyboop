@@ -17,7 +17,7 @@ actor StubASR {
     var seen: [Int] = []
     func next(frames: Int = 0) -> String? {
         seen.append(frames)
-        return answers.removeFirst()
+        return answers.isEmpty ? nil : answers.removeFirst()
     }
 }
 
@@ -43,20 +43,17 @@ actor StubASR {
             let stub = StubASR(answers)
             let session = LivePauseSession { _ in await stub.next() }
             session.append(input)
-            let result = await session.finishAndAssemble()
+            let result = await session.finishAndAssemble(recording: input)
             precondition(result == expected)
         }
         let retry = StubASR(["one", nil, "two"])
         let recovered = LivePauseSession { pcm in await retry.next(frames: pcm.count) }
         recovered.append(input)
-        let retried = await recovered.finishAndAssemble(expectedSamples: input.count)
+        let retried = await recovered.finishAndAssemble(recording: input)
         let intervals = await retry.seen
         precondition(retried == "one two" && intervals.count == 3)
         precondition(intervals[0] != intervals[1] && intervals[1] == intervals[2])
-        let missed = LivePauseSession { _ in "text" }
-        missed.append(input)
-        let missedResult = await missed.finishAndAssemble(expectedSamples: input.count + 1)
-        precondition(missedResult == nil)
+        try await LiveDictationTests.run()
         try await MediaTests.run()
         try await RecognitionSelectionTests.run()
         print("PASS audio coverage, split boundaries and interrupted transcription")

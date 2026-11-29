@@ -297,14 +297,17 @@ final class GigaAMONNX {
         return GigaAMONNX(directory: url.path, model: fallback, threads: threads, forceCPU: forceCPU)
     }
 
-    func transcribe(samples: [Float], language: String) -> String? {
+    func transcribe(samples: [Float], language: String, allowEmptyPhrase: Bool = false) -> String? {
         guard !samples.isEmpty else { return "" }
         guard let handle else {
             if beginStream() {
                 defer { resetStream() }
                 let result = VoiceStreamFinalizer.finish(recording: samples, acknowledged: 0,
                                                          feed: { self.push($0) != nil }, finalize: finishStream)
-                if let result, let valid = VoiceRecognitionOutput.validated(result, samples: samples[...]) { return valid }
+                if let result {
+                    if allowEmptyPhrase { return result }
+                    if let valid = VoiceRecognitionOutput.validated(result, samples: samples[...]) { return valid }
+                }
             }
             guard !fallbackLock.withLock({ cancelled }) else { return nil }
             if fullContextFallback == nil {
@@ -314,7 +317,7 @@ final class GigaAMONNX {
                     fallback?.setAborted(cancelled)
                 }
             }
-            return fullContextFallback?.transcribe(samples: samples, language: language)
+            return fullContextFallback?.transcribe(samples: samples, language: language, allowEmptyPhrase: allowEmptyPhrase)
         }
         let mask = model.gigaAMLanguageMask(for: language)
         return samples.withUnsafeBufferPointer { buffer in
@@ -325,6 +328,7 @@ final class GigaAMONNX {
                 let end = chunkEnd(buffer, start: offset)
                 guard let result = api.run(handle, base + offset, Int32(end - offset), mask) else { return nil }
                 let piece = Self.displayText(result)
+                if allowEmptyPhrase, offset == 0, end == buffer.count { return piece }
                 guard let complete = VoiceRecognitionOutput.validated(piece, samples: samples[offset..<end]) else { return nil }
                 if !complete.isEmpty { text.append(complete) }
                 offset = end

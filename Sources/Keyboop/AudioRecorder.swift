@@ -31,7 +31,7 @@ final class AudioRecorder: NSObject {
 
     /// Accessed under the capture lock. Finishing transfers the array to its consumer.
     struct RecordingBuffer {
-        private var samples: [Float] = []
+        private(set) var samples: [Float] = []
         private var sumSquares = 0.0
         private var consecutiveAudibleFrames = 0
         // Three consecutive 20 ms frames retain a quiet syllable without treating one click as speech.
@@ -105,19 +105,22 @@ final class AudioRecorder: NSObject {
     /// как мистика или вирус. Зовётся на main.
     var onNotice: ((String) -> Void)?
 
-    /// Опциональный хук «живого» аудио для потоковой диктовки: вызывается с каждым 16кГц-mono-чанком
-    /// ([Float]) ПОКА идёт запись. nil — обычный батч-путь не меняется ни на байт.
-    /// Доступ под `lock`: ставится из main, читается с sampleQueue.
     private var _onChunk: (([Float]) -> Void)?
-    func setChunkHook(_ cb: (([Float]) -> Void)?) { lock.lock(); _onChunk = cb; lock.unlock() }
-    /// ВТОРОЙ потребитель тех же кусков записи — живой черновик на плашке. Отдельный от `_onChunk`
-    /// намеренно: тот занят потоковым путём EOU, и делить один хук на две функции значит однажды
-    /// молча выключить одну из них, подписавшись второй.
-    private var _onDraft: (([Float]) -> Void)?
-    func setDraftHook(_ cb: (([Float]) -> Void)?) { lock.lock(); _onDraft = cb; lock.unlock() }
-    /// Третий независимый потребитель аудиопотока — фоновая нарезка длинных диктовок на паузах.
-    private var _onPauseChunk: (([Float]) -> Void)?
-    func setPauseChunkHook(_ cb: (([Float]) -> Void)?) { lock.lock(); _onPauseChunk = cb; lock.unlock() }
+    func setChunkHook(_ cb: (([Float]) -> Void)?) {
+        lock.withLock { _onChunk = cb }
+    }
+
+    /// Switch consumers between microphone callbacks. The new consumer queues the
+    /// captured prefix before its first live packet, even if model loading was slow.
+    func switchChunkHookReplayingCapture(_ cb: @escaping ([Float]) -> Void) {
+        sampleQueue.sync {
+            let prefix = lock.withLock {
+                _onChunk = cb
+                return buffer.samples
+            }
+            if !prefix.isEmpty { cb(prefix) }
+        }
+    }
 
     /// Хук «живого уровня» (RMS) для waveform-индикатора, ~12 обновлений/сек.
     private var _onLevel: ((Float) -> Void)?
@@ -523,8 +526,8 @@ extension AudioRecorder: AVCaptureAudioDataOutputSampleBufferDelegate {
             guard capturing else { lock.unlock(); return }   // тёплый холостой ход: отбрасываем молча
             let frames = UnsafeBufferPointer(start: ch, count: n)
             buffer.append(frames, rms: rms)
-            let cb = _onChunk, lv = _onLevel, draft = _onDraft, pauseCb = _onPauseChunk
-            let chunk = cb != nil || draft != nil || pauseCb != nil ? Array(frames) : []
+            let cb = _onChunk, lv = _onLevel
+            let chunk = cb == nil ? [] : Array(frames)
             let logNow = !loggedInput
             if logNow { loggedInput = true }
             lock.unlock()
@@ -535,9 +538,7 @@ extension AudioRecorder: AVCaptureAudioDataOutputSampleBufferDelegate {
                 // левый канал и на микрофоне-в-правом-канале получали бы ровные нули.
                 kbLog("voice rec: первый буфер RMS=\(String(format: "%.4f", rms)) frames=\(n) buffers=\(abl.mNumberBuffers)")
             }
-            cb?(chunk)   // стриминг: отдать чанк живьём (nil в батч-режиме)
-            draft?(chunk)   // живой черновик на плашке (nil, когда он выключен или движок не тот)
-            pauseCb?(chunk) // фоновая нарезка длинной диктовки по паузам (nil, если выкл)
+            cb?(chunk)
             // Троттлинг уровня ПО КАДРАМ (~12/сек при 16кГц), независимо от размера буферов CoreMedia.
             levelFrameAcc += n
             if levelFrameAcc >= 1300 {

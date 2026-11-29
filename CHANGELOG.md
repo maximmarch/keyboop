@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Choose live dictation from the loaded model's capabilities. Full-context models retain completed phrases and update only the open phrase. On release they recover any final microphone samples and reuse the recognized prefix.
+
 - Add separate GigaAM v4 streaming models for CPU and Core ML. Live dictation carries recognition state across microphone packets and flushes the last words on release.
 - Add a Russian + English language hint to both GigaAM Multilingual v2 variants for mixed-language dictation, file imports and calls.
 
