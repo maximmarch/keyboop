@@ -4182,7 +4182,13 @@ final class DetailVC: NSViewController {
         let model: ModelDownloader.Model
         var id: String { model.id }
         var display: String { model.name }
-        var size: String { L10n.size(model.formattedSize) }
+        var includesPreparedModel: Bool {
+            model.preparedStream != nil && GigaAMStreamInstaller.bundledPackage(coreML: model.usesCoreML) != nil
+        }
+        var size: String {
+            guard model.preparedStream != nil else { return L10n.size(model.formattedSize) }
+            return L10n.t(includesPreparedModel ? "voice.bundledStream" : "voice.localExport")
+        }
 
         var note: String {
             var parts: [String] = []
@@ -4214,8 +4220,11 @@ final class DetailVC: NSViewController {
             if !model.englishDescription.isEmpty {
                 lines.append(model.englishDescription)
             }
-            if model.streamingFiles != nil {
+            if model.isGigaAMStream {
                 lines.append(L10n.t("voice.gigaamStreamingHelp"))
+            }
+            if model.preparedStream != nil {
+                lines.append(L10n.t(includesPreparedModel ? "voice.bundledStreamHelp" : "voice.prepareStreamHelp"))
             }
             if model.hasModelDirectory {
                 lines.append(L10n.t(model.usesCoreML ? "voice.gigaamCoreMLHelp" : "voice.gigaamONNXHelp"))
@@ -4408,7 +4417,8 @@ final class DetailVC: NSViewController {
         name.toolTip = m.display
 
         let metaText = "\(m.size)  ·  " + (installed ? (activeNow ? L10n.t("voice.active") : L10n.t("voice.installed")) : m.note)
-        let status = NSTextField(labelWithString: metaText)
+        let preparing = downloadingModelId == m.id && m.model.preparedStream != nil
+        let status = NSTextField(labelWithString: preparing ? L10n.t("voice.preparingStream") : metaText)
         status.font = .systemFont(ofSize: 11)
         status.textColor = activeNow ? DS.coral.withAlphaComponent(0.85) : .secondaryLabelColor
         status.lineBreakMode = .byTruncatingTail
@@ -4420,10 +4430,17 @@ final class DetailVC: NSViewController {
 
         var right: [NSView] = []
         if !installed {
-            let dl = NSButton(title: L10n.t("voice.download"), target: self, action: #selector(downloadModelAction(_:)))
+            let installTitle = m.includesPreparedModel ? "voice.installStream" : (m.model.preparedStream == nil ? "voice.download" : "voice.prepareStream")
+            let dl = NSButton(title: L10n.t(installTitle),
+                              target: self, action: #selector(downloadModelAction(_:)))
             dl.bezelStyle = .rounded; dl.controlSize = .regular; dl.tag = index
             dl.setContentCompressionResistancePriority(.required, for: .horizontal)
-            if downloadingModelId == m.id { dl.isEnabled = false; dl.title = "\(Int(downloadProgress * 100))%" }
+            if preparing {
+                dl.title = L10n.t("common.cancel")
+                dl.action = #selector(cancelStreamPreparation(_:))
+            } else if downloadingModelId == m.id {
+                dl.isEnabled = false; dl.title = "\(Int(downloadProgress * 100))%"
+            }
             voiceModelButton[m.id] = dl
             right = [dl]
         } else {
@@ -6147,11 +6164,17 @@ final class DetailVC: NSViewController {
         let m = unifiedCatalog[s.tag]
         guard downloadingModelId == nil else { return }   // одна загрузка за раз
         downloadingModelId = m.id; downloadProgress = 0
-        s.isEnabled = false; s.title = "0%"
+        if m.model.preparedStream != nil {
+            s.title = L10n.t("common.cancel")
+            s.action = #selector(cancelStreamPreparation(_:))
+            voiceModelStatus[m.id]?.stringValue = L10n.t("voice.preparingStream")
+        } else {
+            s.isEnabled = false; s.title = "0%"
+        }
         dlLastChangeAt = Date(); dlLoggedDecile = -1
         dlStallTimer?.invalidate()
         dlStallTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
-            guard let self, let id = self.downloadingModelId else { return }
+            guard let self, let id = self.downloadingModelId, m.model.preparedStream == nil else { return }
             let quiet = Date().timeIntervalSince(self.dlLastChangeAt)
             guard quiet > 45 else { return }
             let pct = Int(self.downloadProgress * 100)
@@ -6173,9 +6196,10 @@ final class DetailVC: NSViewController {
                 kbLog("модель \(m.id): скачано \(Int(p * 100))%")
             }
             self.downloadProgress = p
-            self.voiceModelStatus[m.id]?.stringValue = "\(Int(p * 100)) %"
+            self.voiceModelStatus[m.id]?.stringValue = m.model.preparedStream == nil
+                ? "\(Int(p * 100)) %" : "\(L10n.t("voice.preparingStream")) \(Int(p * 100))%"
             self.voiceModelStatus[m.id]?.toolTip = nil
-            self.voiceModelButton[m.id]?.title = "\(Int(p * 100))%"
+            if m.model.preparedStream == nil { self.voiceModelButton[m.id]?.title = "\(Int(p * 100))%" }
         }
         let onDone: (Bool) -> Void = { [weak self] ok in
             self?.dlStallTimer?.invalidate(); self?.dlStallTimer = nil
@@ -6183,7 +6207,23 @@ final class DetailVC: NSViewController {
             if ok { self?.activateModel(m) }   // скачал → сразу активна (reshow внутри)
             else { self?.reshow() }
         }
-        ModelDownloader.shared.download(m.id, progress: onProgress, done: onDone)
+        ModelDownloader.shared.download(m.id, progress: onProgress, onFailure: { [weak self] reason in
+            guard m.model.preparedStream != nil, let window = self?.view.window else { return }
+            let alert = NSAlert()
+            alert.messageText = L10n.t("voice.streamInstallFailed")
+            alert.informativeText = reason
+            alert.beginSheetModal(for: window)
+        }, done: onDone)
+    }
+
+    @objc private func cancelStreamPreparation(_ sender: NSButton) {
+        guard unifiedCatalog.indices.contains(sender.tag),
+              unifiedCatalog[sender.tag].id == downloadingModelId else { return }
+        ModelDownloader.shared.cancel()
+        dlStallTimer?.invalidate()
+        dlStallTimer = nil
+        downloadingModelId = nil
+        reshow()
     }
 
     @objc private func deleteModelAction(_ s: NSButton) {

@@ -47,3 +47,49 @@ precondition(engine.feedStream(samples: pcm) == nil && engine.finalizeStream() =
 engine.clearAbort()
 precondition(engine.transcribePreview(samples: pcm, language: "auto") == reference)
 print("PASS installed stream through TranscribeBridge, incremental partials, complete tail, cancellation and fresh batch retry")
+
+let multilingualID = "gigaam-multilingual-v2-e2e-rnnt-stream-640ms"
+let multilingualModel = ModelDownloader.model(id: multilingualID)!
+let multilingualPath = ModelDownloader.resolvedModelPath(for: multilingualID)
+precondition(!multilingualPath.isEmpty && ModelDownloader.shared.isInstalled(multilingualID))
+let multilingual = TranscribeBridge(modelPath: multilingualPath, model: multilingualModel, forceCPU: true)!
+precondition(multilingual.supportsStreaming && multilingual.backend == "stream-onnx-cpu")
+
+let utterance = [Float](repeating: 0, count: 11_200)
+let examples = [
+    ("auto", "В проекте Keyboop, добавили живой текст. Концовк", "а!"),
+    ("ru-en", "We собрали test-suite, а слово сохранили. Keybo", "op!"),
+]
+for (language, prefix, ending) in examples + [examples[0]] {
+    let expected = prefix + ending
+    precondition(multilingual.transcribe(samples: utterance, language: language) == expected)
+    precondition(multilingual.beginStream(language: language))
+    let warmup = multilingual.feedStream(samples: Array(utterance.prefix(10_399)))!
+    precondition(!warmup.changed && warmup.text.isEmpty)
+    let first = multilingual.feedStream(samples: [0])!
+    precondition(first.changed && first.text == prefix)
+    let pending = multilingual.feedStream(samples: [0])!
+    precondition(!pending.changed && pending.text.isEmpty)
+    // The last 799 samples were held by the recorder when the user released the hotkey.
+    let final = VoiceStreamFinalizer.finish(recording: utterance, acknowledged: 10_401,
+        feed: { multilingual.feedStream(samples: $0) != nil }, finalize: multilingual.finalizeStream)
+    precondition(final == expected, "lost final subword or punctuation for \(language)")
+}
+
+// The HUD receives cumulative text on the next live update, with the previous
+// unfinished word completed in place and its punctuation formatted exactly once.
+precondition(multilingual.beginStream(language: "ru-en"))
+let firstUpdate = multilingual.feedStream(samples: [Float](repeating: 0, count: 10_400))!
+precondition(firstUpdate.changed && firstUpdate.text == examples[1].1)
+let secondUpdate = multilingual.feedStream(samples: [Float](repeating: 0, count: 10_240))!
+let extended = examples[1].1 + examples[1].2 + " Затем мы повторили проверку ещё раз."
+precondition(secondUpdate.changed && secondUpdate.text == extended)
+precondition(multilingual.finalizeStream() == extended)
+
+precondition(multilingual.beginStream(language: "ru-en"))
+precondition(multilingual.feedStream(samples: utterance)?.changed == true)
+multilingual.requestAbort()
+precondition(multilingual.finalizeStream() == nil)
+multilingual.clearAbort()
+precondition(multilingual.transcribePreview(samples: utterance, language: "auto") == examples[0].1 + examples[0].2)
+print("PASS installed Multilingual v2 CPU, language-conditioned formatted live text, word endings after release, and reset")

@@ -1,6 +1,7 @@
 #pragma once
 
 #import <CoreML/CoreML.h>
+#include "GigaAMLanguage.h"
 #include "onnxruntime_cxx_api.h"
 
 #include <algorithm>
@@ -9,13 +10,13 @@
 #include <stdexcept>
 #include <vector>
 
-// Interface of the published GigaAM-v4 640 ms FP16 encoder. The frontend and
-// RNN-T decoder use ORT. Recurrent encoder outputs stay in Core ML across packets.
+// The frontend and RNN-T decoder use ORT. Recurrent encoder outputs stay
+// in Core ML across packets for both 640 ms encoder profiles.
 class GigaAMStreamCoreML {
     using Predictor = void *(*)(void *, void *, void *);
     static constexpr int frames = 16;
-    static constexpr int width = 768;
-    static constexpr int caches = 54;
+    NSInteger width_;
+    bool conditioned_;
 
     MLModel *model_;
     NSDictionary<NSString *, MLFeatureValue *> *state_;
@@ -57,19 +58,28 @@ public:
             if (!model_) throw std::runtime_error(error.localizedDescription.UTF8String ?: "Cannot load streaming encoder");
             auto inputs = model_.modelDescription.inputDescriptionsByName;
             auto outputs = model_.modelDescription.outputDescriptionsByName;
-            require(inputs.count == caches + 4 && outputs.count == caches + 4 &&
-                    hasShape(inputs[@"features"].multiArrayConstraint, @[@1, @(frames), @(width)], MLMultiArrayDataTypeFloat32) &&
-                    hasShape(outputs[@"encoded"].multiArrayConstraint, @[@1, @(width), @(frames)], MLMultiArrayDataTypeFloat32),
+            auto features = inputs[@"features"].multiArrayConstraint;
+            require(features.shape.count == 3, "Invalid streaming feature dimensions");
+            width_ = features.shape[2].integerValue;
+            conditioned_ = inputs[@"language_vector"] != nil;
+            require(width_ > 0 && outputs.count > 4 && inputs.count == outputs.count + conditioned_ &&
+                    hasShape(features, @[@1, @(frames), @(width_)], MLMultiArrayDataTypeFloat32) &&
+                    hasShape(outputs[@"encoded"].multiArrayConstraint, @[@1, @(width_), @(frames)], MLMultiArrayDataTypeFloat32),
                     "Unexpected GigaAM streaming encoder signature");
+            if (conditioned_) {
+                require(hasShape(inputs[@"language_vector"].multiArrayConstraint, @[@1, @(languageSlots)], MLMultiArrayDataTypeFloat32),
+                        "Invalid streaming language vector");
+            }
             for (NSString *key in @[@"feature_lengths", @"position", @"cache_valid"]) {
                 require(hasShape(inputs[key].multiArrayConstraint, @[@1], MLMultiArrayDataTypeInt32), "Invalid streaming counter");
             }
             for (NSString *key in @[@"encoded_lengths", @"next_position", @"next_cache_valid"]) {
                 require(hasShape(outputs[key].multiArrayConstraint, @[@1], MLMultiArrayDataTypeInt32), "Invalid streaming counter output");
             }
+            NSUInteger caches = outputs.count - 4;
             NSMutableArray *names = [NSMutableArray arrayWithCapacity:caches];
-            for (int i = 0; i < caches; ++i) {
-                NSString *name = [NSString stringWithFormat:@"cache_%d", i];
+            for (NSUInteger i = 0; i < caches; ++i) {
+                NSString *name = [NSString stringWithFormat:@"cache_%lu", (unsigned long)i];
                 MLMultiArrayConstraint *spec = inputs[name].multiArrayConstraint;
                 auto next = outputs[[@"next_" stringByAppendingString:name]].multiArrayConstraint;
                 require(spec && spec.shape.count && spec.dataType == MLMultiArrayDataTypeFloat32 &&
@@ -82,12 +92,13 @@ public:
     }
 
     void setPredictor(void *context, Predictor predict) { context_ = context; predict_ = predict; }
+    bool isConditioned() const { return conditioned_; }
     void clear() { state_ = nil; }
 
     void reset() {
         @autoreleasepool {
             auto inputs = model_.modelDescription.inputDescriptionsByName;
-            NSMutableDictionary *initial = [NSMutableDictionary dictionaryWithCapacity:caches + 2];
+            NSMutableDictionary *initial = [NSMutableDictionary dictionaryWithCapacity:cacheNames_.count + 2];
             for (NSString *name in cacheNames_) initial[name] = zero(inputs[name].multiArrayConstraint);
             initial[@"position"] = zero(inputs[@"position"].multiArrayConstraint);
             initial[@"cache_valid"] = zero(inputs[@"cache_valid"].multiArrayConstraint);
@@ -95,8 +106,10 @@ public:
         }
     }
 
-    Ort::Value run(const Ort::Value &features, int64_t validFrames, int64_t &encodedFrames) {
+    Ort::Value run(const Ort::Value &features, int64_t validFrames, int64_t &encodedFrames,
+                   const std::array<float, languageSlots> &language) {
         @autoreleasepool {
+            const NSInteger width = width_;
             const auto info = features.GetTensorTypeAndShapeInfo();
             const auto shape = info.GetShape();
             require(state_ && info.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT &&
@@ -119,6 +132,11 @@ public:
             NSMutableDictionary *feed = [state_ mutableCopy];
             feed[@"features"] = [MLFeatureValue featureValueWithMultiArray:packet];
             feed[@"feature_lengths"] = [MLFeatureValue featureValueWithMultiArray:length];
+            if (conditioned_) {
+                MLMultiArray *vector = array(@[@1, @(languageSlots)], MLMultiArrayDataTypeFloat32);
+                for (int i = 0; i < languageSlots; ++i) vector[i] = @(language[i]);
+                feed[@"language_vector"] = [MLFeatureValue featureValueWithMultiArray:vector];
+            }
             NSError *error = nil;
             auto inputs = [[MLDictionaryFeatureProvider alloc] initWithDictionary:feed error:&error];
             if (!inputs) throw std::runtime_error(error.localizedDescription.UTF8String ?: "Invalid streaming features");

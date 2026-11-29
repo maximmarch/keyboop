@@ -21,38 +21,39 @@ from pathlib import Path
 sys.path.insert(0, 'Tests/GigaAMStreaming')
 from fixture import create
 resources, destination, scratch = map(Path, sys.argv[1:])
-model_id = 'gigaam-v4-e2e-rnnt-stream-640ms'
-directory = scratch / 'models' / model_id
-directory.mkdir()
-graphs = dict(zip(('frontend', 'step', 'decoder', 'joint', 'tokenizer'), create(scratch / 'tensors')))
-def install(node):
-    if isinstance(node, dict):
-        if 'path' in node and 'sha256' in node:
-            name = Path(node['path']).name
-            key, = (role for role in graphs if role in name)
-            data = graphs[key].read_bytes()
-            node.update(size=len(data), sha256=hashlib.sha256(data).hexdigest())
-            (directory / name).write_bytes(data)
-        else:
-            for value in node.values():
-                install(value)
-    elif isinstance(node, list):
-        for value in node:
-            install(value)
+v4 = 'gigaam-v4-e2e-rnnt-stream-640ms'
+multilingual = 'gigaam-multilingual-v2-e2e-rnnt-stream-640ms'
+roles = ('frontend', 'encoder', 'decoder', 'joint', 'tokenizer')
 for source in resources.glob('*catalog.json'):
     catalog = json.loads(source.read_text())
     if isinstance(catalog, list):
         for model in catalog:
-            if model.get('id') == model_id:
-                install(model)
+            if model.get('id') != v4:
+                continue
+            directory = scratch / 'models' / v4
+            directory.mkdir()
+            for role, graph in zip(roles, create(scratch / 'tensors')):
+                artifact = model['streamingFiles'][role]
+                data = graph.read_bytes()
+                artifact.update(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+                (directory / Path(artifact['path']).name).write_bytes(data)
     (destination / source.name).write_text(json.dumps(catalog))
-assert len(list(directory.iterdir())) == 5, 'missing published CPU streaming entry'
+assert (scratch / 'models' / v4).is_dir(), 'missing bundled v4 streaming entry'
+# Use the installed layout and receipt expected by the multilingual catalog entry.
+directory = scratch / 'models' / multilingual
+directory.mkdir()
+sizes = {}
+for role, graph in zip(roles, create(scratch / 'tensors', multilingual=True)):
+    name = role + ('.model' if role == 'tokenizer' else '.onnx')
+    shutil.copyfile(graph, directory / name)
+    sizes[name] = graph.stat().st_size
+(directory / 'stream-install.json').write_text(json.dumps({'version': 1, 'sizes': sizes}))
 PY
 tx=vendor/transcribe.cpp/install-macos14
 xcrun swiftc -O -swift-version 5 -target arm64-apple-macos14.0 -module-cache-path "$scratch/modules" \
     -import-objc-header Sources/Keyboop/transcribe-bridging.h -I "$tx/include" -L "$tx/lib" \
     -ltranscribe -lggml -lggml-cpu -lggml-metal -lggml-base -lc++ -lm \
     -framework Foundation -framework Accelerate -framework Metal -framework MetalKit \
-    Sources/Keyboop/{VoiceRecognitionLanguage,VoiceRecognitionJob,AudioImportCore,ModelDownloader,GigaAMONNX,TranscribeBridge,WhisperPrompt}.swift \
+    Sources/Keyboop/{VoiceRecognitionLanguage,VoiceRecognitionJob,AudioImportCore,GigaAMStreamInstaller,ModelDownloader,GigaAMONNX,TranscribeBridge,WhisperPrompt}.swift \
     Tests/GigaAMStreaming/main.swift -o "$fixture/MacOS/Fixture"
 "$fixture/MacOS/Fixture" "$scratch/models"

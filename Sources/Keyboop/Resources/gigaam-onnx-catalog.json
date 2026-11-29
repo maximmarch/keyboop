@@ -210,5 +210,23 @@
         }
       }
     }
+  },
+  {
+    "id": "gigaam-multilingual-v2-e2e-rnnt-stream-640ms",
+    "name": "GigaAM Multilingual v2 Streaming 640 ms · CPU",
+    "repository": "ai-sage/GigaAM-Multilingual-v2",
+    "revision": "c21483b5e185ff32f6fb2e2c801f92f4e7fbfee8",
+    "parameters": "776M",
+    "languages": ["ru", "en", "kk", "ky", "uz", "be", "fr", "es", "ba", "ka", "hy", "ro", "tk", "az", "tg", "de", "it", "nl", "pl", "pt", "tt"],
+    "preparedStream": "onnx"
+  },
+  {
+    "id": "gigaam-multilingual-v2-e2e-rnnt-stream-640ms-coreml",
+    "name": "GigaAM Multilingual v2 Streaming 640 ms · GPU",
+    "repository": "ai-sage/GigaAM-Multilingual-v2",
+    "revision": "c21483b5e185ff32f6fb2e2c801f92f4e7fbfee8",
+    "parameters": "776M",
+    "languages": ["ru", "en", "kk", "ky", "uz", "be", "fr", "es", "ba", "ka", "hy", "ro", "tk", "az", "tg", "de", "it", "nl", "pl", "pt", "tt"],
+    "preparedStream": "coreML"
   }
 ]

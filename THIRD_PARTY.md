@@ -37,6 +37,7 @@ Keyboop статически линкует [transcribe.cpp](https://github.com/
 Основные семейства и лицензии моделей каталога:
 - **GigaAM v3** (SberDevices / Salute, GGUF-порт `handy-computer`) — **MIT**
 - **GigaAM v4** и **GigaAM Multilingual v2** (ai-sage) — **MIT**. Keyboop загружает INT8-экспорты ONNX или экспериментальные FP16-энкодеры Core ML проекта ai-babai. [GigaAM v4 ONNX](https://huggingface.co/ai-babai/gigaam-v4-onnx) · [GigaAM Multilingual v2 ONNX](https://huggingface.co/ai-babai/gigaam-multilingual-v2-onnx)
+- Готовые пакеты Multilingual v2 Streaming для офлайн-сборок используют веса GigaAM и компоненты из экспорта ai-babai. Уведомления включены в `Licenses/GigaAM` и `Licenses/gigaam-onnx`. Для локальной подготовки потоковой Multilingual v2 Keyboop однократно получает официальные веса и код GigaAM (MIT). Изолированное окружение с uv (MIT/Apache-2.0), PyTorch, ONNX Runtime и, для варианта GPU, Core ML Tools используется при подготовке на Mac. [Веса GigaAM Multilingual v2](https://huggingface.co/ai-sage/GigaAM-Multilingual-v2) · [GigaAM](https://github.com/salute-developers/GigaAM) · [uv](https://github.com/astral-sh/uv)
 - **NVIDIA Parakeet TDT / Canary** (GGUF-порт `handy-computer`) — **CC-BY-4.0**
 - **NVIDIA Nemotron Streaming ASR** (GGUF-порт `handy-computer`) — **OpenMDW-1.1**
 - **Whisper** (OpenAI / `handy-computer`) — **MIT / Apache-2.0**

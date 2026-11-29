@@ -1390,6 +1390,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var isSecondaryInstance = false
 
     func applicationWillTerminate(_ notification: Notification) {
+        ModelDownloader.shared.cancel()
         CallRecorder.shared.stopForTermination()   // сегмент закрывается, расшифровку доберёт следующий запуск
         VoiceController.shared.unloadForTermination()
         slapDetector?.shutdown()

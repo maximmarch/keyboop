@@ -1,0 +1,2 @@
+# Install alongside gigaam-stream-requirements.txt for the Apple GPU encoder.
+coremltools==9.0

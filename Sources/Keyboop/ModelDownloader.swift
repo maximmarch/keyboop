@@ -73,6 +73,70 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         let tokenizer: URL
     }
 
+    /// These two exports are produced on the user's Mac from the official checkpoint.
+    /// Record actual sizes, since Core ML and ONNX serializers can vary by version.
+    enum PreparedStream: String, Decodable {
+        case onnx, coreML
+
+        var supported: Bool {
+            #if arch(arm64)
+            if #available(macOS 14, *) { return self == .onnx || ModelDownloader.supportsGigaAMCoreML }
+            #endif
+            return false
+        }
+
+        private var requiredPaths: [String] {
+            let encoder = self == .onnx ? ["encoder.onnx"] : [
+                "encoder.mlpackage/Manifest.json",
+                "encoder.mlpackage/Data/com.apple.CoreML/model.mlmodel",
+                "encoder.mlpackage/Data/com.apple.CoreML/weights/weight.bin"
+            ]
+            return ["frontend.onnx", "decoder.onnx", "joint.onnx", "tokenizer.model"] + encoder
+        }
+
+        private func safeSize(of path: String, in root: URL) -> Int64? {
+            let file = root.appendingPathComponent(path)
+            guard file.standardizedFileURL.path == file.resolvingSymlinksInPath().path else { return nil }
+            return ModelDownloader.modelFileSize(file)
+        }
+
+        private struct Receipt: Codable {
+            let version: Int
+            let sizes: [String: Int64]
+        }
+
+
+        func recordInstallation(in directory: URL) throws {
+            let root = directory.standardizedFileURL.resolvingSymlinksInPath()
+            var sizes = [String: Int64]()
+            for path in requiredPaths {
+                guard let size = safeSize(of: path, in: root) else { throw CocoaError(.fileReadCorruptFile) }
+                sizes[path] = size
+            }
+            let receipt = try JSONEncoder().encode(Receipt(version: 1, sizes: sizes))
+            try receipt.write(to: root.appendingPathComponent("stream-install.json"), options: .atomic)
+        }
+
+        func isComplete(in root: URL) -> Bool {
+            guard let size = safeSize(of: "stream-install.json", in: root), size < 16_384,
+                  let data = try? Data(contentsOf: root.appendingPathComponent("stream-install.json")),
+                  let receipt = try? JSONDecoder().decode(Receipt.self, from: data), receipt.version == 1,
+                  receipt.sizes.count == requiredPaths.count else { return false }
+            return requiredPaths.allSatisfy { path in
+                guard let expected = receipt.sizes[path], expected > 0 else { return false }
+                return safeSize(of: path, in: root) == expected
+            }
+        }
+
+        func paths(in root: URL) -> StreamingPaths {
+            StreamingPaths(frontend: root.appendingPathComponent("frontend.onnx"),
+                           encoder: root.appendingPathComponent(self == .onnx ? "encoder.onnx" : "encoder.mlpackage"),
+                           decoder: root.appendingPathComponent("decoder.onnx"),
+                           joint: root.appendingPathComponent("joint.onnx"),
+                           tokenizer: root.appendingPathComponent("tokenizer.model"))
+        }
+    }
+
     struct Capabilities: Codable, Equatable {
         let streaming: Bool
         let translate: Bool
@@ -108,11 +172,15 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         let cpuRtf: Double?
         var gigaAMFiles: GigaAMFiles? = nil
         var streamingFiles: StreamingFiles? = nil
-        var hasModelDirectory: Bool { gigaAMFiles != nil || streamingFiles != nil }
-        var usesCoreML: Bool { gigaAMFiles?.coreML != nil || streamingFiles?.coreML != nil }
+        var preparedStream: PreparedStream? = nil
+        var isGigaAMStream: Bool { streamingFiles != nil || preparedStream != nil }
+        var hasModelDirectory: Bool { gigaAMFiles != nil || isGigaAMStream }
+        var usesCoreML: Bool { gigaAMFiles?.coreML != nil || streamingFiles?.coreML != nil || preparedStream == .coreML }
 
         func installedStreamingFiles(in directory: URL) -> StreamingPaths? {
-            guard let files = streamingFiles, let root = installedURL(in: directory) else { return nil }
+            guard isGigaAMStream, let root = installedURL(in: directory) else { return nil }
+            if let preparedStream { return preparedStream.paths(in: root) }
+            guard let files = streamingFiles else { return nil }
             let encoder = files.coreML == nil ? files.encoder.installPath : "encoder.mlpackage"
             return StreamingPaths(frontend: root.appendingPathComponent(files.frontend.installPath),
                                   encoder: root.appendingPathComponent(encoder),
@@ -122,7 +190,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         }
 
         var supportsRussianEnglishHint: Bool {
-            gigaAMFiles != nil && (id == "gigaam-multilingual-v2-e2e-rnnt" || id == "gigaam-multilingual-v2-e2e-rnnt-coreml")
+            hasModelDirectory && id.hasPrefix("gigaam-multilingual-v2-e2e-rnnt")
         }
 
         func gigaAMLanguageMask(for hint: String) -> UInt32 {
@@ -151,7 +219,8 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         }
 
         var artifacts: [Artifact] {
-            streamingFiles?.artifacts ?? gigaAMFiles?.artifacts ?? [Artifact(path: filename, size: sizeBytes, sha256: sha256)]
+            if preparedStream != nil { return [] }
+            return streamingFiles?.artifacts ?? gigaAMFiles?.artifacts ?? [Artifact(path: filename, size: sizeBytes, sha256: sha256)]
         }
 
         func downloadURLs(for artifact: Artifact) -> [URL] {
@@ -165,6 +234,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         func installedURL(in directory: URL) -> URL? {
             if hasModelDirectory {
                 guard let root = ModelDownloader.modelURL(filename, in: directory) else { return nil }
+                if let preparedStream { return preparedStream.isComplete(in: root) ? root : nil }
                 let complete = artifacts.allSatisfy { artifact in
                     let file = root.appendingPathComponent(artifact.installPath)
                     return file.resolvingSymlinksInPath().path == file.standardizedFileURL.path
@@ -187,21 +257,24 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         let languages: [String]
         let files: GigaAMFiles?
         let streamingFiles: StreamingFiles?
+        let preparedStream: PreparedStream?
 
         var model: Model? {
-            guard (files != nil) != (streamingFiles != nil),
-                  let artifacts = files?.artifacts ?? streamingFiles?.artifacts else { return nil }
-            let coreML = files?.coreML != nil || streamingFiles?.coreML != nil
+            guard [files != nil, streamingFiles != nil, preparedStream != nil].filter({ $0 }).count == 1,
+                  preparedStream?.supported != false else { return nil }
+            let artifacts = files?.artifacts ?? streamingFiles?.artifacts ?? []
+            let coreML = files?.coreML != nil || streamingFiles?.coreML != nil || preparedStream == .coreML
             guard !coreML || ModelDownloader.supportsGigaAMCoreML else { return nil }
             return Model(
                 id: id, name: name, englishDescription: "",
                 repository: repository, revision: revision,
                 family: coreML ? "GigaAM RNN-T · Core ML" : "GigaAM RNN-T · ONNX",
                 parameters: parameters, languages: languages,
-                capabilities: Capabilities(streaming: streamingFiles != nil, languageDetection: true),
-                quant: coreML ? "FP16" : "INT8", curated: true, minEngine: nil, filename: id,
+                capabilities: Capabilities(streaming: streamingFiles != nil || preparedStream != nil, languageDetection: true),
+                quant: coreML ? "FP16" : (preparedStream == nil ? "INT8" : ""), curated: true, minEngine: nil, filename: id,
                 sizeBytes: artifacts.reduce(0) { $0 + $1.size }, sha256: "",
-                ruErrorPercent: nil, accelRtf: nil, cpuRtf: nil, gigaAMFiles: files, streamingFiles: streamingFiles
+                ruErrorPercent: nil, accelRtf: nil, cpuRtf: nil, gigaAMFiles: files, streamingFiles: streamingFiles,
+                preparedStream: preparedStream
             )
         }
     }
@@ -624,20 +697,25 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         let staging: URL
         let artifacts: [Artifact]
         let onProgress: (Double) -> Void
+        let onFailure: ((String) -> Void)?
         let onDone: (Bool) -> Void
+        let installer: GigaAMStreamInstaller?
         var index = 0
         var receivedBytes: Int64 = 0
         var progress = 0.0
         var candidates: [URL]
         var task: URLSessionDownloadTask?
 
-        init(model: Model, staging: URL, onProgress: @escaping (Double) -> Void, onDone: @escaping (Bool) -> Void) {
+        init(model: Model, staging: URL, onProgress: @escaping (Double) -> Void,
+             onFailure: ((String) -> Void)?, onDone: @escaping (Bool) -> Void) {
             self.model = model
             self.staging = staging
             self.artifacts = model.artifacts
             self.onProgress = onProgress
+            self.onFailure = onFailure
             self.onDone = onDone
-            self.candidates = model.downloadURLs(for: model.artifacts[0])
+            self.candidates = artifacts.first.map { model.downloadURLs(for: $0) } ?? []
+            self.installer = model.preparedStream == nil ? nil : GigaAMStreamInstaller()
         }
     }
 
@@ -654,7 +732,8 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
     }
 
-    func download(_ id: String, progress: @escaping (Double) -> Void, done: @escaping (Bool) -> Void) {
+    func download(_ id: String, progress: @escaping (Double) -> Void, onFailure: ((String) -> Void)? = nil,
+                  done: @escaping (Bool) -> Void) {
         guard let model = Self.model(id: id) else {
             kbLog("model download unknown id: \(id)")
             DispatchQueue.main.async { done(false) }
@@ -663,6 +742,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         transferLock.withLock {
             if let previous = transfer {
                 previous.task?.cancel()
+                previous.installer?.cancel()
                 finish(previous, ok: false)
             }
             let staging = VoiceController.modelsDir.appendingPathComponent(".download-\(UUID().uuidString)", isDirectory: true)
@@ -673,9 +753,30 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
                 DispatchQueue.main.async { done(false) }
                 return
             }
-            let next = Transfer(model: model, staging: staging, onProgress: progress, onDone: done)
+            let next = Transfer(model: model, staging: staging, onProgress: progress, onFailure: onFailure, onDone: done)
             transfer = next
-            startNextCandidate(next)
+            if let installer = next.installer, let kind = model.preparedStream {
+                installer.prepare(coreML: model.usesCoreML, in: staging, progress: { value in
+                    self.transferLock.withLock {
+                        guard self.transfer === next else { return }
+                        DispatchQueue.main.async { progress(value) }
+                    }
+                }, completion: { result in
+                    self.transferLock.withLock {
+                        guard self.transfer === next else { return }
+                        do {
+                            try result.get()
+                            try kind.recordInstallation(in: staging)
+                            self.install(next)
+                        } catch {
+                            kbLog("GigaAM stream installation: \(error.localizedDescription)")
+                            self.finish(next, ok: false, error: error)
+                        }
+                    }
+                })
+            } else {
+                startNextCandidate(next)
+            }
         }
     }
 
@@ -697,11 +798,14 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         startNextCandidate(current)
     }
 
-    private func finish(_ current: Transfer, ok: Bool, notify: Bool = true) {
+    private func finish(_ current: Transfer, ok: Bool, notify: Bool = true, error: Error? = nil) {
         transfer = nil
         try? FileManager.default.removeItem(at: current.staging)
         if notify {
-            DispatchQueue.main.async { current.onDone(ok) }
+            DispatchQueue.main.async {
+                current.onDone(ok)
+                if let error { current.onFailure?(error.localizedDescription) }
+            }
         }
     }
 
@@ -724,7 +828,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
             finish(current, ok: true)
         } catch {
             kbLog("model install error \(current.model.id): \(error)")
-            finish(current, ok: false)
+            finish(current, ok: false, error: error)
         }
     }
 
@@ -732,6 +836,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         transferLock.withLock {
             guard let current = transfer else { return }
             current.task?.cancel()
+            current.installer?.cancel()
             finish(current, ok: false, notify: false)
         }
     }

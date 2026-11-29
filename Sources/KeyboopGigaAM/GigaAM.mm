@@ -323,12 +323,32 @@ extern "C" void *keyboop_gigaam_stream_open(const char *frontend, const char *en
     }
 }
 
+// The installer verifies the exported MLProgram with the same runtime as dictation.
+// compileModelAtURL is available on the user's Mac without Xcode command line tools.
+extern "C" bool keyboop_gigaam_stream_compile_encoder(const char *packagePath, const char *destinationPath) {
+    if (!packagePath || !destinationPath) return false;
+    @autoreleasepool {
+        NSURL *source = [NSURL fileURLWithFileSystemRepresentation:packagePath isDirectory:YES relativeToURL:nil];
+        NSURL *destination = [NSURL fileURLWithFileSystemRepresentation:destinationPath isDirectory:YES relativeToURL:nil];
+        NSError *error = nil;
+        NSURL *compiled = [MLModel compileModelAtURL:source error:&error];
+        if (compiled && [[NSFileManager defaultManager] moveItemAtURL:compiled toURL:destination error:&error]) return true;
+        if (compiled) [[NSFileManager defaultManager] removeItemAtURL:compiled error:nullptr];
+        std::fprintf(stderr, "Keyboop GigaAM encoder compile: %s\n",
+                     error.localizedDescription.UTF8String ?: "Cannot compile streaming encoder");
+        return false;
+    }
+}
+
 extern "C" void keyboop_gigaam_stream_close(void *stream) { delete static_cast<GigaAMStream *>(stream); }
 extern "C" void keyboop_gigaam_stream_reset(void *stream) {
     if (stream) static_cast<GigaAMStream *>(stream)->reset();
 }
+extern "C" bool keyboop_gigaam_stream_begin_with_language_mask(void *stream, uint32_t languageMask) {
+    return stream && static_cast<GigaAMStream *>(stream)->begin(languageMask);
+}
 extern "C" bool keyboop_gigaam_stream_begin(void *stream) {
-    return stream && static_cast<GigaAMStream *>(stream)->begin();
+    return keyboop_gigaam_stream_begin_with_language_mask(stream, 1);
 }
 extern "C" void keyboop_gigaam_stream_abort(void *stream, bool value) {
     if (stream) static_cast<GigaAMStream *>(stream)->abort(value);

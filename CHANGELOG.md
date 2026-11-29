@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add stateful 640 ms streaming for GigaAM Multilingual v2 on Apple Silicon, with local preparation from Settings, language selection, and CPU or Core ML encoders.
+
 - Choose live dictation from the loaded model's capabilities. Full-context models retain completed phrases and update only the open phrase. On release they recover any final microphone samples and reuse the recognized prefix.
 
 - Add separate GigaAM v4 streaming models for CPU and Core ML. Live dictation carries recognition state across microphone packets and flushes the last words on release.

@@ -104,10 +104,12 @@ final class GigaAMONNX {
     private struct StreamAPI {
         typealias Open = @convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>, UnsafePointer<CChar>, UnsafePointer<CChar>, UnsafePointer<CChar>, Int32, Bool) -> OpaquePointer?
         typealias Begin = @convention(c) (OpaquePointer) -> Bool
+        typealias BeginWithLanguage = @convention(c) (OpaquePointer, UInt32) -> Bool
         typealias Feed = @convention(c) (OpaquePointer, UnsafePointer<Float>, Int32) -> UnsafePointer<CChar>?
         typealias Finish = @convention(c) (OpaquePointer) -> UnsafePointer<CChar>?
         let open: Open
         let begin: Begin
+        let beginWithLanguage: BeginWithLanguage?
         let feed: Feed
         let finish: Finish
         let reset: API.Close
@@ -126,6 +128,7 @@ final class GigaAMONNX {
                   let setPredictor = symbol("set_predictor", as: API.SetPredictor.self) else { return nil }
             self.open = open
             self.begin = begin
+            self.beginWithLanguage = symbol("begin_with_language_mask", as: BeginWithLanguage.self)
             self.feed = feed
             self.finish = finish
             self.reset = reset
@@ -167,11 +170,11 @@ final class GigaAMONNX {
         self.modelDirectory = root
         self.threads = Int32(threads)
         self.cpuOnly = forceCPU || MTLCreateSystemDefaultDevice() == nil
-        if model.streamingFiles != nil {
+        if model.isGigaAMStream {
             handle = nil
             let isCoreML = model.usesCoreML
             let files = model.installedStreamingFiles(in: root.deletingLastPathComponent())
-            if let stream = api.stream, let files {
+            if let stream = api.stream, let files, !model.supportsRussianEnglishHint || stream.beginWithLanguage != nil {
                 let cpuOnly = self.cpuOnly
                 func open(_ encoder: URL) -> OpaquePointer? {
                     stream.open(files.frontend.path, encoder.path, files.decoder.path, files.joint.path,
@@ -249,9 +252,12 @@ final class GigaAMONNX {
 
     var supportsStreaming: Bool { streamHandle != nil }
 
-    func beginStream() -> Bool {
+    func beginStream(language: String) -> Bool {
         guard let stream = api.stream, let streamHandle else { return false }
         lastPartial = ""
+        if model.supportsRussianEnglishHint {
+            return stream.beginWithLanguage?(streamHandle, model.gigaAMLanguageMask(for: language)) ?? false
+        }
         return stream.begin(streamHandle)
     }
 
@@ -289,8 +295,8 @@ final class GigaAMONNX {
 
     private static func loadFallback(for model: ModelDownloader.Model, in directory: URL, threads: Int,
                                      forceCPU: Bool) -> GigaAMONNX? {
-        // Only the matching full-context v4 is eligible. No extra model is downloaded.
-        let id = model.usesCoreML ? "gigaam-v4-e2e-rnnt-coreml" : "gigaam-v4-e2e-rnnt"
+        let family = model.supportsRussianEnglishHint ? "gigaam-multilingual-v2-e2e-rnnt" : "gigaam-v4-e2e-rnnt"
+        let id = family + (model.usesCoreML ? "-coreml" : "")
         guard let fallback = ModelDownloader.model(id: id), fallback.gigaAMFiles != nil,
               let url = fallback.installedURL(in: directory.deletingLastPathComponent()) else { return nil }
         kbLog("GigaAM: полный повтор через \(id)")
@@ -300,7 +306,7 @@ final class GigaAMONNX {
     func transcribe(samples: [Float], language: String, allowEmptyPhrase: Bool = false) -> String? {
         guard !samples.isEmpty else { return "" }
         guard let handle else {
-            if beginStream() {
+            if beginStream(language: language) {
                 defer { resetStream() }
                 let result = VoiceStreamFinalizer.finish(recording: samples, acknowledged: 0,
                                                          feed: { self.push($0) != nil }, finalize: finishStream)

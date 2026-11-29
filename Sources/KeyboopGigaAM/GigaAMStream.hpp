@@ -1,16 +1,19 @@
-// Stateful execution of the published GigaAM v4 640 ms RNN-T export. Graph order, frame
-// dimensions and greedy decoding correspond to ai-babai/sherpa-onnx's
-// online-recognizer-gigaam-v4-impl.cc at 4ce634bd4104a586e78c0f368b85e93d41a6cc3d.
+// Execute the 640 ms GigaAM v4 / Multilingual v2 RNN-T exports. The state order
+// follows gigaam.onnx_utils._Encoder.forward_many. Per-utterance context and
+// language are graph inputs, independent of the recurrent cache tensors.
 // Included inside the GigaAM implementation to share its mel filter bank and tokenizer.
 class StreamGraph {
     Ort::Session session;
     std::vector<std::string> inputNames, outputNames;
     std::vector<const char *> inputs, outputs;
+    size_t languageIndex;
+    bool dynamicContext = false;
 
     std::vector<Ort::Value> zeroState(size_t start) const {
         Ort::AllocatorWithDefaultOptions allocator;
         std::vector<Ort::Value> state;
         for (size_t i = start; i < inputs.size(); ++i) {
+            if (i == languageIndex) continue;
             auto type = session.GetInputTypeInfo(i);
             auto info = type.GetTensorTypeAndShapeInfo();
             auto shape = info.GetShape();
@@ -31,15 +34,36 @@ class StreamGraph {
     }
 
 public:
-    StreamGraph(const char *path, int threads, size_t numInputs, size_t numOutputs)
-        : session(environment(), path, sessionOptions(threads)) {
-        if (session.GetInputCount() != numInputs || session.GetOutputCount() != numOutputs)
+    StreamGraph(const char *path, int threads, size_t expectedInputs = 0, size_t expectedOutputs = 0)
+        : session(environment(), path, sessionOptions(threads)), languageIndex(session.GetInputCount()) {
+        if ((expectedInputs && session.GetInputCount() != expectedInputs) ||
+            (expectedOutputs && session.GetOutputCount() != expectedOutputs))
             throw std::runtime_error("Unexpected GigaAM streaming graph input/output count");
         Ort::AllocatorWithDefaultOptions allocator;
-        for (size_t i = 0; i < numInputs; ++i) inputNames.emplace_back(session.GetInputNameAllocated(i, allocator).get());
-        for (size_t i = 0; i < numOutputs; ++i) outputNames.emplace_back(session.GetOutputNameAllocated(i, allocator).get());
+        for (size_t i = 0; i < session.GetInputCount(); ++i) {
+            inputNames.emplace_back(session.GetInputNameAllocated(i, allocator).get());
+            if (inputNames.back() == "language_vector") languageIndex = i;
+            if (inputNames.back() == "context_frames") {
+                if (i != 2) throw std::runtime_error("Unexpected GigaAM context input order");
+                dynamicContext = true;
+            }
+        }
+        for (size_t i = 0; i < session.GetOutputCount(); ++i)
+            outputNames.emplace_back(session.GetOutputNameAllocated(i, allocator).get());
         for (const auto &name : inputNames) inputs.push_back(name.c_str());
         for (const auto &name : outputNames) outputs.push_back(name.c_str());
+    }
+
+    bool usesDynamicContext() const { return dynamicContext; }
+
+    void validateEncoder(bool multilingual) const {
+        const bool conditioned = languageIndex < inputs.size();
+        // Remaining inputs and outputs are position, cache_valid and the per-layer caches.
+        const size_t extraInputs = size_t(dynamicContext) + size_t(conditioned);
+        if (conditioned != multilingual || (conditioned && languageIndex != 4 + size_t(dynamicContext)) ||
+            outputs.size() <= 4 || inputs.size() != outputs.size() + extraInputs ||
+            (!multilingual && outputs.size() != 58))
+            throw std::runtime_error("Unexpected GigaAM encoder cache or language interface");
     }
 
     std::vector<Ort::Value> run(const Ort::RunOptions &options, const std::vector<Ort::Value> &args) {
@@ -48,9 +72,11 @@ public:
 
     // State tensors remain owned by ORT. Move the output caches into the next call without copying their contents.
     std::vector<Ort::Value> advance(const Ort::RunOptions &options, std::vector<Ort::Value> args,
-                                    std::vector<Ort::Value> &state, size_t resultCount) {
+                                    std::vector<Ort::Value> &state, size_t resultCount,
+                                    Ort::Value language = Ort::Value{nullptr}) {
         if (state.empty()) state = zeroState(args.size());
         for (auto &value : state) args.emplace_back(std::move(value));
+        if (language) args.insert(args.begin() + languageIndex, std::move(language));
         auto result = run(options, args);
         state.clear();
         for (size_t i = resultCount; i < result.size(); ++i) state.emplace_back(std::move(result[i]));
@@ -60,13 +86,17 @@ public:
 };
 
 class GigaAMStream {
-    static constexpr int melChunk = 64, width = 768, predictorWidth = 320, blank = 1024;
+    static constexpr int melChunk = 64, predictorWidth = 320;
+    static constexpr int v4Blank = 1024, multilingualBlank = 4026;
     static constexpr int packetSamples = (melChunk - 1) * hopSize + windowSize;
     MelFrontend mel;
     StreamGraph frontend, decoder, joiner;
     std::unique_ptr<StreamGraph> encoder;
     std::unique_ptr<GigaAMStreamCoreML> coreML;
     std::vector<std::string> pieces;
+    const int blank, width, maxSymbolsPerFrame;
+    std::vector<float> frame;
+    std::array<float, languageSlots> language{};
     Ort::RunOptions options;
     Ort::MemoryInfo memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
     std::atomic<bool> cancelled{false};
@@ -105,18 +135,17 @@ class GigaAMStream {
             shape[0] != 1 || shape[1] != width || valid < 0 || valid > shape[2] || valid > melChunk / 4)
             throw std::runtime_error("Unexpected GigaAM streaming encoder output");
         const auto *encodedData = encoded.GetTensorData<float>();
-        std::array<float, width> frame;
         for (int64_t t = 0; t < valid; ++t) {
             for (int d = 0; d < width; ++d) frame[d] = encodedData[d * shape[2] + t];
             if (!prediction) predict(blank);
-            for (int n = 0; n < 10; ++n) {
+            for (int n = 0; n < maxSymbolsPerFrame; ++n) {
                 checkCancellation(cancelled);
                 std::vector<Ort::Value> input;
                 input.emplace_back(tensor(frame.data(), width, {1, width, 1}));
                 input.emplace_back(tensor(prediction.GetTensorMutableData<float>(), predictorWidth, {1, predictorWidth, 1}));
                 auto result = joiner.run(options, input);
                 auto scores = result[0].GetTensorTypeAndShapeInfo();
-                if (scores.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || scores.GetElementCount() != blank + 1)
+                if (scores.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || scores.GetElementCount() != pieces.size() + 1)
                     throw std::runtime_error("Unexpected GigaAM RNN-T joint output");
                 const auto *logits = result[0].GetTensorData<float>();
                 int token = static_cast<int>(std::max_element(logits, logits + blank + 1) - logits);
@@ -143,12 +172,16 @@ class GigaAMStream {
         checkCancellation(cancelled);
         if (coreML) {
             int64_t valid = 0;
-            auto encoded = coreML->run(front[0], outputLength(front[1]), valid);
+            auto encoded = coreML->run(front[0], outputLength(front[1]), valid, language);
             checkCancellation(cancelled);
             decode(encoded, valid);
             return;
         }
-        auto encoded = encoder->advance(options, std::move(front), encoderState, 2);
+        int64_t context = melChunk / 4;
+        if (encoder->usesDynamicContext()) front.emplace_back(tensor(&context, 1, {1}));
+        Ort::Value conditioning{nullptr};
+        if (blank == multilingualBlank) conditioning = tensor(language.data(), language.size(), {1, languageSlots});
+        auto encoded = encoder->advance(options, std::move(front), encoderState, 2, std::move(conditioning));
         decode(encoded[0], outputLength(encoded[1]));
     }
 
@@ -156,13 +189,18 @@ public:
     GigaAMStream(const char *frontPath, const char *stepPath, const char *decoderPath, const char *jointPath,
                  const char *tokenizerPath, int threads, bool cpuOnly)
         : frontend(frontPath, threads, 6, 6), decoder(decoderPath, threads, 3, 3),
-          joiner(jointPath, threads, 2, 1), pieces(readVocabulary(tokenizerPath)) {
-        if (pieces.size() != blank) throw std::runtime_error("Wrong GigaAM streaming tokenizer");
+          joiner(jointPath, threads, 2, 1), pieces(readVocabulary(tokenizerPath)),
+          blank(static_cast<int>(pieces.size())), width(blank == multilingualBlank ? 1024 : 768),
+          maxSymbolsPerFrame(blank == multilingualBlank ? 3 : 10), frame(width) {
+        if (blank != v4Blank && blank != multilingualBlank) throw std::runtime_error("Wrong GigaAM streaming tokenizer");
         const std::string path(stepPath);
         if (path.size() >= 9 && path.compare(path.size() - 9, 9, ".mlmodelc") == 0) {
             coreML = std::make_unique<GigaAMStreamCoreML>(stepPath, cpuOnly);
+            if (coreML->isConditioned() != (blank == multilingualBlank))
+                throw std::runtime_error("Mismatched GigaAM Core ML encoder and tokenizer");
         } else {
-            encoder = std::make_unique<StreamGraph>(stepPath, threads, 58, 58);
+            encoder = std::make_unique<StreamGraph>(stepPath, threads);
+            encoder->validateEncoder(blank == multilingualBlank);
         }
         pending.reserve(packetSamples);
     }
@@ -197,8 +235,9 @@ public:
         clearState();
     }
 
-    bool begin() {
+    bool begin(uint32_t languageMask) {
         reset();
+        language = languageVector(languageMask);
         if (cancelled.load()) return false;
         try {
             if (coreML) coreML->reset();

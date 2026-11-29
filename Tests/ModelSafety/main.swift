@@ -191,6 +191,32 @@ for modelID in [multilingualID] + (ModelDownloader.supportsGigaAMCoreML ? [multi
     }
 }
 let streamID = "gigaam-v4-e2e-rnnt-stream-640ms"
+for kind in [ModelDownloader.PreparedStream.onnx, .coreML] where kind.supported {
+    let id = multilingualID + "-stream-640ms" + (kind == .coreML ? "-coreml" : "")
+    let model = ModelDownloader.model(id: id)!
+    precondition(model.isGigaAMStream && model.capabilities.streaming && model.artifacts.isEmpty)
+    precondition(model.gigaAMLanguageMask(for: "ru-en") == 6)
+    precondition(ModelDownloader.languageChoices(for: id) == ["auto", "ru-en"] + model.languages)
+    let root = directory.appendingPathComponent(id)
+    let paths = kind.paths(in: root)
+    var files = [paths.frontend, paths.decoder, paths.joint, paths.tokenizer]
+    files += kind == .onnx ? [paths.encoder] :
+        ["Manifest.json", "Data/com.apple.CoreML/model.mlmodel", "Data/com.apple.CoreML/weights/weight.bin"]
+        .map { paths.encoder.appendingPathComponent($0) }
+    for path in files {
+        try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try setSize(64, at: path)
+    }
+    checkInstalled(id, at: nil)
+    try kind.recordInstallation(in: root)
+    checkInstalled(id, at: root)
+    try setSize(63, at: paths.joint)
+    checkInstalled(id, at: nil)
+    try FileManager.default.removeItem(at: paths.joint)
+    try FileManager.default.createSymbolicLink(at: paths.joint, withDestinationURL: paths.frontend)
+    checkInstalled(id, at: nil)
+    precondition((try? kind.recordInstallation(in: root)) == nil)
+}
 for id in [streamID] + (ModelDownloader.supportsGigaAMCoreML ? [streamID + "-coreml"] : []) {
     let model = ModelDownloader.model(id: id)!
     precondition(model.capabilities.streaming && ModelDownloader.languageChoices(for: id) == ["auto"])

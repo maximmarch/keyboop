@@ -217,7 +217,7 @@ final class TranscribeBridge {
 
     func beginStream(language: String) -> Bool {
         if let gigaAM {
-            streamActive = gigaAM.beginStream()
+            streamActive = gigaAM.beginStream(language: language)
             return streamActive
         }
         guard let session, supportsStreaming else { return false }

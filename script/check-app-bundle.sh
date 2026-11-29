@@ -54,6 +54,8 @@ if read_key SUFeedURL >/dev/null 2>&1; then
   [[ -n "$(read_key SUPublicEDKey)" ]] || fail "missing metadata: SUPublicEDKey"
 fi
 for resource in AppIcon.icns models-catalog.json gigaam-onnx-catalog.json trigrams_en.json trigrams_ru.json \
+    gigaam-stream/{prepare.sh,prepare_gigaam_stream.py,check_gigaam_stream.py,gigaam_stream_coreml.py,probe.wav} \
+    gigaam-stream/{gigaam-stream-requirements.txt,gigaam-stream-coreml-requirements.txt} \
     typo_rules.json words_en.json words_ru.json word_frequencies.json next_words.json infill_words.json \
     completion_dictionary_ru.json Extensions/chrome/{manifest.json,background.js,popup.js,popup.html} \
     Extensions/chrome/icons/{icon-16,icon-48,icon-128}.png THIRD_PARTY.md LICENSE Licenses/Versions.txt \
@@ -90,6 +92,11 @@ try:
         "gigaam-multilingual-v2-e2e-rnnt": ("files", ("encoder", "advance", "tokenizer")),
         "gigaam-v4-e2e-rnnt-stream-640ms": ("streamingFiles", ("frontend", "encoder", "decoder", "joint", "tokenizer")),
     }
+    base = "gigaam-multilingual-v2-e2e-rnnt"
+    for suffix, recipe in [("", "onnx"), ("-coreml", "coreML")]:
+        entry = by_id[base + "-stream-640ms" + suffix]
+        if entry["preparedStream"] != recipe or entry["languages"] != by_id[base]["languages"]:
+            raise ValueError("invalid Multilingual streaming recipe or language order")
     for family, (key, roles) in families.items():
         for suffix in ("", "-coreml"):
             entry = by_id[family + suffix]
@@ -123,7 +130,7 @@ for arch in $expected; do
   done
   symbols="$(nm -arch "$arch" -gjU "$sage/libKeyboopGigaAM.dylib")"
   for symbol in open open_coreml close run run_with_language_mask set_predictor abort \
-                stream_open stream_close stream_begin stream_feed stream_finish stream_reset stream_abort stream_set_predictor; do
+                stream_open stream_close stream_begin stream_begin_with_language_mask stream_compile_encoder stream_feed stream_finish stream_reset stream_abort stream_set_predictor; do
     grep -Fxq "_keyboop_gigaam_$symbol" <<< "$symbols" || fail "missing GigaAM entry point: $symbol"
   done
 done
