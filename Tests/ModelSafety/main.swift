@@ -279,6 +279,10 @@ let familyIDs = ["gigaam-v4", "gigaam-multilingual-v2"]
 let initialRows = ModelDownloader.catalogRows(selectedID: v3.id, in: migrationDirectory)
 precondition(Set(initialRows.map(\.id)).count == initialRows.count)
 precondition(initialRows.contains { $0.id == v3.id })
+precondition(ModelDownloader.canonicalModelID(for: v3.id) == v3.id)
+precondition(ModelDownloader.canonicalModelID(for: "gigaam-v4-custom") == "gigaam-v4-custom")
+precondition(ModelDownloader.languageHint("ru-en", for: "gigaam-multilingual-v2") == "ru-en")
+precondition(ModelDownloader.languageHint("ru-en", for: "gigaam-v4") == "auto")
 for familyID in familyIDs {
     let full = ModelDownloader.model(id: familyID + "-e2e-rnnt")!
     func row(_ selection: String) -> ModelDownloader.CatalogRow {
@@ -288,7 +292,7 @@ for familyID in familyIDs {
         return entries[0]
     }
     let empty = row(familyID)
-    precondition(empty.installed == nil && empty.model.id == empty.target.id && !empty.needsUpdate)
+    precondition(empty.recommended && empty.installed == nil && empty.model.id == empty.target.id && !empty.needsUpdate)
     precondition(ModelDownloader.canonicalModelID(for: full.id) == familyID)
     precondition(ModelDownloader.runtimeModel(for: familyID, in: migrationDirectory) == nil)
     try installCatalogFixture(full)
