@@ -301,21 +301,6 @@ mkdir -p "$stream_tools"
 cp tools/prepare-gigaam-stream.sh "$stream_tools/prepare.sh"
 cp tools/{prepare_gigaam_stream.py,check_gigaam_stream.py,gigaam_stream_coreml.py,gigaam-stream-requirements.txt,gigaam-stream-coreml-requirements.txt} "$stream_tools/"
 cp vendor/transcribe.cpp/samples/jfk.wav "$stream_tools/probe.wav"
-# Local/offline distributions can ship speech-tested stream packages. Standard builds
-# keep the app small and prepare the selected package on demand.
-if [[ -n "${KEYBOOP_PREBUILT_STREAMS:-}" ]]; then
-  for kind in onnx coreml; do
-    source_stream="$KEYBOOP_PREBUILT_STREAMS/$kind"
-    [[ -d "$source_stream" ]] || continue
-    encoder=encoder.onnx
-    [[ "$kind" != coreml ]] || encoder=encoder.mlpackage
-    prebuilt="$stream_tools/prebuilt-$kind"
-    mkdir -p "$prebuilt"
-    for file in frontend.onnx decoder.onnx joint.onnx tokenizer.model "$encoder"; do
-      ditto "$source_stream/$file" "$prebuilt/$file"
-    done
-  done
-fi
 bash tools/package-notices.sh "$APP"
 cp Sources/Keyboop/Resources/*.json "$APP/Contents/Resources/" 2>/dev/null || echo "  (нет Resources/*.json — детектор будет без данных)"
 # Знак Keyboop (template) для waveform в строке меню

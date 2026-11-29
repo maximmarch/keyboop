@@ -8,7 +8,7 @@ enum Changelog {
     /// получает отдельные живые пункты с голосом автора. Порядок в посте: announce → announceItems →
     /// announceEnd. Если announceItems нет, старые записи по-прежнему используют `ru`.
     struct Release {
-        let version: String
+        let version: String?
         let ru: [String]
         let en: [String]
         /// Версия вышла бетой. ⚠️ ТОЛЬКО ДЛЯ ЗАГОЛОВКА ЗАПИСИ, И ЭТО ВАЖНО (задача 189, автор 26.08).
@@ -20,6 +20,12 @@ enum Changelog {
         var announce: String? = nil
         var announceItems: [String]? = nil
         var announceEnd: String? = nil
+
+        func heading(inRussian: Bool) -> String {
+            guard let version else { return inRussian ? "В разработке" : "Unreleased" }
+            let channel = beta ? (inRussian ? "-бета" : " beta") : ""
+            return "v\(version)\(channel)"
+        }
     }
 
     /// ИМЕНА ВЕРСИЙ (решение автора 30.07). Как macOS называет релизы местами в Калифорнии, так мы
@@ -57,6 +63,17 @@ enum Changelog {
     }
 
     static let releases: [Release] = [
+        Release(version: nil,
+            ru: [
+                "В разделе «Модели» у GigaAM v4 и GigaAM Multilingual v2 теперь по одной строке. Keyboop сам выбирает пакет для CPU или GPU. Веса устанавливаются отдельно от приложения.",
+                "Ранее установленной моделью можно пользоваться сразу. Если в её строке появилась кнопка «Обновить», Keyboop проверит новый пакет и удалит прежнюю копию только после успешной замены.",
+                "Потоковые пакеты обеих GigaAM обрабатывают речь порциями по 640 мс и дописывают последние слова при отпускании клавиши. Для смешанной диктовки у Multilingual v2 есть режим «Русский + английский»."
+            ],
+            en: [
+                "GigaAM v4 and GigaAM Multilingual v2 each have one entry in Models. Keyboop selects the CPU or GPU package for your Mac and installs the weights separately from the app.",
+                "You can keep dictating with an existing model. When its row offers Update, Keyboop checks the new package and removes the old copy only after the switch succeeds.",
+                "The streaming packages for both GigaAM models process speech in 640 ms chunks and finish the last words when you release the key. Multilingual v2 also offers a Russian + English setting for mixed-language dictation."
+            ]),
         Release(version: "0.6.2",
             ru: [
                 "В «Предиктивном вводе» можно выбрать общую папку для своих Mac. Глоссарии объединяются по словам, удаления и настройки подсказок переносятся между устройствами.",

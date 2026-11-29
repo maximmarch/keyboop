@@ -2,14 +2,10 @@
 
 ## Unreleased
 
-- Add stateful 640 ms streaming for GigaAM Multilingual v2 on Apple Silicon, with local preparation from Settings, language selection, and CPU or Core ML encoders.
-
+- List GigaAM v4 (Russian and English) and GigaAM Multilingual v2 (21 languages) once each in Settings. Keyboop installs their weights separately and selects the CPU or Core ML package for the Mac. Existing installations continue to work. Choosing **Update** on an older package checks its replacement before removing the previous copy.
+- Add stateful 640 ms streaming for both GigaAM models. Each packet reuses the encoder and decoder state, and releasing the dictation key flushes the final words. Multilingual v2 can reuse a prepared local package or build one from the official weights on Apple Silicon.
+- Add a Russian + English language hint to GigaAM Multilingual v2 for mixed-language dictation, file imports and calls.
 - Choose live dictation from the loaded model's capabilities. Full-context models retain completed phrases and update only the open phrase. On release they recover any final microphone samples and reuse the recognized prefix.
-
-- Add separate GigaAM v4 streaming models for CPU and Core ML. Live dictation carries recognition state across microphone packets and flushes the last words on release.
-- Add a Russian + English language hint to both GigaAM Multilingual v2 variants for mixed-language dictation, file imports and calls.
-
-- Add GigaAM v4 for Russian and English and GigaAM Multilingual v2 for 21 languages. Both offer local INT8 CPU recognition and, on Apple Silicon with macOS 15 or later, FP16 Core ML encoders with GPU support.
 - Keep quiet dictation when a short phrase is followed by a long pause.
 - Offer to download a catalogued speech model again when its local file is empty or truncated.
 - Insert the transcript before encoding its optional audio attachment. The recording appears on its history entry once encoding and encryption finish.

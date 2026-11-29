@@ -27,8 +27,8 @@ Keyboop статически линкует [transcribe.cpp](https://github.com/
 
 ## 3. Каталог и веса моделей распознавания речи (скачиваются пользователем)
 
-Файлы моделей в бандл не входят: пользователь скачивает выбранные GGUF-модели в
-настройках или при онбординге (из Hugging Face или зеркала `blob.handy.computer`).
+Веса моделей устанавливаются отдельно от приложения. Пользователь скачивает выбранные
+GGUF-модели в настройках или при онбординге (из Hugging Face или зеркала `blob.handy.computer`).
 Встроенный снимок каталога `Sources/Keyboop/Resources/models-catalog.json` и
 опциональное онлайн-обновление списка синхронизируются с каталогом проекта
 [Handy](https://github.com/cjpais/Handy) (отфильтрованы по поддержке русского
@@ -36,8 +36,8 @@ Keyboop статически линкует [transcribe.cpp](https://github.com/
 
 Основные семейства и лицензии моделей каталога:
 - **GigaAM v3** (SberDevices / Salute, GGUF-порт `handy-computer`) — **MIT**
-- **GigaAM v4** и **GigaAM Multilingual v2** (ai-sage) — **MIT**. Keyboop загружает INT8-экспорты ONNX или экспериментальные FP16-энкодеры Core ML проекта ai-babai. [GigaAM v4 ONNX](https://huggingface.co/ai-babai/gigaam-v4-onnx) · [GigaAM Multilingual v2 ONNX](https://huggingface.co/ai-babai/gigaam-multilingual-v2-onnx)
-- Готовые пакеты Multilingual v2 Streaming для офлайн-сборок используют веса GigaAM и компоненты из экспорта ai-babai. Уведомления включены в `Licenses/GigaAM` и `Licenses/gigaam-onnx`. Для локальной подготовки потоковой Multilingual v2 Keyboop однократно получает официальные веса и код GigaAM (MIT). Изолированное окружение с uv (MIT/Apache-2.0), PyTorch, ONNX Runtime и, для варианта GPU, Core ML Tools используется при подготовке на Mac. [Веса GigaAM Multilingual v2](https://huggingface.co/ai-sage/GigaAM-Multilingual-v2) · [GigaAM](https://github.com/salute-developers/GigaAM) · [uv](https://github.com/astral-sh/uv)
+- **GigaAM v4** и **GigaAM Multilingual v2** (ai-sage) — **MIT**. Keyboop использует ONNX- и Core ML-экспорты проекта ai-babai. Их уведомления и лицензия исходных моделей включены в `Licenses/gigaam-onnx` и `Licenses/GigaAM`. [GigaAM v4 ONNX](https://huggingface.co/ai-babai/gigaam-v4-onnx) · [GigaAM Multilingual v2 ONNX](https://huggingface.co/ai-babai/gigaam-multilingual-v2-onnx)
+- Для локальной подготовки потоковой **GigaAM Multilingual v2** Keyboop получает официальные веса и код GigaAM по лицензии MIT. Изолированное окружение использует uv (MIT/Apache-2.0), PyTorch и ONNX Runtime. Для экспорта энкодера на GPU используется Core ML Tools. Совместимый пакет, ранее подготовленный на Mac, можно использовать повторно. [Веса GigaAM Multilingual v2](https://huggingface.co/ai-sage/GigaAM-Multilingual-v2) · [GigaAM](https://github.com/salute-developers/GigaAM) · [uv](https://github.com/astral-sh/uv)
 - **NVIDIA Parakeet TDT / Canary** (GGUF-порт `handy-computer`) — **CC-BY-4.0**
 - **NVIDIA Nemotron Streaming ASR** (GGUF-порт `handy-computer`) — **OpenMDW-1.1**
 - **Whisper** (OpenAI / `handy-computer`) — **MIT / Apache-2.0**

@@ -248,4 +248,82 @@ precondition(VoiceRecognitionLanguage.effectiveCode("en-US") == "en")
 precondition(VoiceRecognitionLanguage.effectiveCode("auto") == nil)
 // Mixed-mode cleanup removes universal hesitations and preserves words in both languages.
 precondition(VoiceTextCleaner.removeFillerWords("готово uh send", languageHint: "ru-en") == "готово send")
+
+// Keep the layout from an older release alongside the new streaming package.
+// Discovery runs against the same directory as the model picker, with no network.
+let migrationDirectory = directory.appendingPathComponent("catalog-fixtures", isDirectory: true)
+try FileManager.default.createDirectory(at: migrationDirectory, withIntermediateDirectories: true)
+func installCatalogFixture(_ model: ModelDownloader.Model) throws {
+    let root = migrationDirectory.appendingPathComponent(model.filename)
+    if let kind = model.preparedStream {
+        let paths = kind.paths(in: root)
+        var files = [paths.frontend, paths.decoder, paths.joint, paths.tokenizer]
+        files += model.usesCoreML
+            ? ["Manifest.json", "Data/com.apple.CoreML/model.mlmodel", "Data/com.apple.CoreML/weights/weight.bin"]
+                .map { paths.encoder.appendingPathComponent($0) }
+            : [paths.encoder]
+        for file in files {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try setSize(64, at: file)
+        }
+        try kind.recordInstallation(in: root)
+    } else {
+        for file in model.artifacts {
+            let path = root.appendingPathComponent(file.installPath)
+            try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try setSize(file.size, at: path)
+        }
+    }
+}
+let familyIDs = ["gigaam-v4", "gigaam-multilingual-v2"]
+let initialRows = ModelDownloader.catalogRows(selectedID: v3.id, in: migrationDirectory)
+precondition(Set(initialRows.map(\.id)).count == initialRows.count)
+precondition(initialRows.contains { $0.id == v3.id })
+for familyID in familyIDs {
+    let full = ModelDownloader.model(id: familyID + "-e2e-rnnt")!
+    func row(_ selection: String) -> ModelDownloader.CatalogRow {
+        let rows = ModelDownloader.catalogRows(selectedID: selection, in: migrationDirectory)
+        let entries = rows.filter { $0.id == familyID || $0.id.hasPrefix(familyID + "-") }
+        precondition(entries.count == 1 && entries[0].id == familyID)
+        return entries[0]
+    }
+    let empty = row(familyID)
+    precondition(empty.installed == nil && empty.model.id == empty.target.id && !empty.needsUpdate)
+    precondition(ModelDownloader.canonicalModelID(for: full.id) == familyID)
+    precondition(ModelDownloader.runtimeModel(for: familyID, in: migrationDirectory) == nil)
+    try installCatalogFixture(full)
+    let old = row(full.id)
+    precondition(old.installed?.id == full.id && old.model.id == full.id)
+    precondition(ModelDownloader.runtimeModel(for: full.id, in: migrationDirectory)?.id == full.id)
+    precondition(ModelDownloader.runtimeModel(for: familyID, in: migrationDirectory)?.id == full.id)
+    let cpuID = full.id + "-stream-640ms"
+    guard let cpu = ModelDownloader.model(id: cpuID) else { continue }
+    precondition(old.needsUpdate && old.target.isGigaAMStream)
+    precondition(old.target.usesCoreML == ModelDownloader.supportsGigaAMCoreML)
+    try installCatalogFixture(cpu)
+    let withCPU = row(familyID)
+    precondition(withCPU.installed?.id == cpuID && withCPU.target.id == cpuID && withCPU.needsUpdate)
+    precondition(row(full.id).installed?.id == full.id && row(full.id).target.id == cpuID)
+    precondition(row(full.id).sizeBytes == full.sizeBytes)
+    precondition(ModelDownloader.runtimeModel(for: familyID, in: migrationDirectory)?.id == cpuID)
+    // An existing recording keeps the exact physical model while the weights exist.
+    precondition(ModelDownloader.runtimeModel(for: full.id, in: migrationDirectory)?.id == full.id)
+    if let gpu = ModelDownloader.model(id: cpuID + "-coreml") {
+        try installCatalogFixture(gpu)
+        let both = row(familyID)
+        precondition(both.installed?.id == gpu.id && both.target.id == gpu.id && both.needsUpdate)
+        precondition(ModelDownloader.runtimeModel(for: cpuID, in: migrationDirectory)?.id == cpuID)
+        try FileManager.default.removeItem(at: migrationDirectory.appendingPathComponent(gpu.filename))
+    }
+    try FileManager.default.removeItem(at: migrationDirectory.appendingPathComponent(full.filename))
+    let current = row(familyID)
+    precondition(current.installed?.id == cpuID && !current.needsUpdate)
+    precondition(current.sizeBytes == (cpu.preparedStream == nil ? cpu.sizeBytes : 320))
+    let revisions = ModelDownloader.catalog.filter {
+        ModelDownloader.canonicalModelID(for: $0.id) == familyID
+    }
+    precondition(revisions.allSatisfy {
+        $0.revision.count == 40 && $0.revision.allSatisfy { $0.isASCII && $0.isHexDigit }
+    })
+}
 print("Model size, fallback, paths, language choices, credential migration, transport and response checks passed.")

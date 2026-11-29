@@ -586,11 +586,11 @@ final class AppSettings {
         }
         set { d.set(newValue, forKey: "voiceHistoryMinutes") }
     }
-    /// Идентификатор активной модели `transcribe.cpp` в ~/Library/Application Support/Keyboop/models.
-    /// По умолчанию — `gigaam-v3-e2e-rnnt` (лучшее соотношение точности RU, скорости и размера).
+    /// Идентификатор выбранной модели в каталоге. Старые настройки могут указывать точный пакет CPU или GPU.
     var voiceModel: String {
+        // Older preferences pin an exact installed package until the user updates or reselects it.
         get { d.string(forKey: "voiceModel") ?? ModelDownloader.defaultModelId }
-        set { d.set(newValue, forKey: "voiceModel") }
+        set { d.set(ModelDownloader.canonicalModelID(for: newValue), forKey: "voiceModel") }
     }
     /// UID выбранного микрофона ("" = системный по умолчанию).
     var voiceMicUID: String { get { d.string(forKey: "voiceMicUID") ?? "" } set { d.set(newValue, forKey: "voiceMicUID") } }

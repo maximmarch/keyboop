@@ -9,3 +9,6 @@ xcrun clang++ -std=c++17 -Wall -Wextra -Werror Tests/ModelSafety/gigaam_language
 "$work/language"
 swiftc -module-cache-path "$work/modules" Sources/Keyboop/{GigaAMStreamInstaller,ModelDownloader,PostProcessCredential,PostProcessResponsePolicy,VoiceRecognitionLanguage,VoiceTextCleaner}.swift Tests/ModelSafety/main.swift -o "$work/check"
 "$work/check" "$work"
+swiftc -module-cache-path "$work/modules" Sources/Keyboop/{ModelDownloader,VoiceRecognitionLanguage}.swift \
+    Tests/ModelSafety/Upgrade/main.swift -o "$work/upgrade"
+"$work/upgrade" "$work/upgrade-models"

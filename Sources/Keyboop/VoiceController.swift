@@ -9,7 +9,7 @@ final class VoiceController {
     private let recorder = AudioRecorder()
     private let layout = LayoutManager()
     private var engine: TranscribeBridge?
-    private var loadedModelId = ""
+    private var preloadWhenIdle = false  // main queue
     private var starting = false   // begin() уже запустил async-старт — не запускать второй (гонка)
     private var abortStart = false // end()/cancel() пришёл во время async-старта → прервать его
     /// СИНХРОННЫЙ флаг намерения: true с момента begin() и до остановки записи. Источник истины
@@ -45,7 +45,13 @@ final class VoiceController {
     private var streamOwner: Int?
     private var streamSampleCount = 0
     private let loadedStateLock = NSLock()
-    private var readyModel: (id: String, supportsStreaming: Bool)?
+    private struct ModelPackage: Equatable {
+        let id: String
+        let path: String
+        // A verified replacement can have the same installation path and model ID.
+        let fileNumber: UInt64?
+    }
+    private var readyModel: (package: ModelPackage, supportsStreaming: Bool)?
     /// Фоновая нарезка длинных диктовок на естественных паузах во время записи.
     private var pauseSession: LivePauseSession?
 
@@ -137,17 +143,28 @@ final class VoiceController {
     /// Предзагрузка модели в фоне (на старте приложения, если голос включён и модель есть) — чтобы
     /// ПЕРВОЕ нажатие диктовки не платило за загрузку.
     func preload() {
-        guard settings.voiceEnabled, hasUsableModel else { return }
+        guard settings.voiceEnabled else { preloadWhenIdle = false; return }
+        guard !starting, !isActive, !recorder.isRecording, transcribing == 0,
+              !AudioImporter.shared.isRunning, !CallRecorder.shared.isBusy else {
+            preloadWhenIdle = true
+            return
+        }
+        preloadWhenIdle = false
+        guard let targetId = installedModelID(preferring: settings.voiceModel) else { return }
         DispatchQueue.global(qos: .utility).async { _ = AVCaptureDevice.default(for: .audio) }
         if settings.voiceUnloadAfterDictation {
             kbLog("voice: прогрев модели пропущен — включена выгрузка после каждой диктовки")
             releaseModelsNow()
             return
         }
-        let targetId = effectiveModelId()
         transcribeQueue.async { [weak self] in
-            self?.loadModelIfNeeded(targetId)
-            DispatchQueue.main.async { self?.scheduleModelRelease() }
+            guard let self else { return }
+            guard self.streamOwner == nil else {
+                DispatchQueue.main.async { self.preloadWhenIdle = true }
+                return
+            }
+            self.loadModelIfNeeded(targetId)
+            DispatchQueue.main.async { [weak self] in self?.scheduleModelRelease() }
         }
     }
 
@@ -163,11 +180,10 @@ final class VoiceController {
         ModelDownloader.resolvedModelPath(for: name)
     }
     private func installedModelID(preferring preferred: String) -> String? {
-        ModelDownloader.shared.isInstalled(preferred) ? preferred : ModelDownloader.firstInstalledModelId()
-    }
-    private func effectiveModelId() -> String {
-        let preferred = settings.voiceModel
-        return installedModelID(preferring: preferred) ?? preferred
+        if let installed = ModelDownloader.runtimeModel(for: preferred) { return installed.id }
+        if ModelDownloader.shared.isInstalled(preferred) { return preferred }  // uncatalogued legacy Whisper
+        guard let fallback = ModelDownloader.firstInstalledModelId() else { return nil }
+        return ModelDownloader.runtimeModel(for: fallback)?.id ?? fallback
     }
     var modelInstalled: Bool { ModelDownloader.shared.isInstalled(settings.voiceModel) }
     var hasUsableModel: Bool { installedModelID(preferring: settings.voiceModel) != nil }
@@ -197,7 +213,7 @@ final class VoiceController {
                 kbLog("voice: нет доступа к микрофону"); Sounds.beep(); VoiceGate.set(false); sessionForcePostProcess = false; return
             }
             if abortStart { kbLog("voice: старт прерван (отпустили до начала записи)"); VoiceGate.set(false); sessionForcePostProcess = false; setState(.idle); return }
-            guard hasUsableModel else {
+            guard let activeId = installedModelID(preferring: settings.voiceModel) else {
                 kbLog("voice: нет модели распознавания — предлагаем скачать")
                 VoiceGate.set(false); sessionForcePostProcess = false; onNeedModel?(); return
             }
@@ -214,7 +230,6 @@ final class VoiceController {
             // загрузку ЦЕЛИКОМ (large-v3-turbo ~1.2с) и только потом включал микрофон. Записи модель
             // не нужна, а транскрипция встаёт на transcribeQueue ПОЗАДИ загрузки — порядок гарантирует
             // сама очередь. Параллельно: старт мгновенный, загрузка прячется под время речи.
-            let activeId = effectiveModelId()
             sessionModelID = activeId
             sessionLanguage = languageForTranscribe(modelID: activeId)
             let job = sessionRecognition
@@ -330,7 +345,7 @@ final class VoiceController {
         }
         let lang = sessionLanguage
         let activeId = sessionModelID
-        let cold = loadedStateLock.withLock { readyModel?.id != activeId }
+        let cold = loadedStateLock.withLock { readyModel?.package.id != activeId }
         let contextDecision = VoiceContextProfileStore.shared.resolve(
             bundleID: targetBundleID,
             enabled: settings.voiceContextProfilesEnabled,
@@ -354,8 +369,7 @@ final class VoiceController {
             if let activePauseSession {
                 text = await activePauseSession.finishAndAssemble(recording: samples)
             } else if usedNativeStream,
-                      let streamed = await self.finishNativeStreamOnQueue(sessionID: sessionID, samples: samples, job: job,
-                                                                          modelId: activeId),
+                      let streamed = await self.finishNativeStreamOnQueue(sessionID: sessionID, samples: samples, job: job),
                       !streamed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 text = streamed
                 kbLog("voice: stream финал \(streamed.count) симв.")
@@ -665,6 +679,9 @@ final class VoiceController {
         case .idle:
             SystemVolume.restore()
             VoiceIndicator.shared.hide()
+            if preloadWhenIdle {
+                DispatchQueue.main.async { [weak self] in self?.resumeDeferredPreload() }
+            }
             // Выгрузка после диктовки ловится ЗДЕСЬ, а не только в конце доставки текста (ревью
             // 24.09): у записи много выходов без расшифровки — слишком короткое нажатие, тишина,
             // Escape, смерть устройства, прерванный старт, брошенная сторожем расшифровка. Модель
@@ -836,26 +853,41 @@ final class VoiceController {
 
     private var modelIdleRelease: DispatchWorkItem?
 
-    private func loadModelIfNeeded(_ targetId: String? = nil) {
-        let modelId = targetId ?? effectiveModelId()
+    private static func resolvePackage(_ requestedID: String) -> (identity: ModelPackage, model: ModelDownloader.Model?) {
+        let directory = modelsDir
+        let model = ModelDownloader.runtimeModel(for: requestedID, in: directory)
+        let path = model.map { $0.installedURL(in: directory)?.path ?? "" } ?? modelPath(requestedID)
+        let attributes = path.isEmpty ? nil : try? FileManager.default.attributesOfItem(atPath: path)
+        let number = (attributes?[.systemFileNumber] as? NSNumber)?.uint64Value
+        return (ModelPackage(id: model?.id ?? requestedID, path: path, fileNumber: number), model)
+    }
+
+    private func loadModelIfNeeded(_ requestedID: String) {
         DispatchQueue.main.async { self.modelIdleRelease?.cancel(); self.modelIdleRelease = nil }
-        if engine == nil || loadedModelId != modelId {
-            engine = nil
-            loadedStateLock.withLock { readyModel = nil }
-            streamOwner = nil
-            loadedModelId = ""
-            let t0 = ProcessInfo.processInfo.systemUptime
-            let path = Self.modelPath(modelId)
-            let loaded = TranscribeBridge(modelPath: path, model: ModelDownloader.model(id: modelId))
-            engine = loaded
-            loadedStateLock.withLock { readyModel = loaded.map { (modelId, $0.supportsStreaming) } }
-            if loaded == nil {
-                kbLog("voice: модель \(modelId) не загрузилась (\(path))")
-            } else {
-                loadedModelId = modelId
-                kbLog("voice: модель \(modelId) загружена за \(Int((ProcessInfo.processInfo.systemUptime - t0) * 1000))мс")
+        var package = Self.resolvePackage(requestedID)
+        guard engine == nil || loadedStateLock.withLock({ readyModel?.package != package.identity }) else { return }
+        unloadEngineOnQueue()
+        let t0 = ProcessInfo.processInfo.systemUptime
+        var loaded = TranscribeBridge(modelPath: package.identity.path, model: package.model)
+        if loaded == nil {
+            // An update can finish between resolving the old directory and opening its graphs.
+            let replacement = Self.resolvePackage(requestedID)
+            if replacement.identity != package.identity {
+                package = replacement
+                loaded = TranscribeBridge(modelPath: package.identity.path, model: package.model)
             }
         }
+        guard let loaded else {
+            kbLog("voice: модель \(requestedID) не загрузилась (\(package.identity.path))")
+            return
+        }
+        engine = loaded
+        loadedStateLock.withLock { readyModel = (package.identity, loaded.supportsStreaming) }
+        kbLog("voice: модель \(package.identity.id) загружена за \(Int((ProcessInfo.processInfo.systemUptime - t0) * 1000))мс")
+    }
+
+    private func resumeDeferredPreload() {
+        if preloadWhenIdle { preload() }
     }
 
     private func scheduleModelRelease() {
@@ -920,7 +952,10 @@ final class VoiceController {
 
     /// Импорт закончился: вернуть модели обычный режим выгрузки по простою.
     func importFinished() {
-        DispatchQueue.main.async { [weak self] in self?.scheduleModelRelease() }
+        DispatchQueue.main.async { [weak self] in
+            self?.resumeDeferredPreload()
+            self?.scheduleModelRelease()
+        }
     }
 
     /// Синхронно освободить модель ПЕРЕД выходом из процесса (applicationWillTerminate).
@@ -941,7 +976,6 @@ final class VoiceController {
     private func unloadEngineOnQueue() {
         engine?.cancelStream()
         engine = nil
-        loadedModelId = ""
         loadedStateLock.withLock { readyModel = nil }
         streamOwner = nil
     }
@@ -966,7 +1000,8 @@ final class VoiceController {
         invalidateLiveSession()
         guard showDraft || settings.voicePauseChunking else { return }
 
-        if loadedStateLock.withLock({ readyModel?.id == modelId && readyModel?.supportsStreaming == false }) {
+        if let ready = loadedStateLock.withLock({ readyModel }), !ready.supportsStreaming,
+           ready.package == Self.resolvePackage(modelId).identity {
             startPhraseRecognition(sessionToken, modelId: modelId, language: language, showDraft: showDraft,
                                    replayCapture: false)
             return
@@ -1138,11 +1173,10 @@ final class VoiceController {
         }
     }
 
-    private func finishNativeStreamOnQueue(sessionID: Int, samples: [Float], job: VoiceRecognitionJob,
-                                           modelId: String) async -> String? {
+    private func finishNativeStreamOnQueue(sessionID: Int, samples: [Float], job: VoiceRecognitionJob) async -> String? {
         await withCheckedContinuation { continuation in
             job.enqueue(on: transcribeQueue) { [weak self] in
-                guard let self, self.streamOwner == sessionID, self.loadedModelId == modelId, let bridge = self.engine else {
+                guard let self, self.streamOwner == sessionID, let bridge = self.engine else {
                     return continuation.resume(returning: nil)
                 }
                 defer { self.resetStreamOnQueue() }
@@ -1157,7 +1191,10 @@ final class VoiceController {
     }
 
     private func resetStreamOnQueue() {
-        if streamOwner != nil { engine?.cancelStream() }
+        if streamOwner != nil {
+            engine?.cancelStream()
+            DispatchQueue.main.async { [weak self] in self?.resumeDeferredPreload() }
+        }
         streamOwner = nil
         streamSampleCount = 0
     }

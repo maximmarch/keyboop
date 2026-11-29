@@ -66,6 +66,8 @@ for resource in AppIcon.icns models-catalog.json gigaam-onnx-catalog.json trigra
     Licenses/CreativeCommons/CC-BY-2.0-FR.html; do
   require "$resources/$resource"
 done
+stream_weights="$(find "$resources/gigaam-stream" \( -name 'prebuilt-*' -o -name '*.onnx' -o -name '*.mlpackage' -o -name '*.mlmodelc' -o -name '*.safetensors' \) -print -quit)"
+[[ -z "$stream_weights" ]] || fail "streaming model weights belong in Application Support: $stream_weights"
 if [[ -f "$resources/Licenses/llama.cpp/LICENSE" ]]; then
   require "$resources/Licenses/llama.cpp/LICENSE"
 else

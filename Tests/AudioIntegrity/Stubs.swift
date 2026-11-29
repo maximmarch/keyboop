@@ -38,9 +38,8 @@ final class VoiceController {
     }
 }
 final class ModelDownloader {
-    struct Model { let name: String }
     static let shared = ModelDownloader()
-    static func model(id: String) -> Model? { id == "multilingual" ? Model(name: "GigaAM Multilingual v2") : nil }
+    static func displayName(for id: String) -> String? { id == "multilingual" ? "GigaAM Multilingual v2" : nil }
     func isInstalled(_ id: String) -> Bool { !VoiceController.shared.unavailableModels.contains(id) }
 }
 enum AudioDevices {

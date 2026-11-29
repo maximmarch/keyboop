@@ -3859,8 +3859,7 @@ final class DetailVC: NSViewController {
         for r in Changelog.releases {
             // Пометка канала прямо в заголовке: человек читает «включите Ставить бета-версии» и
             // должен видеть, что перед ним и есть та самая бета (задача 189).
-            let mark = r.beta ? (isRu ? "-бета" : " beta") : ""
-            s.append(NSAttributedString(string: "v\(r.version)\(mark)\n", attributes: hdr))
+            s.append(NSAttributedString(string: r.heading(inRussian: isRu) + "\n", attributes: hdr))
             for item in (isRu ? r.ru : r.en) {
                 s.append(NSAttributedString(string: "  •  \(item)\n", attributes: body))
             }
@@ -3938,17 +3937,15 @@ final class DetailVC: NSViewController {
         // Раздел собран по ТЕКУЩЕМУ состоянию диска → запоминаем сигнатуру, чтобы ближайший
         // revalidateVoiceIfShown (активация окна) не делал лишнюю пересборку впустую.
         lastModelsSignature = modelsSignature()
-        // Единый список локальных ASR-моделей с поддержкой русского языка.
-        // Индексы берём от ПОЛНОГО каталога: по ним работают кнопки строк (tag → unifiedCatalog).
+        // Кнопки ссылаются на строки пользовательского каталога, включая свёрнутую часть списка.
         unifiedCatalog = unifiedModels()
-        let recommendedSet = Set(ModelDownloader.recommendedOrder)
         let indexed = Array(unifiedCatalog.enumerated())
-        let recommended = indexed.filter { recommendedSet.contains($0.element.id) }
-        let others = indexed.filter { !recommendedSet.contains($0.element.id) }
+        let recommended = indexed.filter { $0.element.row.recommended }
+        let others = indexed.filter { !$0.element.row.recommended }
         // Спойлер раскрыт сам, если «спрятанная» модель активна или уже скачана — иначе человек
         // не нашёл бы то, чем прямо сейчас пользуется.
         if voiceOthersExpanded == nil {
-            voiceOthersExpanded = others.contains { isActiveModel($0.element) || $0.element.isInstalled() }
+            voiceOthersExpanded = others.contains { isActiveModel($0.element) || $0.element.row.installed != nil }
         }
         var views: [NSView] = []
         if !recommended.isEmpty {
@@ -4169,6 +4166,7 @@ final class DetailVC: NSViewController {
     /// nil — ещё не решали (решим по факту: активна/скачана ли «спрятанная» модель).
     private var voiceOthersExpanded: Bool?
     private var downloadingModelId: String?      // какая модель качается сейчас (одна за раз)
+    private var downloadRequest: UUID?
     private var downloadProgress = 0.0
     // Сторож застревания загрузки (репорт 23.07.2026: HF-CDN из RU бывает капризным).
     private var dlLastChangeAt = Date()
@@ -4179,15 +4177,19 @@ final class DetailVC: NSViewController {
 
     /// Одна запись каталога моделей распознавания речи.
     struct UnifiedModel {
-        let model: ModelDownloader.Model
-        var id: String { model.id }
-        var display: String { model.name }
-        var includesPreparedModel: Bool {
-            model.preparedStream != nil && GigaAMStreamInstaller.bundledPackage(coreML: model.usesCoreML) != nil
+        let row: ModelDownloader.CatalogRow
+        var id: String { row.id }
+        var display: String { row.name }
+        var model: ModelDownloader.Model { row.model }
+        var isFamily: Bool { row.id != row.target.id }
+        var size: String? {
+            row.sizeBytes.map { L10n.size(ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)) }
         }
-        var size: String {
-            guard model.preparedStream != nil else { return L10n.size(model.formattedSize) }
-            return L10n.t(includesPreparedModel ? "voice.bundledStream" : "voice.localExport")
+
+        func transferStatus(_ progress: Double, active: Bool) -> String {
+            let action = L10n.t(row.needsUpdate ? "voice.updatingModel" : "voice.installingModel")
+            let detail = row.target.preparedStream == nil ? "\(action) \(Int(progress * 100))%" : action
+            return active ? "\(L10n.t("voice.active")) · \(detail)" : detail
         }
 
         var note: String {
@@ -4212,22 +4214,19 @@ final class DetailVC: NSViewController {
         /// Развёрнутое описание под кнопкой «i»: параметры, качество RU, скорость и память (`model.memNote`).
         var help: String {
             var lines: [String] = []
-            var meta: [String] = [model.family]
+            var meta: [String] = isFamily ? [] : [model.family]
             if let p = model.parameters, !p.isEmpty { meta.append(p) }
-            if !model.quant.isEmpty { meta.append(model.quant) }
-            meta.append(size)
-            lines.append(meta.joined(separator: " · "))
-            if !model.englishDescription.isEmpty {
+            if !isFamily && !model.quant.isEmpty { meta.append(model.quant) }
+            if let size { meta.append(size) }
+            if !meta.isEmpty { lines.append(meta.joined(separator: " · ")) }
+            if isFamily {
+                if row.needsUpdate { lines.append(L10n.t("voice.updateModelHelp")) }
+                if row.target.isGigaAMStream { lines.append(L10n.t("voice.gigaamStreamingHelp")) }
+                if row.target.preparedStream != nil && (row.installed == nil || row.needsUpdate) {
+                    lines.append(L10n.t("voice.modelSetupHelp"))
+                }
+            } else if !model.englishDescription.isEmpty {
                 lines.append(model.englishDescription)
-            }
-            if model.isGigaAMStream {
-                lines.append(L10n.t("voice.gigaamStreamingHelp"))
-            }
-            if model.preparedStream != nil {
-                lines.append(L10n.t(includesPreparedModel ? "voice.bundledStreamHelp" : "voice.prepareStreamHelp"))
-            }
-            if model.hasModelDirectory {
-                lines.append(L10n.t(model.usesCoreML ? "voice.gigaamCoreMLHelp" : "voice.gigaamONNXHelp"))
             }
             var bench: [String] = []
             if let wer = model.ruErrorPercent {
@@ -4246,15 +4245,11 @@ final class DetailVC: NSViewController {
             lines.append(L10n.t("model.memNote"))
             return lines.joined(separator: "\n\n")
         }
-
-        func isInstalled() -> Bool {
-            ModelDownloader.shared.isInstalled(id)
-        }
     }
 
     /// Полный каталог ASR-моделей с поддержкой русского языка.
     private func unifiedModels() -> [UnifiedModel] {
-        ModelDownloader.catalog.map { UnifiedModel(model: $0) }
+        ModelDownloader.catalogRows(selectedID: settings.voiceModel).map { UnifiedModel(row: $0) }
     }
 
     private func catalogRefreshRow() -> NSView {
@@ -4263,7 +4258,7 @@ final class DetailVC: NSViewController {
         btn.setContentHuggingPriority(.required, for: .horizontal)
         catalogRefreshButton = btn
 
-        let count = L10n.t("voice.catalogCount", ModelDownloader.catalog.count)
+        let count = L10n.t("voice.catalogCount", unifiedCatalog.count)
         let label = wrappingText(count, size: 11, color: .secondaryLabelColor)
         catalogRefreshLabel = label
 
@@ -4278,8 +4273,8 @@ final class DetailVC: NSViewController {
         ModelDownloader.shared.refreshCatalog { [weak self] result in
             guard let self else { return }
             switch result {
-            case .success(let count):
-                self.catalogRefreshLabel?.stringValue = String(format: L10n.t("voice.refreshDone"), count)
+            case .success:
+                self.catalogRefreshLabel?.stringValue = L10n.t("voice.refreshDone", self.unifiedModels().count)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                     self?.reshow()
                 }
@@ -4388,7 +4383,7 @@ final class DetailVC: NSViewController {
 
     /// Активна ли модель в `transcribe.cpp`.
     private func isActiveModel(_ m: UnifiedModel) -> Bool {
-        settings.voiceModel == m.id
+        ModelDownloader.canonicalModelID(for: settings.voiceModel) == m.id
     }
 
     /// Сделать модель активной и прогреть её в `VoiceController`.
@@ -4404,7 +4399,7 @@ final class DetailVC: NSViewController {
     /// Строка модели в едином списке: имя + (размер · статус) слева; справа — Скачать / Использовать
     /// + корзина-удаление (для любой установленной). Активная подсвечена coral, статус «используется».
     private func unifiedModelRow(_ m: UnifiedModel, index: Int) -> NSView {
-        let installed = m.isInstalled()
+        let installed = m.row.installed != nil
         // Подсветка «активная» (coral + «используется») — только если модель РЕАЛЬНО скачана. Иначе
         // дефолтный, но не скачанный Parakeet выглядел бы «активным» без файла на диске (путаница).
         let activeNow = isActiveModel(m) && installed
@@ -4416,9 +4411,11 @@ final class DetailVC: NSViewController {
         name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         name.toolTip = m.display
 
-        let metaText = "\(m.size)  ·  " + (installed ? (activeNow ? L10n.t("voice.active") : L10n.t("voice.installed")) : m.note)
-        let preparing = downloadingModelId == m.id && m.model.preparedStream != nil
-        let status = NSTextField(labelWithString: preparing ? L10n.t("voice.preparingStream") : metaText)
+        let detail = installed ? L10n.t(activeNow ? "voice.active" : "voice.installed") : m.note
+        let transferring = downloadingModelId == m.id
+        let metaText = [m.size, detail].compactMap { $0 }.joined(separator: "  ·  ")
+        let status = NSTextField(labelWithString: transferring
+            ? m.transferStatus(downloadProgress, active: activeNow) : metaText)
         status.font = .systemFont(ofSize: 11)
         status.textColor = activeNow ? DS.coral.withAlphaComponent(0.85) : .secondaryLabelColor
         status.lineBreakMode = .byTruncatingTail
@@ -4429,21 +4426,23 @@ final class DetailVC: NSViewController {
         nameCol.alignment = .leading; nameCol.spacing = 1
 
         var right: [NSView] = []
-        if !installed {
-            let installTitle = m.includesPreparedModel ? "voice.installStream" : (m.model.preparedStream == nil ? "voice.download" : "voice.prepareStream")
-            let dl = NSButton(title: L10n.t(installTitle),
-                              target: self, action: #selector(downloadModelAction(_:)))
+        if !installed || m.row.needsUpdate || transferring {
+            let title = L10n.t(m.row.needsUpdate ? "voice.updateModel" : "voice.download")
+            let dl = NSButton(title: title, target: self, action: #selector(downloadModelAction(_:)))
             dl.bezelStyle = .rounded; dl.controlSize = .regular; dl.tag = index
             dl.setContentCompressionResistancePriority(.required, for: .horizontal)
-            if preparing {
+            if transferring && m.isFamily {
                 dl.title = L10n.t("common.cancel")
-                dl.action = #selector(cancelStreamPreparation(_:))
-            } else if downloadingModelId == m.id {
+                dl.action = #selector(cancelModelTransfer(_:))
+            } else if transferring {
                 dl.isEnabled = false; dl.title = "\(Int(downloadProgress * 100))%"
+            } else {
+                dl.isEnabled = downloadingModelId == nil
             }
             voiceModelButton[m.id] = dl
-            right = [dl]
-        } else {
+            right.append(dl)
+        }
+        if installed {
             if !activeNow {
                 let use = NSButton(title: L10n.t("voice.use"), target: self, action: #selector(activateModelAction(_:)))
                 use.bezelStyle = .rounded; use.controlSize = .regular; use.tag = index
@@ -4456,6 +4455,7 @@ final class DetailVC: NSViewController {
             del.image = NSImage(systemSymbolName: "trash", accessibilityDescription: L10n.t("voice.delete"))
             del.imagePosition = .imageOnly
             del.toolTip = L10n.t("voice.delete")
+            del.isEnabled = !transferring
             del.setContentCompressionResistancePriority(.required, for: .horizontal)
             del.setContentHuggingPriority(.required, for: .horizontal)
             right.append(del)
@@ -6155,79 +6155,84 @@ final class DetailVC: NSViewController {
     }
 
     @objc private func activateModelAction(_ s: NSButton) {
-        guard s.tag < unifiedCatalog.count else { return }
+        guard unifiedCatalog.indices.contains(s.tag) else { return }
         activateModel(unifiedCatalog[s.tag])
     }
 
     @objc private func downloadModelAction(_ s: NSButton) {
-        guard s.tag < unifiedCatalog.count else { return }
+        guard unifiedCatalog.indices.contains(s.tag) else { return }
         let m = unifiedCatalog[s.tag]
         guard downloadingModelId == nil else { return }   // одна загрузка за раз
-        downloadingModelId = m.id; downloadProgress = 0
-        if m.model.preparedStream != nil {
-            s.title = L10n.t("common.cancel")
-            s.action = #selector(cancelStreamPreparation(_:))
-            voiceModelStatus[m.id]?.stringValue = L10n.t("voice.preparingStream")
-        } else {
-            s.isEnabled = false; s.title = "0%"
-        }
+        let request = UUID()
+        downloadRequest = request
+        downloadingModelId = m.id
+        downloadProgress = 0
+        let updating = m.row.installed != nil
+        // The active installation stays available while the replacement is prepared.
+        DispatchQueue.main.async { [weak self] in self?.reshow() }
         dlLastChangeAt = Date(); dlLoggedDecile = -1
         dlStallTimer?.invalidate()
         dlStallTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
-            guard let self, let id = self.downloadingModelId, m.model.preparedStream == nil else { return }
+            guard let self, self.downloadRequest == request, let id = self.downloadingModelId,
+                  m.row.target.preparedStream == nil else { return }
             let quiet = Date().timeIntervalSince(self.dlLastChangeAt)
             guard quiet > 45 else { return }
             let pct = Int(self.downloadProgress * 100)
-            self.voiceModelStatus[id]?.stringValue = L10n.t("voice.dlStalledShort")
+            let stalled = L10n.t("voice.dlStalledShort")
+            self.voiceModelStatus[id]?.stringValue = updating && self.isActiveModel(m)
+                ? "\(L10n.t("voice.active")) · \(stalled)" : stalled
             self.voiceModelStatus[id]?.toolTip = String(format: L10n.t("voice.dlStalledTip"), pct)
             kbLog("модель \(id): скачивание застряло на \(pct)% (без прогресса \(Int(quiet))с) — вероятно, сеть до Hugging Face")
         }
-        // ⚠️ Кнопку берём ИЗ СЛОВАРЯ, а не по захваченной ссылке (репорт #39 на 0.2.70: «проценты
-        // под моделью растут, а справа стоят на месте; переключишь раздел и вернёшься — актуальные»).
-        // Раньше здесь висел `[weak s]` на конкретную кнопку: при любой перестройке раздела кнопка
-        // пересоздаётся, слабая ссылка обнуляется, и правая часть замирает навсегда. Метка слева
-        // жила в словаре по id и потому продолжала обновляться — отсюда и расхождение цифр.
+        // После пересборки окна прогресс должен обновить новые представления этой строки.
         let onProgress: (Double) -> Void = { [weak self] p in
-            guard let self else { return }
+            guard let self, self.downloadRequest == request, self.downloadingModelId == m.id else { return }
             if p != self.downloadProgress { self.dlLastChangeAt = Date() }
-            let dec = Int(p * 10)
-            if dec > self.dlLoggedDecile {   // журналим каждые ~10% — репорты «зависло» станут диагностируемыми
-                self.dlLoggedDecile = dec
-                kbLog("модель \(m.id): скачано \(Int(p * 100))%")
-            }
             self.downloadProgress = p
-            self.voiceModelStatus[m.id]?.stringValue = m.model.preparedStream == nil
-                ? "\(Int(p * 100)) %" : "\(L10n.t("voice.preparingStream")) \(Int(p * 100))%"
+            let percent = Int(p * 100)
+            if percent / 10 > self.dlLoggedDecile {
+                self.dlLoggedDecile = percent / 10
+                kbLog("модель \(m.id): прогресс \(percent)%")
+            }
+            self.voiceModelStatus[m.id]?.stringValue = m.transferStatus(p, active: updating && self.isActiveModel(m))
             self.voiceModelStatus[m.id]?.toolTip = nil
-            if m.model.preparedStream == nil { self.voiceModelButton[m.id]?.title = "\(Int(p * 100))%" }
+            if !m.isFamily { self.voiceModelButton[m.id]?.title = "\(percent)%" }
         }
         let onDone: (Bool) -> Void = { [weak self] ok in
-            self?.dlStallTimer?.invalidate(); self?.dlStallTimer = nil
-            self?.downloadingModelId = nil
-            if ok { self?.activateModel(m) }   // скачал → сразу активна (reshow внутри)
-            else { self?.reshow() }
+            guard let self, self.downloadRequest == request, self.downloadingModelId == m.id else { return }
+            self.dlStallTimer?.invalidate()
+            self.dlStallTimer = nil
+            self.downloadingModelId = nil
+            // The downloader can deliver a diagnostic after the completion callback.
+            if ok { self.downloadRequest = nil }
+            if ok && (!updating || self.isActiveModel(m)) {
+                self.activateModel(m)
+            } else {
+                self.reshow()
+            }
         }
         ModelDownloader.shared.download(m.id, progress: onProgress, onFailure: { [weak self] reason in
-            guard m.model.preparedStream != nil, let window = self?.view.window else { return }
+            guard let self, self.downloadRequest == request, m.isFamily, let window = self.view.window else { return }
             let alert = NSAlert()
-            alert.messageText = L10n.t("voice.streamInstallFailed")
+            alert.messageText = L10n.t(updating ? "voice.modelUpdateFailed" : "voice.modelInstallFailed")
             alert.informativeText = reason
             alert.beginSheetModal(for: window)
         }, done: onDone)
     }
 
-    @objc private func cancelStreamPreparation(_ sender: NSButton) {
+    @objc private func cancelModelTransfer(_ sender: NSButton) {
         guard unifiedCatalog.indices.contains(sender.tag),
               unifiedCatalog[sender.tag].id == downloadingModelId else { return }
-        ModelDownloader.shared.cancel()
+        guard ModelDownloader.shared.cancel(unifiedCatalog[sender.tag].id) else { return }
+        downloadRequest = nil
+        downloadingModelId = nil
         dlStallTimer?.invalidate()
         dlStallTimer = nil
-        downloadingModelId = nil
-        reshow()
+        DispatchQueue.main.async { [weak self] in self?.reshow() }
     }
 
     @objc private func deleteModelAction(_ s: NSButton) {
-        guard s.tag < unifiedCatalog.count else { return }
+        guard unifiedCatalog.indices.contains(s.tag) else { return }
         let m = unifiedCatalog[s.tag]
         guard downloadingModelId != m.id else { return }   // не удаляем то, что качается
         let a = NSAlert()
@@ -6245,11 +6250,11 @@ final class DetailVC: NSViewController {
         // в фоне; кнопку гасим (без двойных кликов), а по завершении на main обновляем список.
         s.isEnabled = false
         s.toolTip = L10n.t("voice.deleting")
-        let finish: (Bool) -> Void = { [weak self] _ in
-            guard let self = self else { return }
+        let finish: (Bool) -> Void = { [weak self] ok in
+            guard let self else { return }
             // Удалили активную → переключиться на другую установленную, если есть (иначе диктовка
             // честно попросит скачать модель при следующем использовании — onNeedModel).
-            if wasActive, let fallback = self.unifiedModels().first(where: { $0.id != m.id && $0.isInstalled() }) {
+            if ok, wasActive, self.isActiveModel(m), let fallback = self.unifiedModels().first(where: { $0.id != m.id && $0.row.installed != nil }) {
                 self.activateModel(fallback)   // reshow внутри
             } else {
                 self.reshow()

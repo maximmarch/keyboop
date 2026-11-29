@@ -787,7 +787,7 @@ final class CallRecorder {
 
     private static func missingModelName(_ recognition: AudioRecognitionConfiguration?) -> String? {
         guard let modelID = recognition?.modelID, !ModelDownloader.shared.isInstalled(modelID) else { return nil }
-        return ModelDownloader.model(id: modelID)?.name ?? modelID
+        return ModelDownloader.displayName(for: modelID) ?? modelID
     }
 
     private static func offerRecovery(_ dir: URL, remaining: Double? = nil, damagedSegments: Bool = false,

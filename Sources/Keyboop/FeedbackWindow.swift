@@ -421,6 +421,9 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
         // Список ВКЛЮЧЁННЫХ раскладок: прямая улика для «переключает только в одну сторону»
         // (баг с поиском латиницы по языковому тегу). Только названия, ничего пользовательского.
         let layouts = LayoutManager.enabledLayoutNamesForDiagnostics().joined(separator: ", ")
+        let voiceModel = s.voiceModel
+        let voicePackage = ModelDownloader.runtimeModel(for: voiceModel)?.id
+            ?? (ModelDownloader.shared.isInstalled(voiceModel) ? voiceModel : "—")
         var out = """
         Keyboop \(ver) [\(stamp)] · интерфейс \(L10n.current == .ru ? "ru" : "en") · работает \(AppHealth.uptimeDescription)
         macOS \(ProcessInfo.processInfo.operatingSystemVersionString) · \(model) · \(arch)
@@ -429,7 +432,7 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
         secure input держатель (ИМЯ НЕНАДЁЖНО, поле застревает на первом за сессию): \(AppHealth.secureInputHolder ?? "—")
         запущено из: \(Permissions.launchLocationForDiagnostics())
         раскладки: \(layouts.isEmpty ? "—" : layouts)
-        движок: transcribe.cpp · модель=\(s.voiceModel) (установлена=\(ModelDownloader.shared.isInstalled(s.voiceModel))) · выгрузка после диктовки=\(s.voiceUnloadAfterDictation)
+        распознавание: модель=\(ModelDownloader.displayName(for: voiceModel) ?? voiceModel) · установленный пакет=\(voicePackage) · выгрузка после диктовки=\(s.voiceUnloadAfterDictation)
         голос-обработка: fillers=\(s.voiceRemoveFillers) · stutters=\(s.voiceCollapseStutters) · pauseChunking=\(s.voicePauseChunking) · aiPost=\(s.voicePostProcessEnabled) (\(s.voicePostProcessProvider))
         микрофон: \(micName)
         авто-переключение=\(s.autoEnabled) · live-fix=\(s.liveFixEnabled) · predict=\(s.predictLayoutEnabled) · триггеры: space=\(s.triggerSpace) enter=\(s.triggerEnter) tab=\(s.triggerTab)

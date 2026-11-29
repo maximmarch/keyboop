@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Darwin
 
 /// Загрузка, верификация и каталог локальных ASR-моделей с поддержкой русского языка.
 /// Сеть используется ТОЛЬКО по явному действию пользователя (скачать модель или обновить каталог).
@@ -117,15 +118,18 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
             try receipt.write(to: root.appendingPathComponent("stream-install.json"), options: .atomic)
         }
 
-        func isComplete(in root: URL) -> Bool {
+        func installedSize(in root: URL) -> Int64? {
             guard let size = safeSize(of: "stream-install.json", in: root), size < 16_384,
                   let data = try? Data(contentsOf: root.appendingPathComponent("stream-install.json")),
                   let receipt = try? JSONDecoder().decode(Receipt.self, from: data), receipt.version == 1,
-                  receipt.sizes.count == requiredPaths.count else { return false }
-            return requiredPaths.allSatisfy { path in
-                guard let expected = receipt.sizes[path], expected > 0 else { return false }
-                return safeSize(of: path, in: root) == expected
+                  receipt.sizes.count == requiredPaths.count else { return nil }
+            var total: Int64 = 0
+            for path in requiredPaths {
+                guard let expected = receipt.sizes[path], expected > 0, expected <= Int64.max - total,
+                      safeSize(of: path, in: root) == expected else { return nil }
+                total += expected
             }
+            return total
         }
 
         func paths(in root: URL) -> StreamingPaths {
@@ -234,7 +238,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         func installedURL(in directory: URL) -> URL? {
             if hasModelDirectory {
                 guard let root = ModelDownloader.modelURL(filename, in: directory) else { return nil }
-                if let preparedStream { return preparedStream.isComplete(in: root) ? root : nil }
+                if let preparedStream { return preparedStream.installedSize(in: root) != nil ? root : nil }
                 let complete = artifacts.allSatisfy { artifact in
                     let file = root.appendingPathComponent(artifact.installPath)
                     return file.resolvingSymlinksInPath().path == file.standardizedFileURL.path
@@ -245,6 +249,37 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
             if let file = ModelDownloader.modelURL(filename, in: directory),
                ModelDownloader.modelFileSize(file) == sizeBytes { return file }
             return ModelDownloader.legacyModelURL(for: id, in: directory, ggufSize: sizeBytes)
+        }
+
+        private var packageEntries: Set<String> {
+            var names = Set(artifacts.map { String($0.installPath.split(separator: "/")[0]) })
+            if preparedStream != nil {
+                names = ["frontend.onnx", "decoder.onnx", "joint.onnx", "tokenizer.model", "stream-install.json",
+                         usesCoreML ? "encoder.mlpackage" : "encoder.onnx"]
+            }
+            if usesCoreML { names.insert("encoder.mlmodelc") }
+            return names
+        }
+
+        /// A partial export can still occupy gigabytes. Its known filenames identify
+        /// model data even if a previous transfer never completed.
+        fileprivate func storedDirectory(in directory: URL) -> URL? {
+            guard hasModelDirectory, let root = ModelDownloader.modelURL(filename, in: directory),
+                  let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { return nil }
+            return packageEntries.isDisjoint(with: names) ? nil : root
+        }
+
+        fileprivate func removeStoredPackage(in directory: URL) throws {
+            guard let root = storedDirectory(in: directory) else { return }
+            let fm = FileManager.default
+            let entries = packageEntries
+            for name in try fm.contentsOfDirectory(atPath: root.path) where entries.contains(name) {
+                try fm.removeItem(at: root.appendingPathComponent(name))
+            }
+            // rmdir atomically removes only empty directories. Preserve any unrelated file.
+            if rmdir(root.path) != 0, errno != ENOTEMPTY && errno != ENOENT {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
         }
     }
 
@@ -517,8 +552,92 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         ),
     ]
 
+    /// Preferences and UI use family IDs. Downloads and inference use the exact export.
+    private enum GigaAMFamily: String, CaseIterable {
+        case v4 = "gigaam-v4"
+        case multilingual = "gigaam-multilingual-v2"
+
+        var title: String { self == .v4 ? "GigaAM v4" : "GigaAM Multilingual v2" }
+
+        var packageIDs: [String] {
+            let root = rawValue + "-e2e-rnnt"
+            return [root + "-stream-640ms-coreml", root + "-stream-640ms", root + "-coreml", root]
+        }
+
+        var packages: [Model] {
+            // Only the built-in packages have a trusted shape and are eligible for replacement.
+            packageIDs.compactMap { id in bundledGigaAM.first { $0.id == id } }
+        }
+
+        func row(selectedID: String, in directory: URL) -> CatalogRow? {
+            let packages = self.packages
+            guard let preferred = packages.first else { return nil }
+            let installed = packages.filter { $0.installedURL(in: directory) != nil }
+            let current = installed.first { $0.id == selectedID } ?? installed.first
+            let target = installed.first(where: \.isGigaAMStream) ??
+                (preferred.isGigaAMStream ? preferred : current ?? preferred)
+            let needsUpdate = current != nil && (current?.id != target.id ||
+                packages.contains { $0.id != target.id && $0.storedDirectory(in: directory) != nil })
+            return CatalogRow(id: rawValue, name: title, installed: current, target: target,
+                              needsUpdate: needsUpdate, recommended: true, directory: directory)
+        }
+    }
+
+    struct CatalogRow {
+        let id: String
+        let name: String
+        let installed: Model?
+        let target: Model
+        let needsUpdate: Bool
+        let recommended: Bool
+        fileprivate let directory: URL
+
+        var model: Model { installed ?? target }
+        var sizeBytes: Int64? {
+            if let installed, let kind = installed.preparedStream,
+               let root = ModelDownloader.modelURL(installed.filename, in: directory) {
+                return kind.installedSize(in: root)
+            }
+            return model.sizeBytes > 0 ? model.sizeBytes : nil
+        }
+    }
+
+    static func canonicalModelID(for id: String) -> String {
+        GigaAMFamily.allCases.first { $0.packageIDs.contains(id) }?.rawValue ?? id
+    }
+
+    static func displayName(for id: String) -> String? {
+        GigaAMFamily(rawValue: canonicalModelID(for: id))?.title ?? model(id: id)?.name
+    }
+
+    static func catalogRows(selectedID: String, in directory: URL = VoiceController.modelsDir) -> [CatalogRow] {
+        var seen = Set<String>()
+        return catalog.compactMap { package in
+            let id = canonicalModelID(for: package.id)
+            guard seen.insert(id).inserted else { return nil }
+            if let family = GigaAMFamily(rawValue: id) { return family.row(selectedID: selectedID, in: directory) }
+            return CatalogRow(id: id, name: package.name,
+                              installed: package.installedURL(in: directory) == nil ? nil : package,
+                              target: package, needsUpdate: false, recommended: recommendedOrder.contains(id),
+                              directory: directory)
+        }
+    }
+
+    static func runtimeModel(for id: String, in directory: URL = VoiceController.modelsDir) -> Model? {
+        if let family = GigaAMFamily(rawValue: canonicalModelID(for: id)) {
+            let packages = family.packages
+            if let exact = packages.first(where: { $0.id == id }), exact.installedURL(in: directory) != nil {
+                return exact
+            }
+            return packages.first { $0.installedURL(in: directory) != nil }
+        }
+        guard let package = model(id: id), package.installedURL(in: directory) != nil else { return nil }
+        return package
+    }
+
     static func model(id: String) -> Model? {
-        catalog.first(where: { $0.id == id })
+        if let family = GigaAMFamily(rawValue: id) { return runtimeModel(for: id) ?? family.packages.first }
+        return catalog.first(where: { $0.id == id })
     }
 
     private static func validComponent(_ value: String) -> Bool {
@@ -603,6 +722,9 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
 
     static func resolvedModelPath(for id: String) -> String {
         let directory = VoiceController.modelsDir
+        if GigaAMFamily(rawValue: canonicalModelID(for: id)) != nil {
+            return runtimeModel(for: id, in: directory)?.installedURL(in: directory)?.path ?? ""
+        }
         if let entry = model(id: id) {
             return entry.installedURL(in: directory)?.path ?? ""
         }
@@ -613,7 +735,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
 
     static func firstInstalledModelId() -> String? {
         let directory = VoiceController.modelsDir
-        return catalog.first(where: { $0.installedURL(in: directory) != nil })?.id
+        return catalogRows(selectedID: "", in: directory).first(where: { $0.installed != nil })?.id
             ?? legacyWhisperIDs.first { !resolvedModelPath(for: $0).isEmpty }
     }
 
@@ -624,7 +746,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
     /// v4's bilingual encoder does not expose a language vector. Multilingual v2 does.
     static func languageChoices(for id: String) -> [String] {
         guard let model = model(id: id) else { return ["auto", "ru", "en"] }
-        if model.languages.count == 1 || (model.hasModelDirectory && !id.hasPrefix("gigaam-multilingual-")) {
+        if model.languages.count == 1 || (model.hasModelDirectory && !model.supportsRussianEnglishHint) {
             return ["auto"]
         }
         let choices = model.supportsRussianEnglishHint ? ["auto", VoiceRecognitionLanguage.russianEnglish] : ["auto"]
@@ -693,6 +815,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
     // MARK: - Model Downloading
 
     private final class Transfer {
+        let requestedID: String
         let model: Model
         let staging: URL
         let artifacts: [Artifact]
@@ -705,9 +828,11 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         var progress = 0.0
         var candidates: [URL]
         var task: URLSessionDownloadTask?
+        var lastError: Error?
 
-        init(model: Model, staging: URL, onProgress: @escaping (Double) -> Void,
+        init(id: String, model: Model, staging: URL, onProgress: @escaping (Double) -> Void,
              onFailure: ((String) -> Void)?, onDone: @escaping (Bool) -> Void) {
+            self.requestedID = id
             self.model = model
             self.staging = staging
             self.artifacts = model.artifacts
@@ -722,7 +847,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
     private var session: URLSession!
     private let transferLock = NSLock()
     private var transfer: Transfer?
-    var downloadingName: String? { transferLock.withLock { transfer?.model.id } }
+    var downloadingName: String? { transferLock.withLock { transfer?.requestedID } }
 
     override init() {
         super.init()
@@ -734,7 +859,10 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
 
     func download(_ id: String, progress: @escaping (Double) -> Void, onFailure: ((String) -> Void)? = nil,
                   done: @escaping (Bool) -> Void) {
-        guard let model = Self.model(id: id) else {
+        let directory = VoiceController.modelsDir
+        let family = GigaAMFamily(rawValue: id)
+        let target = family?.row(selectedID: id, in: directory)?.target ?? Self.model(id: id)
+        guard let model = target else {
             kbLog("model download unknown id: \(id)")
             DispatchQueue.main.async { done(false) }
             return
@@ -750,12 +878,23 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
                 try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
             } catch {
                 kbLog("model download staging error \(id): \(error)")
-                DispatchQueue.main.async { done(false) }
+                DispatchQueue.main.async {
+                    done(false)
+                    onFailure?(error.localizedDescription)
+                }
                 return
             }
-            let next = Transfer(model: model, staging: staging, onProgress: progress, onFailure: onFailure, onDone: done)
+            let next = Transfer(id: id, model: model, staging: staging, onProgress: progress, onFailure: onFailure, onDone: done)
             transfer = next
-            if let installer = next.installer, let kind = model.preparedStream {
+            if family != nil, model.installedURL(in: directory) != nil {
+                // Older builds could install multiple exports. Reuse the complete stream.
+                DispatchQueue.global(qos: .userInitiated).async {
+                    self.transferLock.withLock {
+                        guard self.transfer === next else { return }
+                        self.finishFamilyInstallation(next)
+                    }
+                }
+            } else if let installer = next.installer, let kind = model.preparedStream {
                 installer.prepare(coreML: model.usesCoreML, in: staging, progress: { value in
                     self.transferLock.withLock {
                         guard self.transfer === next else { return }
@@ -784,7 +923,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
     private func startNextCandidate(_ current: Transfer) {
         guard !current.candidates.isEmpty else {
             kbLog("model download FAILED \(current.model.id): all sources exhausted")
-            finish(current, ok: false)
+            finish(current, ok: false, error: current.lastError ?? URLError(.resourceUnavailable))
             return
         }
         let url = current.candidates.removeFirst()
@@ -795,6 +934,8 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
 
     private func failOrFallback(_ current: Transfer, _ reason: String) {
         kbLog("model download error \(current.model.id): \(reason)")
+        current.lastError = NSError(domain: "Keyboop.ModelDownload", code: 1,
+                                    userInfo: [NSLocalizedDescriptionKey: reason])
         startNextCandidate(current)
     }
 
@@ -825,19 +966,44 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
                 try files.moveItem(at: source, to: dest)
             }
             kbLog("model downloaded+verified: \(current.model.id)")
-            finish(current, ok: true)
+            finishFamilyInstallation(current)
         } catch {
             kbLog("model install error \(current.model.id): \(error)")
             finish(current, ok: false, error: error)
         }
     }
 
-    func cancel() {
+    /// Commit the verified replacement first. A crash during cleanup leaves a usable
+    /// package and the same Update action can finish without repeating the transfer.
+    private func finishFamilyInstallation(_ current: Transfer) {
+        let directory = VoiceController.modelsDir
+        if let family = GigaAMFamily(rawValue: current.requestedID) {
+            guard current.model.installedURL(in: directory) != nil else {
+                finish(current, ok: false, error: CocoaError(.fileReadCorruptFile))
+                return
+            }
+            do {
+                for sibling in family.packages where sibling.id != current.model.id {
+                    try sibling.removeStoredPackage(in: directory)
+                }
+            } catch {
+                kbLog("model cleanup error \(family.rawValue): \(error)")
+                finish(current, ok: false, error: error)
+                return
+            }
+        }
+        finish(current, ok: true)
+    }
+
+    @discardableResult
+    func cancel(_ id: String? = nil) -> Bool {
         transferLock.withLock {
-            guard let current = transfer else { return }
+            guard let current = transfer else { return false }
+            if let id, Self.canonicalModelID(for: id) != Self.canonicalModelID(for: current.requestedID) { return false }
             current.task?.cancel()
             current.installer?.cancel()
             finish(current, ok: false, notify: false)
+            return true
         }
     }
 
@@ -870,21 +1036,33 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
     }
 
     func delete(_ id: String, completion: @escaping (Bool) -> Void) {
-        let uniquePaths = Set(Self.candidates(for: id).map(\.path))
-        guard !uniquePaths.isEmpty else {
-            DispatchQueue.main.async { completion(false) }
-            return
-        }
         DispatchQueue.global(qos: .userInitiated).async {
-            var ok = true
-            for path in uniquePaths where FileManager.default.fileExists(atPath: path) {
-                do {
-                    try FileManager.default.removeItem(atPath: path)
-                    kbLog("model deleted: \(URL(fileURLWithPath: path).lastPathComponent)")
-                } catch {
-                    ok = false
-                    kbLog("model delete error \(id): \(error)")
+            let ok = self.transferLock.withLock {
+                if let current = self.transfer, Self.canonicalModelID(for: id) == Self.canonicalModelID(for: current.requestedID) {
+                    return false
                 }
+                if let family = GigaAMFamily(rawValue: id) {
+                    do {
+                        for package in family.packages { try package.removeStoredPackage(in: VoiceController.modelsDir) }
+                        return true
+                    } catch {
+                        kbLog("model delete error \(id): \(error)")
+                        return false
+                    }
+                }
+                let paths = Self.candidates(for: id)
+                guard !paths.isEmpty else { return false }
+                var removed = true
+                for path in Set(paths.map(\.path)) where FileManager.default.fileExists(atPath: path) {
+                    do {
+                        try FileManager.default.removeItem(atPath: path)
+                        kbLog("model deleted: \(URL(fileURLWithPath: path).lastPathComponent)")
+                    } catch {
+                        removed = false
+                        kbLog("model delete error \(id): \(error)")
+                    }
+                }
+                return removed
             }
             DispatchQueue.main.async { completion(ok) }
         }
