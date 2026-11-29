@@ -35,7 +35,8 @@ jobs:
           for file in "${n}_stream_frontend.onnx" "${n}_e2e_decoder.onnx" "${n}_e2e_joint.onnx"; do
             download "$gpu" "$root/gpu" "$file"
           done
-          cp "$root/cpu/${n}_e2e_tokenizer.model" "$root/gpu/"
+          download "${gpu%/coreml-experimental/mil-fp16}" "$root/gpu" "${n}_e2e_tokenizer.model"
+          cmp "$root/cpu/${n}_e2e_tokenizer.model" "$root/gpu/${n}_e2e_tokenizer.model"
           xcrun coremlcompiler compile "$root/gpu/${n}_stream_step.mlpackage" "$root/gpu"
           wav="$root/ru_ru_0035.wav"
           curl -fLsS --retry 2 --max-time 60 https://huggingface.co/datasets/FluidInference/fleurs-full/resolve/5fefe5adc6ecf40ed0e96219a3421441593c44e9/ru_ru/ru_ru_0035.wav -o "$wav"
