@@ -52,3 +52,53 @@ jobs:
           assert len(words.intersection({"медитации","энергетические","сознания","чакры","йога","божеств"})) >= 4, text
           PY
           done
+      - name: Time native finalization and check Metal availability
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/stream"
+          library="$RUNNER_TEMP/Keyboop.app/Contents/Helpers/sage/libKeyboopGigaAM.dylib"
+          n=v4_rnnt_640ms
+          hf=https://huggingface.co/ai-babai/gigaam-v4-onnx/resolve/b383b237364db47ff2e0682cde51be5396c97b7b/rnnt
+          for file in v4_rnnt_encoder.int8.onnx v4_rnnt_advance.onnx v4_rnnt_e2e_tokenizer.model; do
+            curl -fLsS --retry 2 --max-time 300 "$hf/$file" -o "$root/$file"
+          done
+          device=$(xcrun swift -e 'import Metal; print(MTLCreateSystemDefaultDevice()?.name ?? "none")')
+          echo "Metal device: $device"
+          if [[ "$device" != none ]]; then
+            python3 Tests/GigaAMStreaming/run.py "$library" --models "$root/gpu" --encoder "$root/gpu/${n}_stream_step.mlmodelc" --wav "$root/ru_ru_0035.wav"
+          fi
+          python3 - "$root" "$library" <<'PY'
+          import sys, wave, time, statistics
+          from array import array
+          from pathlib import Path
+          import ctypes as c
+          sys.path.insert(0, 'Tests/GigaAMStreaming')
+          from run import Stream
+          root, library=map(Path, sys.argv[1:])
+          names=['stream_frontend.onnx','stream_step.int8.onnx','e2e_decoder.onnx','e2e_joint.onnx','e2e_tokenizer.model']
+          s=Stream(library, [root/'cpu'/('v4_rnnt_640ms_'+n) for n in names], True)
+          lib=s.lib
+          lib.keyboop_gigaam_open.argtypes=[c.c_char_p]*3+[c.c_int]
+          lib.keyboop_gigaam_open.restype=c.c_void_p
+          lib.keyboop_gigaam_run.argtypes=[c.c_void_p,c.POINTER(c.c_float),c.c_int,c.c_int]
+          lib.keyboop_gigaam_run.restype=c.c_char_p
+          lib.keyboop_gigaam_close.argtypes=[c.c_void_p]
+          h=lib.keyboop_gigaam_open(*(str(root/a).encode() for a in ['v4_rnnt_encoder.int8.onnx','v4_rnnt_advance.onnx','v4_rnnt_e2e_tokenizer.model']),2)
+          assert h
+          with wave.open(str(root/'ru_ru_0035.wav'),'rb') as wav:
+              data=array('h',wav.readframes(wav.getnframes()))
+          pcm=(c.c_float*len(data))(*(v/32768 for v in data))
+          full=[]; tail=[]; first=[]; cpu=[]
+          for attempt in range(4):
+              t=time.perf_counter(); assert lib.keyboop_gigaam_run(h,pcm,len(pcm),0); full.append((time.perf_counter()-t)*1000)
+              assert s.begin(s.handle)
+              seen=False; t=time.perf_counter()
+              for start in range(0,len(pcm),320):
+                  n=min(320,len(pcm)-start); result=s.packet(pcm,start,n); assert result is not None
+                  if result and not seen:
+                      seen=True; first.append((start+n)/16000)
+              t1=time.perf_counter(); assert s.finish(s.handle); t2=time.perf_counter()
+              tail.append((t2-t1)*1000); cpu.append((t2-t)*1000)
+          lib.keyboop_gigaam_close(h); s.close(s.handle)
+          print('Timing, median of three warm runs on 13.32s clip, 2 CPU threads: full-call %.1fms; stream-final %.1fms; first-token audio position %.2fs; total stream work %.1fms' % tuple(statistics.median(a[1:]) for a in (full,tail,first,cpu)))
+          PY
