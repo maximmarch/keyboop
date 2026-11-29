@@ -1,6 +1,8 @@
 import Foundation
 
 enum PredictionPhrase {
+    enum Acceptance { case word, visiblePhrase }
+
     static func remaining(_ suggestion: String, afterTyping typed: String) -> String? {
         guard suggestion.hasPrefix(typed), suggestion.count > typed.count else { return nil }
         return String(suggestion.dropFirst(typed.count))
@@ -18,6 +20,14 @@ enum PredictionPhrase {
         // The inserted space also serves as the separator before an unaccepted word.
         let remainder = suggestion.dropFirst(first.count).drop(while: \.isWhitespace)
         return (first + " ", String(remainder))
+    }
+
+    static func accept(_ mode: Acceptance, suffix: String, visible: String) -> (insertion: String, remainder: String)? {
+        guard !visible.isEmpty, suffix.hasPrefix(visible) else { return nil }
+        switch mode {
+        case .word: return acceptFirstWord(suffix)
+        case .visiblePhrase: return (visible + " ", "")
+        }
     }
 
     // Editors may represent a typed trailing space as NBSP. Character offsets in AX are UTF-16.
@@ -80,6 +90,18 @@ extension PredictionPhrase {
             let borrowed = Self.isSpace(after.first) ? String(after.prefix(1)) : ""
             let trailing = after.first?.isLetter == true ? " " : ""
             return InfillEdit(word: word, insertion: leading + word + trailing, borrowedSpace: borrowed)
+        }
+
+        func dictionaryWord(in words: [String: String]) -> String? {
+            let right = after.drop(while: Self.isSpace)
+            let token = right.prefix(while: { !$0.isWhitespace })
+            let bare = token.reversed().drop(while: { WordCompletionIndex.closingPunctuation.contains($0) }).reversed()
+            guard !rightWord.isEmpty, WordCompletionIndex.key(String(bare)) == rightWord else { return nil }
+            let pair = leftWord + " " + rightWord
+            let previous = before.split(whereSeparator: { $0.isWhitespace }).dropLast().last
+            let specific = previous.flatMap { words[WordCompletionIndex.key(String($0)) + " " + pair] }
+            guard let word = specific ?? words[pair], edit(for: word) != nil else { return nil }
+            return word
         }
 
         private static func isSpace(_ character: Character?) -> Bool {

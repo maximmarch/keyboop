@@ -341,7 +341,7 @@ enum HotkeyGuard {
     }
 
     static func allowsBareKey(_ keyCode: Int, for slot: Slot) -> Bool {
-        slot == .wordCompletion && keyCode == 48
+        slot.isSuggestion && keyCode == 48
     }
 
     // MARK: - Наши собственные хоткеи
@@ -366,7 +366,19 @@ enum HotkeyGuard {
     ///
     /// Добавляя СЛЕДУЮЩИЙ хоткей, добавь его сюда же. Это единственное место, где перечислены все.
     enum Slot: CaseIterable {
-        case convert, voice, voicePostProcess, instant, snippet, pasteDictation, typographyUndo, wordCompletion
+        case convert, voice, voicePostProcess, instant, snippet, pasteDictation, typographyUndo, wordCompletion, phraseCompletion
+
+        var isSuggestion: Bool { self == .wordCompletion || self == .phraseCompletion }
+
+        var configuredSuggestionShortcut: (mode: String, keyCode: Int, mods: UInt64)? {
+            let s = AppSettings.shared
+            switch self {
+            case .wordCompletion: return ("key", s.wordCompletionKeyCode, s.wordCompletionModifiers)
+            case .phraseCompletion where s.phraseCompletionKeyCode >= 0:
+                return ("key", s.phraseCompletionKeyCode, s.phraseCompletionModifiers)
+            default: return nil
+            }
+        }
 
         /// Как назвать функцию человеку в тексте «занято: %@».
         var name: String {
@@ -379,6 +391,7 @@ enum HotkeyGuard {
             case .pasteDictation:   return L10n.t("is.busy.pasteLast")
             case .typographyUndo:   return L10n.t("is.busy.typoUndo")
             case .wordCompletion:  return L10n.t("completion.title")
+            case .phraseCompletion: return L10n.t("completion.fullShortcut")
             }
         }
 
@@ -392,7 +405,7 @@ enum HotkeyGuard {
         var settingsSection: SettingsSection {
             switch self {
             case .convert, .instant:                  return .switching
-            case .wordCompletion:                     return .predictiveInput
+            case .wordCompletion, .phraseCompletion:  return .predictiveInput
             case .voice, .voicePostProcess, .pasteDictation: return .voice
             case .snippet:  return .snippets
             case .typographyUndo:  return .typography
@@ -425,9 +438,8 @@ enum HotkeyGuard {
                 let t = TypographySettingsStore.shared
                 guard t.undoHotkeyEnabled else { return nil }
                 return ("key", t.undoKeyCode, t.undoModifiers)
-            case .wordCompletion:
-                guard s.wordSuggestionsEnabled else { return nil }
-                return ("key", s.wordCompletionKeyCode, s.wordCompletionModifiers)
+            case .wordCompletion, .phraseCompletion:
+                return s.wordSuggestionsEnabled ? configuredSuggestionShortcut : nil
             }
         }
     }
@@ -554,7 +566,7 @@ enum HotkeyGuard {
 
     static func ourBusy(mode: String, keyCode: Int, mods: UInt64, excluding: Slot) -> String? {
         for slot in Slot.allCases where slot != excluding {
-            guard let t = slot.trigger else { continue }
+            guard let t = slot.trigger ?? (excluding.isSuggestion ? slot.configuredSuggestionShortcut : nil) else { continue }
             if sameTrigger(mode, keyCode, mods, as: t,
                            graveAlias: graveIsOneKey(slot, excluding)) { return slot.name }
         }

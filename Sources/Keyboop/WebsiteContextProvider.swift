@@ -469,6 +469,17 @@ final class WebsiteContextProvider {
         )
     }
 
+    // A site report is supplementary to the focused AX document. Avoid probing the extension
+    // installation on the prediction worker when no bridge is connected.
+    func blocksPrivateReplyContext(in bundleID: String) -> Bool {
+        guard let browser = SiteBrowser.from(bundleID: bundleID), !SiteRuleStore.shared.trackIncognito else { return false }
+        return lock.withLock {
+            guard !clientsIsEmptySnapshot, let report = currentReportSnapshot, report.browser == browser,
+                  ProcessInfo.processInfo.systemUptime - report.updatedAt <= Self.contextStaleTTL else { return false }
+            return report.isIncognito
+        }
+    }
+
     /// Возвращает последний свежий домен Chrome для быстрого создания правила из меню или Настроек.
     func activeSiteForQuickAdd() -> (domain: String, browser: SiteBrowser)? {
         let now = ProcessInfo.processInfo.systemUptime

@@ -947,7 +947,7 @@ final class Engine: EventTapHandler {
         case .completion(let useContext):
             enabled = settings.wordCompletionEnabled && (!useContext || settings.nextWordEnabled)
         case .nextWord: enabled = settings.nextWordEnabled
-        case .infill: enabled = settings.predictionInfillEnabled && settings.predictiveLocalModelEnabled && !frontAppIsRemote
+        case .infill: enabled = settings.predictionInfillEnabled && !frontAppIsRemote
         }
         return enabled && !Pause.active
             && !resolvedContext.appHardExcluded && resolvedContext.effectiveExceptionMode.isEmpty
@@ -985,7 +985,7 @@ final class Engine: EventTapHandler {
 
     func scheduleInfillAfterClick(at eventTime: TimeInterval) {
         guard eventTime >= lastRealKeyAt, canSuggestWord(.infill) else { return }
-        wordCompletion.schedule(.infill, useLocalModel: true, useInfill: true) { [weak self] trigger in
+        wordCompletion.schedule(.infill, useLocalModel: settings.predictiveLocalModelEnabled, useInfill: true) { [weak self] trigger in
             NSEvent.pressedMouseButtons == 0 && self?.canSuggestWord(trigger) == true
         }
     }
@@ -999,9 +999,9 @@ final class Engine: EventTapHandler {
         }
     }
 
-    func acceptWordCompletion() -> Bool {
+    func acceptWordCompletion(_ mode: PredictionPhrase.Acceptance) -> Bool {
         wordCompletion.beginUsageAcceptance()
-        return wordCompletion.accept(isEligible: { [weak self] in self?.canSuggestWord($0) ?? false }) { [weak self] result in
+        return wordCompletion.accept(mode, isEligible: { [weak self] in self?.canSuggestWord($0) ?? false }) { [weak self] result in
             guard let self else { return }
             self.liveFixLast = ""
             if case let .confirmed(prefix, suffix) = result {

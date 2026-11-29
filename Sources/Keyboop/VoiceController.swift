@@ -813,7 +813,7 @@ final class VoiceController {
             loadedModelId = ""
             let t0 = ProcessInfo.processInfo.systemUptime
             let path = Self.modelPath(modelId)
-            let loaded = TranscribeBridge(modelPath: path)
+            let loaded = TranscribeBridge(modelPath: path, model: ModelDownloader.model(id: modelId))
             engine = loaded
             abortBridgeLock.withLock { abortBridgeRef = loaded }
             if loaded == nil {

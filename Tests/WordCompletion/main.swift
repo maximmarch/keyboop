@@ -230,13 +230,15 @@ let longBurst = WordCompletionRequest()
 for _ in 0..<16 { precondition(longBurst.appendTyped("x")) }
 precondition(!longBurst.appendTyped("y"))
 
-func preparedRoute(_ after: String = "", history: PersonalPredictionHistory? = nil) -> PredictionDecision.Choice {
+func preparedRoute(_ after: String = "", reply: ((String, String) -> String?)? = nil,
+                   history: PersonalPredictionHistory? = nil) -> PredictionDecision.Choice {
     PredictionDecision.resolve(before: "Завтра пришлю ", after: after, startsAtFieldStart: true,
-                               trigger: .nextWord, index: ranked, next: nil,
+                               trigger: .nextWord, index: ranked, next: nil, replySuffix: reply,
                                personal: history, preparedNextWord: "отчёт")
 }
 precondition(preparedRoute() == .dictionary(prefix: "", suffix: "отчёт"))
 precondition(preparedRoute("more") == .skip(.rightText))
+precondition(preparedRoute(reply: { _, _ in "Проект" }) == .reference(prefix: "", suffix: "Проект", source: .reply))
 precondition(preparedRoute(history: personal) == .personal(prefix: "", suffix: "ZetaEngineCore"))
 
 let stale = WordCompletionRequest()
@@ -404,6 +406,36 @@ checkStream("куда ", "куда", false, expected: [.failed("prediction.timeo
 checkStream("куда ", "куда", false, expected: [.finished(nil)], stall: true, cancelAfter: .milliseconds(30))
 checkStream("куда ", "куда", false, expected: [.failed("prediction.unavailable")], endpoint: URL(string: "https://example.com")!)
 let seam = PredictionPhrase.InfillContext(before: "Другой абзац\nДавайте обсудим ", after: " завтра.\nЗаметка")!
+let fullPhrase = "до конца недели"
+let whole = PredictionPhrase.accept(.visiblePhrase, suffix: fullPhrase, visible: fullPhrase)
+precondition(whole?.insertion == "до конца недели " && whole?.remainder == "")
+let clipped = PredictionPhrase.accept(.visiblePhrase, suffix: fullPhrase, visible: "до")
+precondition(clipped?.insertion == "до " && clipped?.remainder == "")
+let first = PredictionPhrase.accept(.word, suffix: fullPhrase, visible: "до")
+precondition(first?.insertion == "до " && first?.remainder == "конца недели")
+precondition(PredictionPhrase.accept(.visiblePhrase, suffix: " конца недели", visible: " конца недели")?.insertion == " конца недели ")
+precondition(PredictionPhrase.accept(.visiblePhrase, suffix: fullPhrase, visible: "") == nil)
+precondition(PredictionPhrase.accept(.visiblePhrase, suffix: fullPhrase, visible: "завтра") == nil)
+
+let infillURL = tableURL.deletingLastPathComponent().appendingPathComponent("infill_words.json")
+let infillWords = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: infillURL))
+for (left, right) in [("Перенеси встречу ", "завтра"), ("Перенеси встречу", " завтра")] {
+    let context = PredictionPhrase.InfillContext(before: left, after: right)!
+    let word = context.dictionaryWord(in: infillWords)
+    precondition(word == "на")
+    let edit = context.edit(for: word!)!
+    precondition(left + edit.insertion + right == "Перенеси встречу на завтра")
+    let caret = left.utf16.count + edit.insertion.utf16.count + edit.borrowedSpace.utf16.count
+    precondition(caret == "Перенеси встречу на ".utf16.count)
+    precondition(edit.verifies(before: left, after: right, position: left.utf16.count,
+                               newBefore: "Перенеси встречу на ", newAfter: "завтра", newPosition: caret, advanced: true))
+}
+for (left, right, expected) in [("I want ", "go home.", "to"), ("They are out ", "order.", "of"),
+                                ("Спасибо за ", "связь!", "обратную"), ("Обсудим ", "завтра", nil),
+                                ("Перенеси встречу ", "завтра.example", nil), ("I want ", "go_back", nil)] {
+    precondition(PredictionPhrase.InfillContext(before: left, after: right)?.dictionaryWord(in: infillWords) == expected)
+}
+print("Visible phrase acceptance and offline RU/EN infill passed")
 precondition(seam.before == "Давайте обсудим " && seam.after == " завтра.")
 let edit = seam.edit(for: "детали")!
 precondition(edit.insertion == "детали" && edit.borrowedSpace == " ")
@@ -444,3 +476,44 @@ checkStream("", "", false, expected: [.failed("prediction.unavailable")], status
 checkStream("", "", false, expected: [.failed("prediction.timeout")], stall: true, infill: seam)
 checkStream("", "", false, expected: [.finished(nil)], stall: true, cancelAfter: .milliseconds(30), infill: seam)
 print("Word suggestions: \(suffixCases.count + prefixCases.count + nextCases.count + rankedCases.count + corpusCases.count + modelChecks + fieldCases.count + 56) checks passed")
+
+// Same routing as the live opt-in source. Only a current, unambiguous message may win.
+let replyBody = "Встреча 25 ноября. Проект «Кассиопея» ведёт Кожемякина."
+let draft = "Кож\n\n21 ноября, в 10:00, Анна написал(а):\n\n" + replyBody +
+    "\nOn Friday, Boris wrote:\nСтарый проект «Орион»."
+precondition(ReplyMessageText.mailQuote(in: draft, caret: 3) == replyBody)
+precondition(ReplyMessageText.mailQuote(in: draft, caret: draft.utf16.count) == nil)
+precondition(ReplyMessageText.mailQuote(in: "📬 Koz\r\n\r\nOn Friday, Anna wrote:\r\n> Project Cassiopeia\r\n>> Old thread", caret: 6) == "Project Cassiopeia")
+precondition(ReplyMessageText.mailQuote(in: "Ответ\n> первый\n> второй\nмой текст", caret: 5) == "первый\nвторой")
+precondition(ReplyMessageText.mailQuote(in: "Ответ\nМоя подпись", caret: 5) == nil)
+precondition(ReplyMessageText.mailQuote(in: "Мой ответ\n> старое\nследующий", caret: 19) == nil)
+
+func replyChoice(_ before: String, message: String?, after: String = "", glossary: String = "") -> PredictionDecision.Choice {
+    PredictionDecision.resolve(before: before, after: after, startsAtFieldStart: true,
+        trigger: before.last == " " ? .nextWord : .completion(useContext: false),
+        index: ranked, next: next, references: PredictionReferenceIndex(glossary: glossary),
+        replySuffix: { before, prefix in message.flatMap { ReplyMessageText.suffix(in: $0, before: before, prefix: prefix) } })
+}
+let replyCases = [("Кож", "Кож", "емякина"), ("Касс", "Касс", "иопея"), ("Встреча ", "", "25 ноября"),
+                  ("Договорились, 25 ", "", "ноября"), ("Проект ", "", "Кассиопея")]
+for (input, prefix, suffix) in replyCases {
+    let eligible = PredictionDecision.Choice.reference(prefix: prefix, suffix: suffix, source: .reply)
+    precondition(replyChoice(input, message: replyBody) == eligible, input)
+    precondition(replyChoice(input, message: nil) != eligible, input)
+    precondition(replyChoice(input, message: "Проект Орион. Встреча 18 декабря.") != eligible, input)
+}
+precondition(replyChoice("Проект ", message: "Проект Орион.") == .reference(prefix: "", suffix: "Орион", source: .reply))
+precondition(replyChoice("Кож", message: "Кожемякина и Кожевников") == replyChoice("Кож", message: nil))
+precondition(replyChoice("Проект ", message: "Проект Орион. Проект Кассиопея.") == replyChoice("Проект ", message: nil))
+precondition(replyChoice("Кож", message: replyBody, after: " слово") == .skip(.rightText))
+precondition(replyChoice("foo/Кож", message: replyBody) == .skip(.noMatch))
+precondition(replyChoice("test `let Кож", message: replyBody) == replyChoice("test `let Кож", message: nil))
+precondition(replyChoice("Касс", message: "`private\nКассиопея`") == replyChoice("Касс", message: nil))
+precondition(replyChoice("Кожем", message: replyBody, glossary: "Кожемякинский") == .reference(prefix: "Кожем", suffix: "якинский", source: .glossary))
+precondition(replyChoice("Project ", message: "Project Northwind ships Friday.") == .reference(prefix: "", suffix: "Northwind", source: .reply))
+precondition(replyChoice("Nort", message: "Project Northwind ships Friday.") == .reference(prefix: "Nort", suffix: "hwind", source: .reply))
+precondition(replyChoice("Deadline ", message: "Deadline 25.11.2026.") == .reference(prefix: "", suffix: "25.11.2026", source: .reply))
+precondition(replyChoice("Встреча в ", message: "Встреча в четверг. Обед в пятницу.") == .reference(prefix: "", suffix: "четверг", source: .reply))
+precondition(replyChoice("в ", message: "Встреча в четверг.") == replyChoice("в ", message: nil))
+precondition(replyChoice("Meeting ", message: "Meeting November 25.") == .reference(prefix: "", suffix: "November 25", source: .reply))
+print("Reply routing, ambiguity, mail boundaries and conversation changes passed")

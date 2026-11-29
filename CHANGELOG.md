@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add GigaAM v4 for Russian and English and GigaAM Multilingual v2 for 21 languages. Both offer local INT8 CPU recognition and, on Apple Silicon with macOS 15 or later, FP16 Core ML encoders with GPU support.
+
 ## 0.6.2 — 2026-11-22
 
 - Sync predictive typing glossaries and five preferences through a user-selected shared folder. Concurrent word additions merge, and deletions propagate across Macs.

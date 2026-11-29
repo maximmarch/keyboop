@@ -1,6 +1,5 @@
 #!/bin/bash
-# Build the SAGE helper against a pinned native ONNX Runtime archive. Python is not
-# needed to build or run this helper. Only the runtime dylib and its notices ship.
+# Build the SAGE helper and GigaAM recognizer against the same native ONNX Runtime.
 set -euo pipefail
 app="$1"
 sign_id="$2"
@@ -42,7 +41,7 @@ fi
 verify "$archive"
 
 mkdir -p "$destination" "$notices"
-unzip -p "$archive" "$artifact/include/onnxruntime_c_api.h" > "$work/onnxruntime_c_api.h"
+unzip -jq "$archive" "$artifact/include/onnxruntime_*.h" -d "$work"
 unzip -p "$archive" "$artifact/lib/$library" > "$work/$library"
 unzip -p "$archive" "$artifact/LICENSE" > "$notices/LICENSE"
 unzip -p "$archive" "$artifact/ThirdPartyNotices.txt" > "$notices/ThirdPartyNotices.txt"
@@ -58,7 +57,12 @@ chmod 755 "$destination/$library"
 xcrun clang++ -std=c++17 -O2 -Wall -Wextra -Werror -mmacosx-version-min=13.0 "${arches[@]}" \
     -I "$work" "$project/Sources/KeyboopSage/main.cpp" "$destination/$library" \
     -Wl,-rpath,@loader_path -o "$destination/KeyboopSage"
+xcrun clang++ -std=c++17 -O2 -Wall -Wextra -Werror -mmacosx-version-min=13.0 "${arches[@]}" -dynamiclib \
+    -fobjc-arc -I "$work" "$project/Sources/KeyboopGigaAM/GigaAM.mm" "$destination/$library" \
+    -framework Accelerate -framework Foundation -framework CoreML -Wl,-rpath,@loader_path -o "$destination/libKeyboopGigaAM.dylib"
 codesign -fs "$sign_id" "$@" "$destination/$library"
 codesign -fs "$sign_id" "$@" "$destination/KeyboopSage"
+codesign -fs "$sign_id" "$@" "$destination/libKeyboopGigaAM.dylib"
 codesign --verify --strict "$destination/$library"
 codesign --verify --strict "$destination/KeyboopSage"
+codesign --verify --strict "$destination/libKeyboopGigaAM.dylib"

@@ -1,19 +1,55 @@
 import Foundation
 import CryptoKit
 
-/// Загрузка, верификация и каталог локальных ASR-моделей для `transcribe.cpp`.
-/// Каталог ограничен моделями с поддержкой русского языка (GigaAM v3, Parakeet, Whisper, Qwen3-ASR и др.).
+/// Загрузка, верификация и каталог локальных ASR-моделей с поддержкой русского языка.
 /// Сеть используется ТОЛЬКО по явному действию пользователя (скачать модель или обновить каталог).
 final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
     static let shared = ModelDownloader()
 
     /// Текущая встроенная версия `transcribe.cpp` — не предлагаем модели, требующие более новый движок.
     static let engineVersion = "0.4.2"
-    static let recommendedOrder = ["gigaam-v3-e2e-rnnt", "parakeet-tdt-0.6b-v3", "whisper-large-v3-turbo"]
+    static var supportsGigaAMCoreML: Bool {
+        #if arch(arm64)
+        if #available(macOS 15, *) { return true }
+        #endif
+        return false
+    }
+    static let recommendedOrder: [String] = {
+        let suffix = supportsGigaAMCoreML ? "-coreml" : ""
+        return ["gigaam-v3-e2e-rnnt", "gigaam-v4-e2e-rnnt" + suffix,
+                "gigaam-multilingual-v2-e2e-rnnt" + suffix, "parakeet-tdt-0.6b-v3", "whisper-large-v3-turbo"]
+    }()
     static let defaultModelId = "gigaam-v3-e2e-rnnt"
     static let defaultOnboardingModelId = "gigaam-v3-e2e-rnnt"
     static let upstreamCatalogURL = URL(string: "https://raw.githubusercontent.com/cjpais/Handy/main/src-tauri/src/catalog/catalog.json")!
     private static let mirrorBase = "https://blob.handy.computer"
+
+    struct Artifact: Decodable, Equatable {
+        let path: String
+        let size: Int64
+        let sha256: String
+
+        var filename: String { (path as NSString).lastPathComponent }
+        var installPath: String {
+            guard let package = path.range(of: ".mlpackage/") else { return filename }
+            return "encoder.mlpackage/" + path[package.upperBound...]
+        }
+    }
+
+    struct GigaAMFiles: Decodable, Equatable {
+        struct CoreMLFiles: Decodable, Equatable {
+            let manifest: Artifact
+            let weights: Artifact
+        }
+        let encoder: Artifact
+        let advance: Artifact
+        let tokenizer: Artifact
+        let coreML: CoreMLFiles?
+
+        var artifacts: [Artifact] {
+            [encoder, advance, tokenizer] + (coreML.map { [$0.manifest, $0.weights] } ?? [])
+        }
+    }
 
     struct Capabilities: Codable, Equatable {
         let streaming: Bool
@@ -48,6 +84,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         let ruErrorPercent: Double?
         let accelRtf: Double?
         let cpuRtf: Double?
+        var gigaAMFiles: GigaAMFiles? = nil
 
         var supportsRussian: Bool {
             languages.contains { $0 == "ru" || $0.hasPrefix("ru-") }
@@ -61,18 +98,50 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
             ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
         }
 
-        var hfURL: URL? {
-            guard !repository.isEmpty, !revision.isEmpty, !filename.isEmpty else { return nil }
-            return URL(string: "https://huggingface.co/\(repository)/resolve/\(revision)/\(filename)")
+        var artifacts: [Artifact] {
+            gigaAMFiles?.artifacts ?? [Artifact(path: filename, size: sizeBytes, sha256: sha256)]
         }
 
-        var mirrorURL: URL? {
-            guard !repository.isEmpty, !revision.isEmpty, !filename.isEmpty else { return nil }
-            return URL(string: "\(ModelDownloader.mirrorBase)/\(repository)/\(revision)/\(filename)")
+        func downloadURLs(for artifact: Artifact) -> [URL] {
+            guard !repository.isEmpty, !revision.isEmpty, !artifact.path.isEmpty else { return [] }
+            let path = "\(repository)/\(revision)/\(artifact.path)"
+            let hf = URL(string: "https://huggingface.co/\(repository)/resolve/\(revision)/\(artifact.path)")
+            let mirror = gigaAMFiles == nil ? URL(string: "\(ModelDownloader.mirrorBase)/\(path)") : nil
+            return [hf, mirror].compactMap { $0 }
         }
 
-        var downloadURLs: [URL] {
-            [hfURL, mirrorURL].compactMap { $0 }
+        func isInstalled(in directory: URL) -> Bool {
+            let root = directory.appendingPathComponent(filename)
+            guard let gigaAMFiles else { return FileManager.default.fileExists(atPath: root.path) }
+            return gigaAMFiles.artifacts.allSatisfy { artifact in
+                let file = root.appendingPathComponent(artifact.installPath)
+                guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path) else { return false }
+                return attributes[.type] as? FileAttributeType == .typeRegular
+                    && (attributes[.size] as? NSNumber)?.int64Value == artifact.size
+            }
+        }
+    }
+
+    private struct BundledGigaAMModel: Decodable {
+        let id: String
+        let name: String
+        let repository: String
+        let revision: String
+        let parameters: String
+        let languages: [String]
+        let files: GigaAMFiles
+
+        var model: Model {
+            Model(
+                id: id, name: name, englishDescription: "",
+                repository: repository, revision: revision,
+                family: files.coreML == nil ? "GigaAM RNN-T · ONNX" : "GigaAM RNN-T · Core ML",
+                parameters: parameters, languages: languages,
+                capabilities: Capabilities(languageDetection: true),
+                quant: files.coreML == nil ? "INT8" : "FP16", curated: true, minEngine: nil, filename: id,
+                sizeBytes: files.artifacts.reduce(0) { $0 + $1.size }, sha256: "",
+                ruErrorPercent: nil, accelRtf: nil, cpuRtf: nil, gigaAMFiles: files
+            )
         }
     }
 
@@ -125,15 +194,26 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
     // MARK: - Catalog Loading & Filtering
 
     private static var cachedCatalog: [Model]?
+    private static let catalogLock = NSLock()
+
+    private static let bundledGigaAM: [Model] = {
+        guard let url = Bundle.main.url(forResource: "gigaam-onnx-catalog", withExtension: "json"),
+              let data = try? Data(contentsOf: url),
+              let models = try? JSONDecoder().decode([BundledGigaAMModel].self, from: data) else { return [] }
+        return models.filter { $0.files.coreML == nil || supportsGigaAMCoreML }.map(\.model)
+    }()
 
     /// Каталог ASR-моделей с поддержкой русского языка.
     /// Сначала берём пользовательски обновлённый `Application Support/Keyboop/models-catalog.json`,
     /// иначе — бандловый `Resources/models-catalog.json`.
     static var catalog: [Model] {
-        if let cachedCatalog { return cachedCatalog }
-        let loaded = loadCatalogFromDiskOrBundle()
-        cachedCatalog = loaded
-        return loaded
+        catalogLock.withLock {
+            if let cachedCatalog { return cachedCatalog }
+            let bundledIDs = Set(bundledGigaAM.map(\.id))
+            let loaded = sortModels(bundledGigaAM + loadCatalogFromDiskOrBundle().filter { !bundledIDs.contains($0.id) })
+            cachedCatalog = loaded
+            return loaded
+        }
     }
 
     static var cachedCatalogURL: URL {
@@ -154,7 +234,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
     }
 
     static func invalidateCatalogCache() {
-        cachedCatalog = nil
+        catalogLock.withLock { cachedCatalog = nil }
     }
 
     /// Разбирает JSON каталога (schema v2), оставляя только ASR-модели с поддержкой русского языка
@@ -173,7 +253,8 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
             guard let file = raw.files[raw.quant] ?? raw.files["Q8_0"] ?? raw.files.values.first else {
                 return nil
             }
-            guard !file.filename.contains("/"), file.size > 0, file.sha256.count == 64 else {
+            guard file.filename.hasSuffix(".gguf"), !file.filename.contains("/"),
+                  file.size > 0, file.sha256.count == 64 else {
                 return nil
             }
             let bench = results[raw.id]
@@ -315,7 +396,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         let dir = VoiceController.modelsDir
         if let entry = model(id: id) {
             let candidate = dir.appendingPathComponent(entry.filename).path
-            if FileManager.default.fileExists(atPath: candidate) { return candidate }
+            if entry.gigaAMFiles != nil || FileManager.default.fileExists(atPath: candidate) { return candidate }
         }
         let gguf = dir.appendingPathComponent("\(id).gguf").path
         if FileManager.default.fileExists(atPath: gguf) { return gguf }
@@ -329,7 +410,8 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
 
     /// Любая совместимая модель на диске (для автоматического восстановления при смене ID).
     static func firstInstalledModelId() -> String? {
-        if let match = catalog.first(where: { FileManager.default.fileExists(atPath: VoiceController.modelsDir.appendingPathComponent($0.filename).path) }) {
+        let directory = VoiceController.modelsDir
+        if let match = catalog.first(where: { $0.isInstalled(in: directory) }) {
             return match.id
         }
         // Наследие прошлых версий: ggml-<id>.bin
@@ -344,7 +426,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
     func isInstalled(_ id: String) -> Bool {
         let dir = VoiceController.modelsDir
         if let entry = Self.model(id: id) {
-            return FileManager.default.fileExists(atPath: dir.appendingPathComponent(entry.filename).path)
+            return entry.isInstalled(in: dir)
         }
         return FileManager.default.fileExists(atPath: dir.appendingPathComponent("\(id).gguf").path)
             || FileManager.default.fileExists(atPath: dir.appendingPathComponent("ggml-\(id).bin").path)
@@ -407,13 +489,32 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
 
     // MARK: - Model Downloading
 
+    private final class Transfer {
+        let model: Model
+        let staging: URL
+        let artifacts: [Artifact]
+        let onProgress: (Double) -> Void
+        let onDone: (Bool) -> Void
+        var index = 0
+        var receivedBytes: Int64 = 0
+        var progress = 0.0
+        var candidates: [URL]
+        var task: URLSessionDownloadTask?
+
+        init(model: Model, staging: URL, onProgress: @escaping (Double) -> Void, onDone: @escaping (Bool) -> Void) {
+            self.model = model
+            self.staging = staging
+            self.artifacts = model.artifacts
+            self.onProgress = onProgress
+            self.onDone = onDone
+            self.candidates = model.downloadURLs(for: model.artifacts[0])
+        }
+    }
+
     private var session: URLSession!
-    private var task: URLSessionDownloadTask?
-    private var targetId = ""
-    private var candidateURLs: [URL] = []
-    private var onProgress: ((Double) -> Void)?
-    private var onDone: ((Bool) -> Void)?
-    var downloadingName: String? { task != nil ? targetId : nil }
+    private let transferLock = NSLock()
+    private var transfer: Transfer?
+    var downloadingName: String? { transferLock.withLock { transfer?.model.id } }
 
     override init() {
         super.init()
@@ -424,46 +525,110 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
     }
 
     func download(_ id: String, progress: @escaping (Double) -> Void, done: @escaping (Bool) -> Void) {
-        guard let model = Self.model(id: id), !model.downloadURLs.isEmpty else {
+        guard let model = Self.model(id: id) else {
             kbLog("model download unknown id: \(id)")
             DispatchQueue.main.async { done(false) }
             return
         }
-        task?.cancel()
-        targetId = id
-        candidateURLs = model.downloadURLs
-        onProgress = progress
-        onDone = done
-        startNextCandidate()
+        transferLock.withLock {
+            if let previous = transfer {
+                previous.task?.cancel()
+                finish(previous, ok: false)
+            }
+            let staging = VoiceController.modelsDir.appendingPathComponent(".download-\(UUID().uuidString)", isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+            } catch {
+                kbLog("model download staging error \(id): \(error)")
+                DispatchQueue.main.async { done(false) }
+                return
+            }
+            let next = Transfer(model: model, staging: staging, onProgress: progress, onDone: done)
+            transfer = next
+            startNextCandidate(next)
+        }
     }
 
-    private func startNextCandidate() {
-        guard !candidateURLs.isEmpty else {
-            kbLog("model download FAILED \(targetId): all sources exhausted")
-            task = nil
-            DispatchQueue.main.async { self.onDone?(false) }
+    // These helpers run with transferLock held. Hashing happens outside the lock.
+    private func startNextCandidate(_ current: Transfer) {
+        guard !current.candidates.isEmpty else {
+            kbLog("model download FAILED \(current.model.id): all sources exhausted")
+            finish(current, ok: false)
             return
         }
-        let url = candidateURLs.removeFirst()
-        kbLog("model download start: \(targetId) -> \(url.host ?? "?")")
-        task = session.downloadTask(with: url)
-        task?.resume()
+        let url = current.candidates.removeFirst()
+        kbLog("model download start: \(current.model.id) \(current.artifacts[current.index].filename) -> \(url.host ?? "?")")
+        current.task = session.downloadTask(with: url)
+        current.task?.resume()
     }
 
-    private func failOrFallback(_ reason: String) {
-        if !candidateURLs.isEmpty {
-            kbLog("model source failed (\(targetId), \(reason)) -> trying fallback mirror")
-            startNextCandidate()
-            return
+    private func failOrFallback(_ current: Transfer, _ reason: String) {
+        kbLog("model download error \(current.model.id): \(reason)")
+        startNextCandidate(current)
+    }
+
+    private func finish(_ current: Transfer, ok: Bool, notify: Bool = true) {
+        transfer = nil
+        try? FileManager.default.removeItem(at: current.staging)
+        if notify {
+            DispatchQueue.main.async { current.onDone(ok) }
         }
-        kbLog("model download error \(targetId): \(reason)")
-        task = nil
-        DispatchQueue.main.async { self.onDone?(false) }
+    }
+
+    private func install(_ current: Transfer) {
+        let dest = VoiceController.modelsDir.appendingPathComponent(current.model.filename)
+        let source = current.model.gigaAMFiles == nil
+            ? current.staging.appendingPathComponent(current.model.filename)
+            : current.staging
+        do {
+            let files = FileManager.default
+            if files.fileExists(atPath: dest.path) {
+                _ = try files.replaceItemAt(dest, withItemAt: source)
+            } else {
+                try files.moveItem(at: source, to: dest)
+            }
+            kbLog("model downloaded+verified: \(current.model.id)")
+            finish(current, ok: true)
+        } catch {
+            kbLog("model install error \(current.model.id): \(error)")
+            finish(current, ok: false)
+        }
     }
 
     func cancel() {
-        task?.cancel()
-        task = nil
+        transferLock.withLock {
+            guard let current = transfer else { return }
+            current.task?.cancel()
+            finish(current, ok: false, notify: false)
+        }
+    }
+
+    private func reportProgress(_ current: Transfer, byteCount: Int64) {
+        let total = current.receivedBytes + min(byteCount, current.artifacts[current.index].size)
+        let progress = min(1, Double(total) / Double(current.model.sizeBytes))
+        guard progress > current.progress else { return }
+        current.progress = progress
+        DispatchQueue.main.async { current.onProgress(progress) }
+    }
+
+    private func acceptArtifact(_ artifact: Artifact, from location: URL, for current: Transfer) {
+        do {
+            let destination = current.staging.appendingPathComponent(artifact.installPath)
+            try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.moveItem(at: location, to: destination)
+        } catch {
+            failOrFallback(current, error.localizedDescription)
+            return
+        }
+        reportProgress(current, byteCount: artifact.size)
+        current.receivedBytes += artifact.size
+        current.index += 1
+        if current.index == current.artifacts.count {
+            install(current)
+            return
+        }
+        current.candidates = current.model.downloadURLs(for: current.artifacts[current.index])
+        startNextCandidate(current)
     }
 
     func delete(_ id: String, completion: @escaping (Bool) -> Void) {
@@ -489,55 +654,53 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
 
     func urlSession(_ s: URLSession, downloadTask: URLSessionDownloadTask,
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        guard downloadTask == self.task else { return }
-        let expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : (Self.model(id: targetId)?.sizeBytes ?? 0)
-        guard expected > 0 else { return }
-        let p = min(1.0, Double(totalBytesWritten) / Double(expected))
-        DispatchQueue.main.async { self.onProgress?(p) }
+        transferLock.withLock {
+            guard let current = transfer, downloadTask == current.task else { return }
+            reportProgress(current, byteCount: totalBytesWritten)
+        }
     }
 
     func urlSession(_ s: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        guard downloadTask == self.task else { return }
-        let id = targetId
-        if let http = downloadTask.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            try? FileManager.default.removeItem(at: location)
-            failOrFallback("HTTP \(http.statusCode)")
-            return
+        let artifact = transferLock.withLock { () -> Artifact? in
+            guard let current = transfer, downloadTask == current.task else { return nil }
+            if let http = downloadTask.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                failOrFallback(current, "HTTP \(http.statusCode)")
+                return nil
+            }
+            return current.artifacts[current.index]
         }
-        if let expected = Self.model(id: id)?.sha256,
-           let actual = Self.sha256(ofFileAt: location), actual != expected {
-            kbLog("model integrity FAIL \(id): hash mismatch")
-            try? FileManager.default.removeItem(at: location)
-            failOrFallback("sha256 mismatch")
-            return
+        guard let artifact else { return }
+        let size = (try? location.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+        let verified = size.map(Int64.init) == artifact.size && Self.sha256(ofFileAt: location) == artifact.sha256
+        transferLock.withLock {
+            guard let current = transfer, downloadTask == current.task else { return }
+            if verified {
+                acceptArtifact(artifact, from: location, for: current)
+            } else {
+                failOrFallback(current, "size or SHA-256 mismatch for \(artifact.filename)")
+            }
         }
-        let filename = Self.filename(for: id)
-        let dest = VoiceController.modelsDir.appendingPathComponent(filename)
-        try? FileManager.default.removeItem(at: dest)
-        let ok = (try? FileManager.default.moveItem(at: location, to: dest)) != nil
-        kbLog(ok ? "model downloaded+verified: \(id) (\(filename))" : "model install error \(id): move failed")
-        task = nil
-        DispatchQueue.main.async { self.onDone?(ok) }
     }
 
     static func sha256(ofFileAt url: URL) -> String? {
         guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? fh.close() }
         var hasher = SHA256()
-        while true {
-            let chunk = (try? fh.read(upToCount: 1 << 20)) ?? nil
-            guard let chunk, !chunk.isEmpty else { break }
-            hasher.update(data: chunk)
+        do {
+            while let chunk = try fh.read(upToCount: 1 << 20), !chunk.isEmpty {
+                hasher.update(data: chunk)
+            }
+        } catch {
+            return nil
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     func urlSession(_ s: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard task == self.task, let error else { return }
-        if (error as NSError).code == NSURLErrorCancelled {
-            self.task = nil
-            return
+        guard let error else { return }
+        transferLock.withLock {
+            guard let current = transfer, task == current.task else { return }
+            failOrFallback(current, error.localizedDescription)
         }
-        failOrFallback(error.localizedDescription)
     }
 }

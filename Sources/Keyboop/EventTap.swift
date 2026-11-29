@@ -526,12 +526,17 @@ final class EventTap {
             }
             let engine = handler as? Engine
             SageCorrectionCoordinator.shared.cancelTyping()
-            let completionMods = s.wordCompletionModifiers
-            let completionKey = engine?.wordCompletion.hasSuggestion == true && s.wordSuggestionsEnabled
-                && keyMatches(keyCode, s.wordCompletionKeyCode)
-                && relevantMods(event.flags).rawValue == completionMods
-                && (completionMods != 0 || (HotkeyGuard.allowsBareKey(Int(keyCode), for: .wordCompletion)
-                                           && !event.flags.contains(.maskSecondaryFn)))
+            let acceptance: PredictionPhrase.Acceptance?
+            if engine?.wordCompletion.hasSuggestion == true, s.wordSuggestionsEnabled {
+                let mods = relevantMods(event.flags).rawValue
+                let allowed = mods != 0 || (keyCode == 48 && !event.flags.contains(.maskSecondaryFn))
+                if allowed, keyMatches(keyCode, s.wordCompletionKeyCode), mods == s.wordCompletionModifiers {
+                    acceptance = .word
+                } else if allowed, keyMatches(keyCode, s.phraseCompletionKeyCode), mods == s.phraseCompletionModifiers {
+                    acceptance = .visiblePhrase
+                } else { acceptance = nil }
+            } else { acceptance = nil }
+            let completionKey = acceptance != nil
             if !completionKey { engine?.wordCompletion.beginKeyDown() }
             defer {
                 if completionKey, wordCompletionHeldKey != keyCode {
@@ -780,8 +785,8 @@ final class EventTap {
                     return swallowDown(keyCode)   // глотаем: символ хоткея не должен печататься
                 }
             }
-            if completionKey, event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
-               engine?.acceptWordCompletion() == true {
+            if let acceptance, event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+               engine?.acceptWordCompletion(acceptance) == true {
                 wordCompletionHeldKey = keyCode
                 return nil
             }

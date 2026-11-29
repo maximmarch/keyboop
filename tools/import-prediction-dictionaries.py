@@ -39,6 +39,27 @@ def predictions(path, alphabet, context_size):
     return result
 
 
+def infill_words(directory, lang, alphabet):
+    # Count the missing middle word, including the competing choice of no insertion.
+    gaps = defaultdict(Counter)
+    with gzip.open(directory / f"{lang}_trigrams.txt.gz", "rt", encoding="utf-8") as source:
+        for line in source:
+            left, middle, right, count = line.split()
+            if left != right and middle not in (left, right) and all(map(alphabet.fullmatch, (left, middle, right))):
+                gaps[left, right][middle] += int(count)
+    with gzip.open(directory / f"{lang}_bigrams.txt.gz", "rt", encoding="utf-8") as source:
+        for line in source:
+            left, right, count = line.split()
+            if (left, right) in gaps:
+                gaps[left, right][""] += int(count)
+    result = {}
+    for (left, right), candidates in gaps.items():
+        word, count = candidates.most_common(1)[0]
+        if word and count >= 50 and count >= 0.85 * sum(candidates.values()):
+            result[f"{left} {right}"] = word
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source_dir", type=Path)
@@ -49,8 +70,10 @@ def main():
             parser.error(f"Unexpected source version: {name}")
     frequencies = {}
     next_words = {"one": {}, "two": {}}
+    infill = {}
     for lang, pattern in [("ru", "[а-яё]+"), ("en", "[a-z]+")]:
         alphabet = re.compile(pattern)
+        infill.update(infill_words(args.source_dir, lang, alphabet))
         with (args.source_dir / f"{lang}_50k.txt").open(encoding="utf-8") as source:
             for line in source:
                 word, count = line.split()
@@ -62,7 +85,8 @@ def main():
     phrases = json.loads(Path(__file__).with_name("next-word-phrases.json").read_text(encoding="utf-8"))
     for key in next_words:
         next_words[key].update(phrases[key])
-    for name, data in [("word_frequencies", frequencies), ("next_words", next_words)]:
+    infill.update(phrases["infill"])
+    for name, data in [("word_frequencies", frequencies), ("next_words", next_words), ("infill_words", infill)]:
         path = args.output_dir / f"{name}.json"
         path.write_text(json.dumps(data, ensure_ascii=False, sort_keys=True, indent=1) + "\n", encoding="utf-8")
     print(f"{len(frequencies)} word frequencies, {len(next_words['one'])} one-word contexts, "

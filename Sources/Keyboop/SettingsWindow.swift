@@ -1856,6 +1856,16 @@ final class DetailVC: NSViewController {
     }
 
     private func buildPredictiveInput() -> NSView {
+        var contextRows = [
+            switchRow(L10n.t("completion.replyContext"), L10n.t("completion.replyContext.detail"),
+                      settings.predictionReplyContextEnabled, #selector(togglePredictionReplyContext),
+                      key: "completion.replyContext", wraps: true)
+        ]
+        if #available(macOS 14.0, *), settings.predictionReplyContextEnabled {
+            contextRows.append(switchRow(L10n.t("completion.replyOCR"), L10n.t("completion.replyOCR.detail"),
+                                         settings.predictionReplyOCREnabled, #selector(togglePredictionReplyOCR),
+                                         key: "completion.replyOCR", wraps: true))
+        }
         return vstack([
             card([
                 switchRow(L10n.t("completion.title"), L10n.t("completion.subtitle"),
@@ -1863,13 +1873,15 @@ final class DetailVC: NSViewController {
                 switchRow(L10n.t("completion.nextWord"), L10n.t("completion.nextWordSubtitle"),
                           settings.nextWordEnabled, #selector(toggleNextWord), key: "completion.nextWord"),
                 controlRow(L10n.t("completion.shortcut"), wordCompletionShortcut(),
-                           help: L10n.t("completion.shortcutHelp"), key: "completion.shortcut")
+                           help: L10n.t("completion.shortcutHelp"), key: "completion.shortcut"),
+                controlRow(L10n.t("completion.fullShortcut"), phraseCompletionShortcut(), key: "completion.fullShortcut")
             ], fillsWidth: true),
             group(6),
             card([
                 switchRow(L10n.t("completion.fieldWords"), L10n.t("completion.fieldWordsDetail"),
                           settings.predictionFieldWordsEnabled, #selector(togglePredictionFieldWords),
                           key: "completion.fieldWords", wraps: true),
+            ] + contextRows + [
                 controlRow(L10n.t("completion.glossary"),
                            NSButton(title: L10n.t("completion.glossary.edit"), target: self,
                                     action: #selector(editPredictionGlossary)),
@@ -1905,6 +1917,16 @@ final class DetailVC: NSViewController {
 
     @objc private func togglePredictionSystemSpelling(_ sender: NSSwitch) {
         settings.predictionSystemSpellingEnabled = sender.state == .on
+    }
+
+    @objc private func togglePredictionReplyContext(_ sender: NSSwitch) {
+        settings.predictionReplyContextEnabled = sender.state == .on
+        reshow()
+    }
+
+    @objc private func togglePredictionReplyOCR(_ sender: NSSwitch) {
+        settings.predictionReplyOCREnabled = sender.state == .on
+        if sender.state == .on && !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
     }
 
     @objc private func togglePredictionFieldWords(_ sender: NSSwitch) {
@@ -1945,6 +1967,30 @@ final class DetailVC: NSViewController {
         return NSButton(title: label, target: self, action: #selector(recordWordCompletionShortcut))
     }
 
+    private func phraseCompletionShortcut() -> NSView {
+        let code = settings.phraseCompletionKeyCode
+        let label = code < 0 ? L10n.t("voice.postprocess.hotkeyAssign")
+            : HotkeyRecorderPanel.parts(mods: CGEventFlags(rawValue: settings.phraseCompletionModifiers),
+                                        keyLabel: KeyLabels.symbol(forKeyCode: code)).joined()
+        let assign = NSButton(title: label, target: self, action: #selector(recordPhraseCompletionShortcut))
+        guard code >= 0 else { return assign }
+        let clear = NSButton(title: L10n.t("voice.postprocess.hotkeyClear"), target: self, action: #selector(clearPhraseCompletionShortcut))
+        return NSStackView(views: [assign, clear])
+    }
+
+    @objc private func recordPhraseCompletionShortcut() {
+        startHotkeyRecording(what: L10n.t("completion.fullShortcut"), slot: .phraseCompletion) { [weak self] code, mods, _ in
+            self?.settings.phraseCompletionKeyCode = code
+            self?.settings.phraseCompletionModifiers = mods.rawValue
+        }
+    }
+
+    @objc private func clearPhraseCompletionShortcut() {
+        settings.phraseCompletionKeyCode = -1
+        settings.phraseCompletionModifiers = 0
+        reshow()
+    }
+
     @objc private func toggleWordCompletion(_ sender: NSSwitch) {
         if canSetWordSuggestion(sender) { settings.wordCompletionEnabled = sender.state == .on }
     }
@@ -1966,12 +2012,14 @@ final class DetailVC: NSViewController {
     }
 
     private func canSetWordSuggestion(_ sender: NSSwitch) -> Bool {
-        if sender.state == .on,
-           let busy = HotkeyGuard.ourBusy(mode: "key", keyCode: settings.wordCompletionKeyCode,
-                                           mods: settings.wordCompletionModifiers, excluding: .wordCompletion) {
-            sender.state = .off
-            HotkeyGuard.busyAlert(busy)
-            return false
+        guard sender.state == .on else { return true }
+        for slot in [HotkeyGuard.Slot.wordCompletion, .phraseCompletion] {
+            if let key = slot.configuredSuggestionShortcut,
+               let busy = HotkeyGuard.ourBusy(mode: key.mode, keyCode: key.keyCode, mods: key.mods, excluding: slot) {
+                sender.state = .off
+                HotkeyGuard.busyAlert(busy)
+                return false
+            }
         }
         return true
     }
@@ -3852,7 +3900,7 @@ final class DetailVC: NSViewController {
         // Раздел собран по ТЕКУЩЕМУ состоянию диска → запоминаем сигнатуру, чтобы ближайший
         // revalidateVoiceIfShown (активация окна) не делал лишнюю пересборку впустую.
         lastModelsSignature = modelsSignature()
-        // Единый список ASR-моделей из каталога transcribe.cpp (ограничен моделями с поддержкой RU).
+        // Единый список локальных ASR-моделей с поддержкой русского языка.
         // Индексы берём от ПОЛНОГО каталога: по ним работают кнопки строк (tag → unifiedCatalog).
         unifiedCatalog = unifiedModels()
         let recommendedSet = Set(ModelDownloader.recommendedOrder)
@@ -4091,7 +4139,7 @@ final class DetailVC: NSViewController {
     private weak var catalogRefreshButton: NSButton?
     private weak var catalogRefreshLabel: NSTextField?
 
-    /// Одна запись каталога моделей для `transcribe.cpp`.
+    /// Одна запись каталога моделей распознавания речи.
     struct UnifiedModel {
         let model: ModelDownloader.Model
         var id: String { model.id }
@@ -4127,6 +4175,9 @@ final class DetailVC: NSViewController {
             lines.append(meta.joined(separator: " · "))
             if !model.englishDescription.isEmpty {
                 lines.append(model.englishDescription)
+            }
+            if let files = model.gigaAMFiles {
+                lines.append(L10n.t(files.coreML == nil ? "voice.gigaamONNXHelp" : "voice.gigaamCoreMLHelp"))
             }
             var bench: [String] = []
             if let wer = model.ruErrorPercent {

@@ -36,6 +36,7 @@ enum PredictionDecision {
                         next: @autoclosure () -> NextWordIndex?,
                         references: @autoclosure () -> PredictionReferenceIndex? = nil,
                         useFieldReferences: Bool = false,
+                        replySuffix: ((_ before: String, _ prefix: String) -> String?)? = nil,
                         personal: @autoclosure () -> PersonalPredictionHistory? = nil,
                         preparedNextWord: String? = nil) -> Choice {
         guard after.isEmpty || after.first?.isNewline == true else { return .skip(.rightText) }
@@ -58,6 +59,9 @@ enum PredictionDecision {
                     break
                 }
             }
+            if let replySuffix, !PredictionReferenceIndex.isInsideCode(before), let suffix = replySuffix(before, prefix) {
+                return .reference(prefix: prefix, suffix: suffix, source: .reply)
+            }
             let preceding = String(before.dropLast(prefix.count))
             if let personal = personal(), !PredictionReferenceIndex.isInsideCode(before) {
                 let context = useContext ? PersonalPredictionObservation.context(before: preceding,
@@ -76,6 +80,10 @@ enum PredictionDecision {
             // Middle-of-sentence requests use a verified, wider AX snapshot in WordCompletion.
             return .skip(.noMatch)
         case .nextWord:
+            if let replySuffix, before.last == " ", before.dropLast().last?.isWhitespace == false,
+               !PredictionReferenceIndex.isInsideCode(before), let word = replySuffix(before, "") {
+                return .reference(prefix: "", suffix: word, source: .reply)
+            }
             if before.last == " ", before.dropLast().last?.isWhitespace == false,
                let personal = personal(), !PredictionReferenceIndex.isInsideCode(before) {
                 let context = PersonalPredictionObservation.context(before: before, startsAtFieldStart: startsAtFieldStart)

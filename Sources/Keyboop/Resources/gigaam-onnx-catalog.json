@@ -1,0 +1,126 @@
+[
+  {
+    "id": "gigaam-v4-e2e-rnnt",
+    "name": "GigaAM v4 E2E RNN-T · CPU",
+    "repository": "ai-babai/gigaam-v4-onnx",
+    "revision": "b383b237364db47ff2e0682cde51be5396c97b7b",
+    "parameters": "238M",
+    "languages": ["ru", "en"],
+    "files": {
+      "encoder": {
+        "path": "rnnt/v4_rnnt_encoder.int8.onnx",
+        "size": 242532777,
+        "sha256": "4cc7dd3e2a5f1503239df920976d419287f67df87f1849fff0c34ce4b3d58e20"
+      },
+      "advance": {
+        "path": "rnnt/v4_rnnt_advance.onnx",
+        "size": 12753376,
+        "sha256": "d992302d83f03367202d4200cbdf2f74e65cb36d1e553f5ce330e73f26949b45"
+      },
+      "tokenizer": {
+        "path": "rnnt/v4_rnnt_e2e_tokenizer.model",
+        "size": 14686,
+        "sha256": "f547bcb38e071694ef1ddb25d9d40c86b4ab88cd0b16ab9fd52f27dd52c48e39"
+      }
+    }
+  },
+  {
+    "id": "gigaam-multilingual-v2-e2e-rnnt",
+    "name": "GigaAM Multilingual v2 E2E RNN-T · CPU",
+    "repository": "ai-babai/gigaam-multilingual-v2-onnx",
+    "revision": "66d38c6190c3048baa5307250e38f677db80af85",
+    "parameters": "776M",
+    "languages": ["ru", "en", "kk", "ky", "uz", "be", "fr", "es", "ba", "ka", "hy", "ro", "tk", "az", "tg", "de", "it", "nl", "pl", "pt", "tt"],
+    "files": {
+      "encoder": {
+        "path": "multilingual_v2_rnnt_encoder.int8.onnx",
+        "size": 787823851,
+        "sha256": "0c460231ed0d57e2f6251601d5459dd05cf55ab6a50b55ae2de9333f5bf58d3d"
+      },
+      "advance": {
+        "path": "multilingual_v2_rnnt_advance.onnx",
+        "size": 23009508,
+        "sha256": "7cba5f1245f9c14d2b9ec70c33d49b83babd864bb6753e8b6031dd4d7f1e80cc"
+      },
+      "tokenizer": {
+        "path": "multilingual_v2_rnnt_e2e_tokenizer.model",
+        "size": 54214,
+        "sha256": "3b049685e51a893350452f31613b47f4bd7640857f53facdf32266de82df3c0a"
+      }
+    }
+  },
+  {
+    "id": "gigaam-v4-e2e-rnnt-coreml",
+    "name": "GigaAM v4 E2E RNN-T · GPU",
+    "repository": "ai-babai/gigaam-v4-onnx",
+    "revision": "b383b237364db47ff2e0682cde51be5396c97b7b",
+    "parameters": "238M",
+    "languages": ["ru", "en"],
+    "files": {
+      "encoder": {
+        "path": "rnnt/coreml-experimental/mil-fp16/v4-rnnt.mlpackage/Data/com.apple.CoreML/model.mlmodel",
+        "size": 698287,
+        "sha256": "0cdbedd05bd5a0d5a1a365fb697d27cd698f8d081d49fd3b212aaf51b1ede358"
+      },
+      "advance": {
+        "path": "rnnt/v4_rnnt_advance.onnx",
+        "size": 12753376,
+        "sha256": "d992302d83f03367202d4200cbdf2f74e65cb36d1e553f5ce330e73f26949b45"
+      },
+      "tokenizer": {
+        "path": "rnnt/v4_rnnt_e2e_tokenizer.model",
+        "size": 14686,
+        "sha256": "f547bcb38e071694ef1ddb25d9d40c86b4ab88cd0b16ab9fd52f27dd52c48e39"
+      },
+      "coreML": {
+        "manifest": {
+          "path": "rnnt/coreml-experimental/mil-fp16/v4-rnnt.mlpackage/Manifest.json",
+          "size": 617,
+          "sha256": "7c878c71089f0624276a76f206ebc0300e69824c70d31fa8e8bf43e288a9c151"
+        },
+        "weights": {
+          "path": "rnnt/coreml-experimental/mil-fp16/v4-rnnt.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
+          "size": 475567744,
+          "sha256": "1257f5ae0a1db98d0a0ff847dbb21b5606b90a59d9aca3b2b0c5fb32a098df69"
+        }
+      }
+    }
+  },
+  {
+    "id": "gigaam-multilingual-v2-e2e-rnnt-coreml",
+    "name": "GigaAM Multilingual v2 E2E RNN-T · GPU",
+    "repository": "ai-babai/gigaam-multilingual-v2-onnx",
+    "revision": "66d38c6190c3048baa5307250e38f677db80af85",
+    "parameters": "776M",
+    "languages": ["ru", "en", "kk", "ky", "uz", "be", "fr", "es", "ba", "ka", "hy", "ro", "tk", "az", "tg", "de", "it", "nl", "pl", "pt", "tt"],
+    "files": {
+      "encoder": {
+        "path": "coreml-experimental/mil-fp16/multi-v2-rnnt.mlpackage/Data/com.apple.CoreML/model.mlmodel",
+        "size": 1078650,
+        "sha256": "470afcb24390d49d74af0f2da5c8bd1f93859da2278184cfedc0b78ec3f98e78"
+      },
+      "advance": {
+        "path": "multilingual_v2_rnnt_advance.onnx",
+        "size": 23009508,
+        "sha256": "7cba5f1245f9c14d2b9ec70c33d49b83babd864bb6753e8b6031dd4d7f1e80cc"
+      },
+      "tokenizer": {
+        "path": "multilingual_v2_rnnt_e2e_tokenizer.model",
+        "size": 54214,
+        "sha256": "3b049685e51a893350452f31613b47f4bd7640857f53facdf32266de82df3c0a"
+      },
+      "coreML": {
+        "manifest": {
+          "path": "coreml-experimental/mil-fp16/multi-v2-rnnt.mlpackage/Manifest.json",
+          "size": 617,
+          "sha256": "2c74106e707e0a911fe299e55fb31b6bfad3d44fa4e44364bbd3464ba3afc4d6"
+        },
+        "weights": {
+          "path": "coreml-experimental/mil-fp16/multi-v2-rnnt.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
+          "size": 1545926464,
+          "sha256": "dc4b319884b03d25e1410e3f320249b3224455e25048913c4378338447ea8340"
+        }
+      }
+    }
+  }
+]

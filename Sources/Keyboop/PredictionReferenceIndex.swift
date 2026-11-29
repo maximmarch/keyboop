@@ -5,11 +5,14 @@ struct PredictionReferenceIndex {
     struct Preferences: Equatable {
         let useField: Bool
         let glossary: String
+        var replyContext = false
+        var replyOCR = false
     }
 
     enum Source: String {
         case glossary = "prediction.glossary"
         case field = "prediction.fieldWord"
+        case reply = "prediction.replyWord"
     }
 
     enum Lookup {

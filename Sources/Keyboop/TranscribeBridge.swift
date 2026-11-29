@@ -1,7 +1,7 @@
 import Foundation
 import os
 
-/// Обёртка над `transcribe.cpp` (единый движок для GigaAM v3, Parakeet GGUF, Whisper, Qwen3-ASR, Canary и др.).
+/// Локальное распознавание через transcribe.cpp и ONNX Runtime.
 /// НЕ thread-safe — вызывать строго с одной очереди (`VoiceController.transcribeQueue`),
 /// кроме `requestAbort()` / `clearAbort()`, которые потокобезопасны.
 final class TranscribeBridge {
@@ -34,6 +34,7 @@ final class TranscribeBridge {
     }
 
     let modelPath: String
+    private var gigaAM: GigaAMONNX?
     private var model: OpaquePointer?
     private var session: OpaquePointer?
     private let abortState = AbortState()
@@ -60,10 +61,22 @@ final class TranscribeBridge {
         return max(1, min(6, ProcessInfo.processInfo.activeProcessorCount - 2))
     }()
 
-    init?(modelPath: String, forceCPU: Bool = false) {
-        _ = Self.initBackendsOnce
+    init?(modelPath: String, model: ModelDownloader.Model? = nil, forceCPU: Bool = false) {
         guard FileManager.default.fileExists(atPath: modelPath) else { return nil }
         self.modelPath = modelPath
+        if let model, model.gigaAMFiles != nil {
+            guard let gigaAM = GigaAMONNX(directory: modelPath, model: model, threads: Self.transcribeThreads,
+                                          forceCPU: forceCPU) else { return nil }
+            self.gigaAM = gigaAM
+            arch = "gigaam"
+            variant = model.id
+            backend = gigaAM.backend
+            supportedLanguages = model.languages
+            supportsLanguageDetect = model.capabilities.languageDetection
+            kbLog("GigaAM: \(model.id), backend=\(backend)")
+            return
+        }
+        _ = Self.initBackendsOnce
         guard load(forceCPU: forceCPU) else { return nil }
     }
 
@@ -87,11 +100,13 @@ final class TranscribeBridge {
     /// Безопасно с любого потока просит прервать текущий спекулятивный прогон распознавания.
     func requestAbort() {
         abortState.set(true)
+        gigaAM?.setAborted(true)
     }
 
     /// Сбрасывает флаг отмены перед финальной транскрибацией.
     func clearAbort() {
         abortState.set(false)
+        gigaAM?.setAborted(false)
     }
 
     private func load(forceCPU: Bool) -> Bool {
@@ -160,6 +175,10 @@ final class TranscribeBridge {
 
     /// Транскрибировать 16 kHz mono Float32 PCM. `language`: "ru" / "en" / "auto".
     func transcribe(samples: [Float], language: String) -> String {
+        if let gigaAM {
+            clearAbort()
+            return gigaAM.transcribe(samples: samples, language: language) ?? ""
+        }
         guard let session, !samples.isEmpty else { return "" }
         clearAbort()
 
@@ -178,6 +197,11 @@ final class TranscribeBridge {
     /// Лёгкий прогон живого превью (не сбрасывает флаг отмены: если пользователь уже отпустил
     /// хоткей, превью тут же прерывается и возвращает nil, чтобы не задерживать финал).
     func transcribePreview(samples: [Float], language: String) -> String? {
+        if let gigaAM {
+            guard !abortState.get() else { return nil }
+            let text = gigaAM.transcribe(samples: samples, language: language)
+            return abortState.get() ? nil : text
+        }
         guard let session, !samples.isEmpty, !abortState.get() else { return nil }
         let out = runSingleChunk(samples: samples, language: language, allowCPUFallback: false, activeSession: session)
         if abortState.get() || transcribe_was_aborted(session) {

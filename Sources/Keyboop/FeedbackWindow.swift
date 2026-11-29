@@ -490,6 +490,9 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
             c = ("typoUndo", t.undoHotkeyEnabled, "key", t.undoKeyCode, t.undoModifiers, "")
         case .wordCompletion:
             c = ("wordSuggestions", s.wordSuggestionsEnabled, "key", s.wordCompletionKeyCode, s.wordCompletionModifiers, "")
+        case .phraseCompletion:
+            c = ("phraseCompletion", s.wordSuggestionsEnabled && s.phraseCompletionKeyCode >= 0, "key",
+                 s.phraseCompletionKeyCode, s.phraseCompletionModifiers, "")
         }
         let combo = "\(c.mode)/\(c.keyCode)/\(c.mods)"
         return "\(c.key)=" + (c.on ? combo : "выкл(\(combo))") + c.tail

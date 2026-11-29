@@ -84,12 +84,15 @@ final class AppSettings {
             "wordCompletionEnabled": false,
             "predictionSystemSpellingEnabled": false,
             "predictionFieldWordsEnabled": false,
+            "predictionReplyContextEnabled": false,
+            "predictionReplyOCREnabled": false,
             "personalPredictionEnabled": false,
             "predictionGlossary": "",
             "nextWordEnabled": false,
             "predictionInfillEnabled": false,
             "predictiveLocalModelEnabled": false,
             "wordCompletionKeyCode": 48,
+            "phraseCompletionKeyCode": -1,
             "wordCompletionModifiers": Int(CGEventFlags.maskAlternate.rawValue),
             Key.sound: true,
             // Звук переключения — по умолчанию СИСТЕМНЫЙ Pop (решение автора 25.07: свой звук есть
@@ -181,7 +184,7 @@ final class AppSettings {
         set { d.set(newValue, forKey: "predictionInfillEnabled") }
     }
     var wordSuggestionsEnabled: Bool {
-        wordCompletionEnabled || nextWordEnabled || (predictiveLocalModelEnabled && predictionInfillEnabled)
+        wordCompletionEnabled || nextWordEnabled || predictionInfillEnabled
     }
     var personalPredictionEnabled: Bool {
         get { d.bool(forKey: "personalPredictionEnabled") }
@@ -195,8 +198,17 @@ final class AppSettings {
         get { d.string(forKey: "predictionGlossary") ?? "" }
         set { d.set(newValue, forKey: "predictionGlossary") }
     }
+    var predictionReplyContextEnabled: Bool {
+        get { d.bool(forKey: "predictionReplyContextEnabled") }
+        set { d.set(newValue, forKey: "predictionReplyContextEnabled") }
+    }
+    var predictionReplyOCREnabled: Bool {
+        get { d.bool(forKey: "predictionReplyOCREnabled") }
+        set { d.set(newValue, forKey: "predictionReplyOCREnabled") }
+    }
     var predictionReferencePreferences: PredictionReferenceIndex.Preferences {
-        .init(useField: predictionFieldWordsEnabled, glossary: predictionGlossary)
+        .init(useField: predictionFieldWordsEnabled, glossary: predictionGlossary,
+              replyContext: predictionReplyContextEnabled, replyOCR: predictionReplyOCREnabled)
     }
     var wordSuggestionPreferences: (Bool, Bool, Bool, Int, UInt64, PredictionReferenceIndex.Preferences) {
         (wordCompletionEnabled, nextWordEnabled, predictiveLocalModelEnabled,
@@ -209,6 +221,14 @@ final class AppSettings {
     var wordCompletionModifiers: UInt64 {
         get { UInt64(truncatingIfNeeded: d.integer(forKey: "wordCompletionModifiers")) }
         set { d.set(Int(truncatingIfNeeded: newValue), forKey: "wordCompletionModifiers") }
+    }
+    var phraseCompletionKeyCode: Int {
+        get { d.integer(forKey: "phraseCompletionKeyCode") }
+        set { d.set(newValue, forKey: "phraseCompletionKeyCode") }
+    }
+    var phraseCompletionModifiers: UInt64 {
+        get { UInt64(truncatingIfNeeded: d.integer(forKey: "phraseCompletionModifiers")) }
+        set { d.set(Int(truncatingIfNeeded: newValue), forKey: "phraseCompletionModifiers") }
     }
 
     /// Предиктивное переключение раскладки до первой буквы (по тексту у курсора, чату и памяти).

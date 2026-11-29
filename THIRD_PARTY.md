@@ -55,6 +55,7 @@ Copyright (c) 2026 The transcribe.cpp authors
 
 Основные семейства и лицензии моделей каталога:
 - **GigaAM v3** (SberDevices / Salute, GGUF-порт `handy-computer`) — **MIT**
+- **GigaAM v4** и **GigaAM Multilingual v2** (ai-sage) — **MIT**. Keyboop загружает INT8-экспорты ONNX или экспериментальные FP16-энкодеры Core ML проекта ai-babai. [GigaAM v4 ONNX](https://huggingface.co/ai-babai/gigaam-v4-onnx) · [GigaAM Multilingual v2 ONNX](https://huggingface.co/ai-babai/gigaam-multilingual-v2-onnx)
 - **NVIDIA Parakeet TDT / Canary** (GGUF-порт `handy-computer`) — **CC-BY-4.0**
 - **NVIDIA Nemotron Streaming ASR** (GGUF-порт `handy-computer`) — **OpenMDW-1.1**
 - **Whisper** (OpenAI / `handy-computer`) — **MIT / Apache-2.0**
@@ -62,8 +63,8 @@ Copyright (c) 2026 The transcribe.cpp authors
 - **Voxtral Realtime** (Mistral / `handy-computer`) — **Apache-2.0**
 - **Orukeet** (`handy-computer`) — **CC-BY-SA-4.0**
 
-Точная лицензия и ссылка на репозиторий указаны у каждой записи в
-`Sources/Keyboop/Resources/models-catalog.json`.
+Репозитории и версии файлов закреплены в каталогах
+`Sources/Keyboop/Resources/models-catalog.json` и `Sources/Keyboop/Resources/gigaam-onnx-catalog.json`.
 
 ## 4. Языковые данные (триграммы и словари RU/EN)
 
@@ -107,11 +108,13 @@ OpenSubtitles 2018 проекта FrequencyWords (Hermit Dave). Keyboop прео
 - [OpenSubtitles](https://www.opensubtitles.org/), P. Lison and J. Tiedemann, “OpenSubtitles2016: Extracting Large Parallel Corpora from Movie and TV Subtitles”, LREC 2016.
 - [Лицензия CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)
 
-`next_words.json` использует данные WM Keyboard (Wasi Master). Взяты
+`next_words.json` и `infill_words.json` используют данные WM Keyboard (Wasi Master). Взяты
 `{ru,en}_bigrams.txt.gz` и `{ru,en}_trigrams.txt.gz` из каталогов соответствующих языков.
 Исходные таблицы основаны на Leipzig Corpora Collection (Universität Leipzig,
 CC BY 4.0) и предложениях участников Tatoeba (CC BY 2.0 FR / CC0). Keyboop
 отбирает по одному продолжению и дополняет результат собственными фразами.
+Для вставки между словами сравниваются частоты возможных вставок и частота
+соседства двух исходных слов без вставки.
 
 - [WM Keyboard, источники и лицензии по файлам](https://github.com/wasi-master/wmkeyboard-data/blob/663e989ac1de7505a103b2ebdbdc7aa6f4c4d9b5/data/README.md)
 - [Leipzig Corpora Collection](https://wortschatz.uni-leipzig.de/en/download), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
