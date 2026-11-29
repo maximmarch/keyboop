@@ -1,0 +1,54 @@
+name: Verify GigaAM streaming weights
+on:
+  push:
+    branches: [codex/gigaam-stream-validation]
+permissions:
+  contents: read
+jobs:
+  recognition:
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Compile the production native library
+        run: ./tools/package-sage.sh "$RUNNER_TEMP/Keyboop.app" -
+      - name: Verify published model files and recognize speech
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/stream"
+          mkdir -p "$root/cpu" "$root/gpu"
+          root_url=https://huggingface.co/ai-babai/gigaam-v4-onnx/resolve
+          cpu="$root_url/868283a297ad4a85b73ad06a080950d0e0aec07e/rnnt-streaming-640ms"
+          gpu="$root_url/43afef6286ce01771b979dd0c3e817eede012a6b/rnnt-streaming-640ms/coreml-experimental/mil-fp16"
+          n=v4_rnnt_640ms
+          download() {
+            mkdir -p "$(dirname "$2/$3")"
+            curl -fLsS --retry 2 --max-time 300 "$1/$3" -o "$2/$3"
+            echo "ASSET $(stat -f %z "$2/$3") $(shasum -a 256 "$2/$3" | cut -d ' ' -f1) $3"
+          }
+          for file in "${n}_stream_frontend.onnx" "${n}_stream_step.int8.onnx" "${n}_e2e_decoder.onnx" "${n}_e2e_joint.onnx" "${n}_e2e_tokenizer.model"; do
+            download "$cpu" "$root/cpu" "$file"
+          done
+          for file in Manifest.json Data/com.apple.CoreML/model.mlmodel Data/com.apple.CoreML/weights/weight.bin; do
+            download "$gpu" "$root/gpu" "${n}_stream_step.mlpackage/$file"
+          done
+          for file in "${n}_stream_frontend.onnx" "${n}_e2e_decoder.onnx" "${n}_e2e_joint.onnx"; do
+            download "$gpu" "$root/gpu" "$file"
+          done
+          cp "$root/cpu/${n}_e2e_tokenizer.model" "$root/gpu/"
+          xcrun coremlcompiler compile "$root/gpu/${n}_stream_step.mlpackage" "$root/gpu"
+          wav="$root/ru_ru_0035.wav"
+          curl -fLsS --retry 2 --max-time 60 https://huggingface.co/datasets/FluidInference/fleurs-full/resolve/5fefe5adc6ecf40ed0e96219a3421441593c44e9/ru_ru/ru_ru_0035.wav -o "$wav"
+          echo "2c8f20173ae1a95bc712ec8ee2bc4dc0ef023111ff11acabbebd4e76a8e0dff7  $wav" | shasum -a 256 -c -
+          library="$RUNNER_TEMP/Keyboop.app/Contents/Helpers/sage/libKeyboopGigaAM.dylib"
+          for kind in cpu gpu; do
+            args=(--wav "$wav")
+            if [[ "$kind" == gpu ]]; then args+=(--encoder "$root/gpu/${n}_stream_step.mlmodelc" --cpu-only); fi
+            python3 Tests/GigaAMStreaming/run.py "$library" --models "$root/$kind" "${args[@]}" | tee "$root/$kind.log"
+            python3 - "$root/$kind.log" <<'PY'
+          import re,sys
+          text=open(sys.argv[1]).read().lower()
+          words=set(re.findall("[а-яё]+",text.partition("parity:")[2]))
+          assert len(words.intersection({"медитации","энергетические","сознания","чакры","йога","божеств"})) >= 4, text
+          PY
+          done

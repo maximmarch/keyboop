@@ -1,6 +1,7 @@
 #include <Accelerate/Accelerate.h>
 #import <CoreML/CoreML.h>
 #include <onnxruntime_cxx_api.h>
+#include "GigaAMLanguage.h"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include "GigaAMStreamCoreML.hpp"
 
 namespace {
 
@@ -22,7 +24,6 @@ constexpr int windowSize = 320;
 constexpr int hopSize = 160;
 constexpr int melBins = 64;
 constexpr int frequencyBins = windowSize / 2 + 1;
-constexpr int languageSlots = 32;
 
 using CoreMLPredictor = void *(*)(void *context, void *model, void *inputs);
 
@@ -280,13 +281,12 @@ struct Recognizer {
         return encoder.Run(runOptions, encoderInputs, inputs, encoder.GetInputCount(), encoderOutputs, 2);
     }
 
-    void run(const float *pcm, int count, int languageSlot) {
+    void run(const float *pcm, int count, uint32_t languageMask) {
         const int paddedCount = std::max(count, sampleRate);
         const int64_t frames = 1 + (paddedCount - windowSize) / hopSize;
         auto features = frontend.compute(pcm, count, frames, cancelled);
         checkCancellation(cancelled);
-        std::array<float, languageSlots> language{};
-        language[std::clamp(languageSlot, 0, languageSlots - 1)] = 1;
+        auto language = languageVector(languageMask);
         auto encoded = coreML ? encodeCoreML(coreML, features.data(), frames, language, predictor, predictionContext)
                               : encodeONNX(features, frames, language);
         checkCancellation(cancelled);
@@ -308,7 +308,40 @@ struct Recognizer {
     }
 };
 
+#include "GigaAMStream.hpp"
+
 }  // namespace
+
+extern "C" void *keyboop_gigaam_stream_open(const char *frontend, const char *encoder, const char *decoder,
+                                             const char *joint, const char *tokenizer, int threads, bool cpuOnly) {
+    try {
+        if (!frontend || !encoder || !decoder || !joint || !tokenizer || threads < 1) return nullptr;
+        return new GigaAMStream(frontend, encoder, decoder, joint, tokenizer, threads, cpuOnly);
+    } catch (const std::exception &error) {
+        std::fprintf(stderr, "Keyboop GigaAM stream open: %s\n", error.what());
+        return nullptr;
+    }
+}
+
+extern "C" void keyboop_gigaam_stream_close(void *stream) { delete static_cast<GigaAMStream *>(stream); }
+extern "C" void keyboop_gigaam_stream_reset(void *stream) {
+    if (stream) static_cast<GigaAMStream *>(stream)->reset();
+}
+extern "C" bool keyboop_gigaam_stream_begin(void *stream) {
+    return stream && static_cast<GigaAMStream *>(stream)->begin();
+}
+extern "C" void keyboop_gigaam_stream_abort(void *stream, bool value) {
+    if (stream) static_cast<GigaAMStream *>(stream)->abort(value);
+}
+extern "C" void keyboop_gigaam_stream_set_predictor(void *stream, void *context, CoreMLPredictor callback) {
+    if (stream) static_cast<GigaAMStream *>(stream)->setPredictor(context, callback);
+}
+extern "C" const char *keyboop_gigaam_stream_feed(void *stream, const float *pcm, int count) {
+    return stream ? static_cast<GigaAMStream *>(stream)->process(pcm, count, false) : nullptr;
+}
+extern "C" const char *keyboop_gigaam_stream_finish(void *stream) {
+    return stream ? static_cast<GigaAMStream *>(stream)->process(nullptr, 0, true) : nullptr;
+}
 
 extern "C" void *keyboop_gigaam_open(const char *encoder, const char *advance, const char *tokenizer, int threads) {
     try {
@@ -347,15 +380,20 @@ extern "C" void keyboop_gigaam_set_predictor(void *recognizer, void *context, Co
     model.predictor = predictor;
 }
 
-extern "C" const char *keyboop_gigaam_run(void *recognizer, const float *pcm, int count, int languageSlot) {
+extern "C" const char *keyboop_gigaam_run_with_language_mask(void *recognizer, const float *pcm, int count, uint32_t languageMask) {
     auto &model = *static_cast<Recognizer *>(recognizer);
     try {
-        model.run(pcm, count, languageSlot);
+        model.run(pcm, count, languageMask);
         return model.text.c_str();
     } catch (const std::exception &error) {
         std::fprintf(stderr, "Keyboop GigaAM: %s\n", error.what());
         return nullptr;
     }
+}
+
+extern "C" const char *keyboop_gigaam_run(void *recognizer, const float *pcm, int count, int languageSlot) {
+    return keyboop_gigaam_run_with_language_mask(recognizer, pcm, count,
+                                                 uint32_t{1} << std::clamp(languageSlot, 0, languageSlots - 1));
 }
 
 extern "C" void keyboop_gigaam_abort(void *recognizer, bool abort) {
