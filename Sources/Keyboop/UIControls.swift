@@ -1,6 +1,18 @@
 import AppKit
 import UniformTypeIdentifiers
 
+extension ModelDownloader {
+    func canStartDownload(from window: NSWindow?) -> Bool {
+        guard downloadingName != nil else { return true }
+        if let window, window.isVisible {
+            let alert = NSAlert()
+            alert.messageText = L10n.t("voice.anotherDownload")
+            alert.beginSheetModal(for: window)
+        }
+        return false
+    }
+}
+
 extension NSOpenPanel {
     static func chooseGGUF(for window: NSWindow, completion: @escaping (URL) -> Void) {
         let panel = NSOpenPanel()

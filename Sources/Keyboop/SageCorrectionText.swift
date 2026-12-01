@@ -182,6 +182,20 @@ enum SageCorrectionText {
         return result
     }
 
+    /// A general-purpose editor may rephrase prose. Protect identifiers and factual markers
+    /// on the built-in proofreading preset without imposing SAGE's edit-distance limit.
+    static func preservesDictationFacts(_ original: String, _ edited: String) -> Bool {
+        func technicalWords(_ text: String) -> [String] {
+            identifiers(in: text).filter { word in
+                word.contains("_") || word.contains(where: \.isNumber) ||
+                word.dropFirst().contains(where: \.isUppercase)
+            }
+        }
+        return preservesMeaningMarkers(original, edited) &&
+            protectedFragments(in: original) == protectedFragments(in: edited) &&
+            technicalWords(original) == technicalWords(edited)
+    }
+
     private static func protectedFragments(in text: String) -> [String] {
         TypographyContextAnalyzer.findProtectedRanges(in: text).map { String(text[$0]) }
     }
@@ -196,8 +210,8 @@ enum SageCorrectionText {
         (?:\h*(?:[%‰‱\p{Sc}]|°\h*\p{L}*|[\p{L}\p{No}]+(?:[/·][\p{L}\p{No}]+)*))?
         """#,
         options: [.caseInsensitive, .allowCommentsAndWhitespace])
-    private static let wordPattern = try! NSRegularExpression(pattern: #"[\p{L}\p{N}]+"#)
-    private static let negations: Set<String> = ["не", "ни", "нет", "нельзя", "без", "никогда", "никто", "ничто", "нигде"]
+    private static let wordPattern = try! NSRegularExpression(pattern: #"[\p{L}\p{N}]+(?:['’][\p{L}]+)*"#)
+    private static let negations: Set<String> = ["не", "ни", "нет", "нельзя", "без", "никогда", "никто", "ничто", "нигде", "no", "not", "never", "without", "cannot"]
 
     private static func preservesMeaningMarkers(_ original: String, _ corrected: String) -> Bool {
         func markers(_ text: String) -> (quantities: [String], negationPositions: [Int: String]) {
@@ -208,8 +222,8 @@ enum SageCorrectionText {
             }
             var positions: [Int: String] = [:]
             for (index, match) in wordPattern.matches(in: text, range: range).enumerated() {
-                let word = source.substring(with: match.range).lowercased()
-                if negations.contains(word) { positions[index] = word }
+                let word = source.substring(with: match.range).lowercased().replacingOccurrences(of: "’", with: "'")
+                if negations.contains(word) || word.hasSuffix("n't") { positions[index] = word }
                 else if word.hasPrefix("не") || word.hasPrefix("ни") { positions[index] = String(word.prefix(2)) }
             }
             return (quantities, positions)

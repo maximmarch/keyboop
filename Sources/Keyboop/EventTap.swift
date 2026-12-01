@@ -502,9 +502,9 @@ final class EventTap {
             // Теперь у нас есть право сдаться. Три таймаута за минуту — и мы снимаем тап совсем,
             // честно говорим об этом в строке меню и ждём решения человека. Лучше временно не
             // работать, чем держать чужой Mac в заложниках.
-            tapTimeouts.append(ProcessInfo.processInfo.systemUptime)
-            tapTimeouts.removeAll { ProcessInfo.processInfo.systemUptime - $0 > tapStormWindow }
-            if type == .tapDisabledByTimeout, tapTimeouts.count >= tapStormLimit {
+            let now = ProcessInfo.processInfo.systemUptime
+            if InputEventPolicy.reachedTimeoutLimit(type, at: now, window: tapStormWindow,
+                                                    limit: tapStormLimit, timestamps: &tapTimeouts) {
                 tapTimeouts.removeAll()
                 suspensions += 1
                 teardown()
@@ -846,6 +846,12 @@ final class EventTap {
             // sink живёт РОВНО на время колбэка: proxy валиден только здесь (Apple: использовать
             // его после возврата нельзя). Engine принимает его как обычное замыкание и не хранит.
             let post: (CGEvent) -> Void = { $0.tapPostEvent(proxy) }
+            // Invalidate an older write before the handler can arm a new one for THIS key.
+            let navigates = event.flags.contains(.maskCommand) || event.flags.contains(.maskControl)
+                || [36, 48, 76, 115, 116, 119, 121, 123, 124, 125, 126].contains(keyCode)
+            if navigates || !chars.isEmpty || keyCode == 51 || keyCode == 117 {
+                TextReplacer.Target.noteUserEdit()
+            }
             let eventTime = Self.eventUptime(event)
             if handler?.handleKeyDown(keyCode: keyCode, characters: chars, flags: event.flags,
                                       eventTime: eventTime, post: post) == true {
@@ -855,12 +861,7 @@ final class EventTap {
             // keyUp когда-то потерялся (переключение из приложения с зажатой клавишей), запись в
             // наборе съела бы отпускание СЛЕДУЮЩЕГО, честного нажатия. Так набор самоизлечивается.
             swallowedDownKeyCodes.remove(keyCode)
-            if event.flags.contains(.maskCommand) || event.flags.contains(.maskControl)
-                || [36, 48, 76, 115, 116, 119, 121, 123, 124, 125, 126].contains(keyCode) {
-                TextReplacer.Target.invalidateFocus()
-            } else if !chars.isEmpty || keyCode == 51 || keyCode == 117 {
-                TextReplacer.Target.noteUserEdit()
-            }
+            if navigates { TextReplacer.Target.invalidateFocus() }
             engine?.scheduleSageTyping(chars, flags: event.flags, at: eventTime)
         case .keyUp:
             // ⚠️ Отдельной ветки «глотаем keyUp у LANG1» здесь больше нет (28.07): она глотала

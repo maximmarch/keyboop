@@ -125,6 +125,7 @@ final class PredictionRuntime {
     private lazy var infillClient = PredictiveLocalModel()
     private var idleTimer: DispatchSourceTimer?
     private var memoryPressure: DispatchSourceMemoryPressure?
+    private var underMemoryPressure = false
     private var healthRequest: URLSessionDataTask?
     private var retryAfter = DispatchTime.now()
 
@@ -148,15 +149,18 @@ final class PredictionRuntime {
         configuration.httpShouldSetCookies = false
         health = URLSession(configuration: configuration, delegate: LoopbackModelRequestDelegate(), delegateQueue: nil)
 
-        let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: queue)
+        let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: queue)
         pressure.setEventHandler { [weak self] in
-            guard let self, self.process != nil else { return }
-            self.stopServer()
+            guard let self, let status = self.memoryPressure?.data else { return }
+            self.underMemoryPressure = !status.intersection([.warning, .critical]).isEmpty
+            guard self.underMemoryPressure else { return }
             self.retryAfter = .now() + .seconds(15)
+            guard self.process != nil else { return }
+            self.stopServer()
             self.showStandby()
         }
-        pressure.resume()
         memoryPressure = pressure
+        pressure.resume()
         if purpose == .dictation {
             enabled = true
             state = isInstalled ? "installed" : "missing"
@@ -232,6 +236,13 @@ final class PredictionRuntime {
                 return PredictionConnection(baseURL: URL(string: "http://127.0.0.1:18181")!, apiKey: nil, modelID: nil)
             }
             return managedConnection()
+        }
+    }
+
+    func prepareForDictation() {
+        queue.async { [self] in
+            guard purpose == .dictation, enabled, !underMemoryPressure, isInstalled else { return }
+            _ = managedConnection()
         }
     }
 

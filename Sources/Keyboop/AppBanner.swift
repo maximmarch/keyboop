@@ -17,26 +17,21 @@ final class AppBanner {
     private var restX: CGFloat = 0          // x в покое (для свайпа/возврата)
 
     /// Показать баннер. `actions` пусто → инфо-тост. `autoDismiss` > 0 → сам скроется через N сек.
-    /// `onClose` — только явный × (для update-баннера это именно «отказаться»).
     /// `onAbandon` — вопрос исчез без ответа: ×, свайп, замена, таймер или программный dismiss.
-    var onClose: (() -> Void)?
     private var onAbandon: (() -> Void)?
 
     func show(title: String, body: String, actions: [Action] = [], autoDismiss: TimeInterval = 0,
               shouldPresent: (() -> Bool)? = nil,
-              onClose: (() -> Void)? = nil, onAbandon: (() -> Void)? = nil) {
+              onAbandon: (() -> Void)? = nil) {
         DispatchQueue.main.async {
             guard shouldPresent?() != false else { return }
             self.present(title: title, body: body, actions: actions, autoDismiss: autoDismiss,
-                         onClose: onClose, onAbandon: onAbandon)
+                         onAbandon: onAbandon)
         }
     }
 
     func dismiss() {
-        // Replacement/таймер/programmatic dismiss не означают явный отказ update-баннеру, поэтому
-        // `onClose` лишь забываем. Нейтральный lifecycle callback обучения при этом обязан сработать.
         let abandon = onAbandon
-        onClose = nil
         onAbandon = nil
         dismissTimer?.invalidate(); dismissTimer = nil
         guard let p = panel else { abandon?(); return }
@@ -50,11 +45,10 @@ final class AppBanner {
     // MARK: present
 
     private func present(title: String, body: String, actions: [Action], autoDismiss: TimeInterval,
-                         onClose newOnClose: (() -> Void)?, onAbandon newOnAbandon: (() -> Void)?) {
+                         onAbandon newOnAbandon: (() -> Void)?) {
         // Один panel на всё приложение: новая плашка заменяет старую. Сначала сообщаем владельцу
         // старой, что ответа уже не будет, и только затем привязываем callback новой.
         dismiss(); dismissTimer?.invalidate()
-        onClose = newOnClose
         onAbandon = newOnAbandon
         let (content, width, height) = makeContent(title: title, body: body, actions: actions, solidDarkBG: true)
 
@@ -311,27 +305,13 @@ final class AppBanner {
         let h = actionHandlers[safe: s.tag]
         kbLog("баннер: нажата кнопка \(s.tag)\(h == nil ? " — обработчика нет!" : "")")
         // Кнопка — явный ответ: ни ×-отказ, ни lifecycle-abandon здесь срабатывать не должны.
-        onClose = nil
         onAbandon = nil
         dismiss(); h?()
     }
-    @objc private func closeTapped() {
-        kbLog("баннер: закрыт крестиком")
-        // ⚠️ КРЕСТИК ЭТО ОТВЕТ «НЕТ», А НЕ «СПРЯТАТЬ» (отзыв #125, 11.08.2026). Дословно: «от
-        // обновления нельзя отказаться, даже если нажимаешь крестик, оно устанавливается при
-        // перезапуске. Для приложения, которое имеет доступ к клавиатуре, это очень неприятно».
-        // Он прав, и это вопрос доверия, а не удобства: закрыв окно, человек считает, что сказал
-        // «нет», и обязан получить именно «нет». Кто показал плашку, тот и решает, что значит отказ.
-        let explicitClose = onClose
-        onClose = nil
-        dismiss()           // вызывает нейтральный onAbandon, если он есть
-        explicitClose?()    // только × означает явный отказ владельцу onClose
-    }
+    @objc private func closeTapped() { dismiss() }
 
-    /// Успешный свайп закрывает вопрос без ответа, но НЕ равен явному отказу update-баннеру.
     private func abandonOwner() {
         let cb = onAbandon
-        onClose = nil
         onAbandon = nil
         cb?()
     }

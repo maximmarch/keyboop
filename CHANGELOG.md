@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Verify the field and expected suffix before deferred replacements. Keep modified shortcuts available to the target app. Deliver consecutive dictations in recording order and offer the finished text when the field changes.
+- Isolate call capture and conversion by session, recover usable speech after microphone loss, mix media tracks when available, and handle unsupported decoders without terminating the application.
+- Preserve personal files when repairing speech models, recover abandoned downloads, and protect audio attachments and personal history across interrupted writes or unavailable keys.
+- Defer unattended restarts during recording and other active work, honor manual update selection before staging, and surface download, permission and shortcut errors.
+- Build and verify the arm64 application on pull requests and main pushes. Replace a fixed build destination only after the new bundle passes signing checks.
+
 - List GigaAM v4 (Russian and English) and GigaAM Multilingual v2 (21 languages) once each in Settings. Keyboop installs their weights separately and selects the CPU or Core ML package for the Mac. Existing installations continue to work. Choosing **Update** on an older package checks its replacement before removing the previous copy.
 - Add stateful 640 ms streaming for both GigaAM models. Each packet reuses the encoder and decoder state, and releasing the dictation key flushes the final words. Multilingual v2 can reuse a prepared local package or build one from the official weights on Apple Silicon.
 - Add a Russian + English language hint to GigaAM Multilingual v2 for mixed-language dictation, file imports and calls.

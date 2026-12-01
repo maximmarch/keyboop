@@ -127,8 +127,14 @@ final class TypographyCoordinator {
         let replSuffix = patch.replacementSuffix
         let bundleID = resolvedContext.bundleID
 
-        TextReplacer.replace(deleteCount: patch.deleteCount, with: replSuffix, firstKeySettleMicros: 35_000) { [weak self] in
+        TextReplacer.replaceChecked(suffix: origSuffix, with: replSuffix, settle: 35_000) { [weak self] applied in
             guard let self else {
+                endSynthetic()
+                return
+            }
+            guard applied else {
+                self.isApplying = false
+                self.lastUndoEntry = nil
                 endSynthetic()
                 return
             }
@@ -173,16 +179,16 @@ final class TypographyCoordinator {
         lastUndoEntry = nil
         beginSynthetic()
 
-        TextReplacer.replace(
-            deleteCount: entry.replacedSuffix.count,
+        TextReplacer.replaceChecked(
+            suffix: entry.replacedSuffix,
             with: entry.originalSuffix,
-            firstKeySettleMicros: 35_000
-        ) { [weak self] in
+            settle: 35_000
+        ) { [weak self] applied in
             guard let self else {
                 endSynthetic()
                 return
             }
-            if self.typingTail.hasSuffix(entry.replacedSuffix) {
+            if applied && self.typingTail.hasSuffix(entry.replacedSuffix) {
                 self.typingTail.removeLast(entry.replacedSuffix.count)
                 self.typingTail += entry.originalSuffix
                 self.trimTail()

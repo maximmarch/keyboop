@@ -43,12 +43,13 @@ extension TextReplacer {
         private let readSnapshot: (Bool) -> Snapshot?
 
         init(readCaret: Bool, frontPID: pid_t?, frontmost: @escaping () -> pid_t?,
-             readSnapshot: @escaping (Bool) -> Snapshot?) {
+             readSnapshot: @escaping (Bool) -> Snapshot?, initialSnapshot: Snapshot? = nil) {
             requiresCaret = readCaret
             (generation, editGeneration) = Self.lock.withLock { (Self.focusGeneration, Self.editGeneration) }
             self.frontPID = frontPID
             self.frontmost = frontmost
             self.readSnapshot = readSnapshot
+            if let initialSnapshot { initial = initialSnapshot; return }
             ready.enter()
             Self.probes.async { [self] in
                 if generationIsCurrent { initial = readSnapshot(readCaret) }
@@ -58,10 +59,10 @@ extension TextReplacer {
 
         static func updateFrontPID(_ pid: pid_t?) { lock.withLock { cachedFrontPID = pid } }
 
-        static func capture(readCaret: Bool = true) -> Target {
+        static func capture(readCaret: Bool = true, matching original: Snapshot? = nil) -> Target {
             let frontmost = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
             return Target(readCaret: readCaret, frontPID: lock.withLock { cachedFrontPID },
-                          frontmost: frontmost, readSnapshot: snapshot)
+                          frontmost: frontmost, readSnapshot: snapshot, initialSnapshot: original)
         }
 
         static func noteUserEdit() { lock.withLock { editGeneration &+= 1 } }
@@ -69,7 +70,7 @@ extension TextReplacer {
         static func invalidateFocus() { lock.withLock { focusGeneration &+= 1 } }
 
         var generationIsCurrent: Bool {
-            Self.lock.withLock { generation == Self.focusGeneration && (!requiresCaret || editGeneration == Self.editGeneration) }
+            Self.lock.withLock { generation == Self.focusGeneration && editGeneration == Self.editGeneration }
         }
 
         /// Reprobe long writes for focus changes initiated by the receiving application itself.
@@ -90,6 +91,37 @@ extension TextReplacer {
             return initial.receiver
         }
 
+        /// A replacement initiated by the event tap can precede the application's handling
+        /// of that key. Check the actual suffix after the settle interval, on the synthesis queue.
+        func replacementSite(_ suffix: String, alternate: String?,
+                             readText: (AXUIElement, CFRange) -> String? = Target.readSuffix) -> (pid: pid_t, selected: Bool)? {
+            ready.wait()
+            guard generationIsCurrent, let frontPID, frontmost() == frontPID, let initial,
+                  let current = readSnapshot(true), initial.matches(current, requireCaret: requiresCaret),
+                  let range = current.selection, range.location >= 0, !suffix.isEmpty,
+                  range.length == 0 || (!requiresCaret && SpotlightWatch.ownsSelection(in: current.receiver)) else { return nil }
+            let count = suffix.utf16.count
+            guard range.location >= count else { return nil }
+            let span = CFRange(location: range.location - count, length: count)
+            guard let found = readText(current.field, span),
+                  found == suffix || found == alternate, generationIsCurrent else { return nil }
+            return (current.receiver, range.length > 0)
+        }
+
+        private static func readSuffix(field: AXUIElement, range: CFRange) -> String? {
+            guard range.location >= 0, range.length >= 0 else { return nil }
+            var span = range
+            guard let arg = AXValueCreate(.cfRange, &span) else { return nil }
+            var value: CFTypeRef?
+            if AXUIElementCopyParameterizedAttributeValue(field, kAXStringForRangeParameterizedAttribute as CFString,
+                                                         arg, &value) == .success, let text = value as? String {
+                return text
+            }
+            guard let text = attribute(field, kAXValueAttribute) as? NSString,
+                  span.location <= text.length, span.length <= text.length - span.location else { return nil }
+            return text.substring(with: NSRange(location: span.location, length: span.length))
+        }
+
         private static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
             var value: CFTypeRef?
             guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
@@ -101,7 +133,7 @@ extension TextReplacer {
             return unsafeDowncast(value as AnyObject, to: AXUIElement.self)
         }
 
-        private static func snapshot(readCaret: Bool) -> Snapshot? {
+        static func snapshot(readCaret: Bool) -> Snapshot? {
             let sys = AXUIElementCreateSystemWide()
             AXUIElementSetMessagingTimeout(sys, 0.05)
             guard let field = element(attribute(sys, kAXFocusedUIElementAttribute)) else { return nil }
@@ -141,4 +173,46 @@ extension TextReplacer {
                             selection: selection, nearbyTextHash: nearbyTextHash)
         }
     }
+}
+
+extension TextReplacer.Target {
+    /// An edit receipt is produced only when the receiving field acknowledges the exact
+    /// text and selection. Posting a keyboard event alone is not an acknowledgement.
+    struct DictationReceipt {
+        let before: TextReplacer.Target
+        let after: TextReplacer.Target
+    }
+
+    func rebased(through receipts: [DictationReceipt]) -> TextReplacer.Target {
+        var current = self
+        for receipt in receipts {
+            current.ready.wait()
+            receipt.before.ready.wait()
+            guard current.generationIsCurrent, receipt.before.generationIsCurrent,
+                  current.frontPID == receipt.before.frontPID,
+                  let captured = current.initial, let origin = receipt.before.initial,
+                  captured.matches(origin, requireCaret: true) else { continue }
+            current = receipt.after
+        }
+        return current
+    }
+
+    /// Called away from the main queue after the posted input has had time to reach the editor.
+    func confirmedInsertion(_ text: String,
+                            readText: (AXUIElement, CFRange) -> String? = TextReplacer.Target.readSuffix) -> DictationReceipt? {
+        ready.wait()
+        guard generationIsCurrent, let frontPID, frontmost() == frontPID,
+              let initial, let start = initial.selection?.location,
+              !text.isEmpty, let current = readSnapshot(true),
+              initial.matches(current, requireCaret: false),
+              let end = current.selection, end.length == 0,
+              end.location >= start, end.location - start == text.utf16.count,
+              readText(current.field, CFRange(location: start, length: end.location - start)) == text,
+              generationIsCurrent else { return nil }
+        let next = TextReplacer.Target(readCaret: true, frontPID: frontPID, frontmost: frontmost,
+                                       readSnapshot: readSnapshot, initialSnapshot: current)
+        guard generation == next.generation, editGeneration == next.editGeneration else { return nil }
+        return DictationReceipt(before: self, after: next)
+    }
+
 }

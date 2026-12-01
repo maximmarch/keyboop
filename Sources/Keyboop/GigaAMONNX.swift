@@ -225,6 +225,11 @@ final class GigaAMONNX {
             let compiled = try MLModel.compileModel(at: package)
             defer { try? fm.removeItem(at: compiled) }
             if fm.fileExists(atPath: cached.path) {
+                let old = try fm.attributesOfItem(atPath: cached.path)
+                guard old[.type] as? FileAttributeType == .typeDirectory else { throw CocoaError(.fileWriteFileExists) }
+                let generated = Set(try fm.subpathsOfDirectory(atPath: compiled.path))
+                try ModelDownloader.preserveSidecars(from: cached, into: compiled,
+                                                     owned: generated.union(ModelDownloader.compiledEncoderFiles))
                 _ = try fm.replaceItemAt(cached, withItemAt: compiled)
             } else {
                 try fm.moveItem(at: compiled, to: cached)

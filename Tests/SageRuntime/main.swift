@@ -143,6 +143,16 @@ func proofread(_ text: String, isCurrent: Bool = true) -> String {
 }
 precondition(proofread(dictation) == correctedDictation)
 precondition(proofread(dictation + "\r\nReview PR 42.") == correctedDictation + "\r\nReview PR 42.")
+let starts = temp.appendingPathComponent("helper-starts")
+try helperScript("""
+    echo started >> "\(starts.path)"
+    while IFS= read -r line; do
+        printf '%s\\n' '\(tokens)'
+    done
+    """)
+let repeated = Array(repeating: dictation, count: 6)
+precondition(proofread(repeated.joined(separator: "\n")) == Array(repeating: correctedDictation, count: 6).joined(separator: "\n"))
+precondition(try! String(contentsOf: starts, encoding: .utf8) == "started\n")
 precondition(proofread(dictation, isCurrent: false) == dictation)
 precondition(proofread("Я отправлю форму № 42.") == "Я отправлю форму № 42.")
 try helperScript("exit 3")

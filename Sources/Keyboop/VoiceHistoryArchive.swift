@@ -52,6 +52,7 @@ struct VoiceHistoryArchive {
 
     mutating func commit(_ proposed: [HistoryEntry], to url: URL, key: () -> SymmetricKey?,
                          newClip: (id: String, write: () throws -> Void)? = nil,
+                         legacyOrphans: ((Set<String>) throws -> Set<String>)? = nil,
                          write: (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) },
                          deleteClip: (String) -> Bool) -> VoiceHistorySaveResult {
         guard !unavailable else { return .unavailable }
@@ -95,8 +96,19 @@ struct VoiceHistoryArchive {
                 if let verified { pending = verified }
                 else { try FileManager.default.moveItem(at: journal, to: journal.appendingPathExtension(UUID().uuidString)) }
             }
+            if let legacyOrphans {
+                cleanupCandidates.formUnion(try legacyOrphans(Set(entries.compactMap(\.audio))).subtracting(referenced))
+            }
             if !cleanupCandidates.isSubset(of: pending) {
                 guard let k = key() else { return .unavailable }
+                // The very first entry may already carry an attachment. Establish the
+                // encrypted base snapshot before journaling so restart can authenticate it.
+                if ciphertext == nil {
+                    let empty = try JSONEncoder().encode(entries)
+                    guard let initial = try AES.GCM.seal(empty, using: k).combined else { return .encryptionFailed }
+                    try write(initial, url)
+                    ciphertext = initial
+                }
                 pending.formUnion(cleanupCandidates)
                 let clear = try JSONEncoder().encode(pending)
                 let box = try AES.GCM.seal(clear, using: k, authenticating: Self.cleanupContext)

@@ -65,11 +65,15 @@ enum Changelog {
     static let releases: [Release] = [
         Release(version: nil,
             ru: [
+                "Диктовки вставляются в порядке записи. Если поле изменилось, готовый текст можно забрать отдельно. Автозамена проверяет текст у курсора перед удалением.",
+                "Исправлены остановка записи звонков, импорт аудио и восстановление модели с посторонними файлами в её папке. Тихое обновление ждёт завершения записи.",
                 "В разделе «Модели» у GigaAM v4 и GigaAM Multilingual v2 теперь по одной строке. Keyboop сам выбирает пакет для CPU или GPU. Веса устанавливаются отдельно от приложения.",
                 "Ранее установленной моделью можно пользоваться сразу. Если в её строке появилась кнопка «Обновить», Keyboop проверит новый пакет и удалит прежнюю копию только после успешной замены.",
                 "Потоковые пакеты обеих GigaAM обрабатывают речь порциями по 640 мс и дописывают последние слова при отпускании клавиши. Для смешанной диктовки у Multilingual v2 есть режим «Русский + английский»."
             ],
             en: [
+                "Dictations arrive in recording order. When focus moves you can recover the text. Automatic replacements verify the text at the caret before deleting.",
+                "Fixed call capture shutdown, audio import and speech model repair in folders with personal files. Silent updates wait for recording to finish.",
                 "GigaAM v4 and GigaAM Multilingual v2 each have one entry in Models. Keyboop selects the CPU or GPU package for your Mac and installs the weights separately from the app.",
                 "You can keep dictating with an existing model. When its row offers Update, Keyboop checks the new package and removes the old copy only after the switch succeeds.",
                 "The streaming packages for both GigaAM models process speech in 640 ms chunks and finish the last words when you release the key. Multilingual v2 also offers a Russian + English setting for mixed-language dictation."

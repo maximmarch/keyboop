@@ -37,6 +37,7 @@ run ./script/test-input-safety.sh
 run ./script/test-clipboard-transfer.sh
 run ./Tests/BrowserContext/run.sh
 run node --test Tests/BrowserContext/background.test.cjs
+run ./Tests/SettingsPolicies/run.sh
 run ./Tests/ModelSafety/run.sh
 run ./Tests/SnippetStore/run.sh
 

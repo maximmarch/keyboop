@@ -10,6 +10,7 @@ final class WelcomeWindowController: NSWindowController, NSWindowDelegate {
     private weak var introOverlay: NSView?
     private weak var introLogo: AnimatedLogoView?
     private var voiceDownloading = false
+    private var modelDownloadIntent: UUID?
     private var permTimer: Timer?
     private weak var axStatus: NSTextField?
     private weak var axBtn: NSButton?
@@ -33,6 +34,8 @@ final class WelcomeWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func show() {
+        startPermTimer()
+        refreshVoiceButton()
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
         window?.makeFirstResponder(nil)
@@ -82,7 +85,6 @@ final class WelcomeWindowController: NSWindowController, NSWindowDelegate {
         let mic = addPermRow(stack, title: L10n.t("wel.permMicT"), sub: L10n.t("wel.permMicS"),
                              granted: AudioRecorder.authorized, action: #selector(grantMic))
         micStatus = mic.0; micBtn = mic.1
-        startPermTimer()
         addGap(stack, 10)
 
         addSection(stack, L10n.t("wel.canTitle"))
@@ -98,18 +100,12 @@ final class WelcomeWindowController: NSWindowController, NSWindowDelegate {
         // Голос: предложить скачать рекомендованную модель прямо в онбординге.
         addSection(stack, L10n.t("wel.voiceTitle"))
         addWrap(stack, L10n.t("wel.voiceBody"), size: 12.5, color: .secondaryLabelColor)
-        if VoiceController.shared.hasUsableModel {
-            let ok = NSTextField(labelWithString: L10n.t("wel.voiceReady"))
-            ok.font = .systemFont(ofSize: 12, weight: .semibold); ok.textColor = DS.coral
-            stack.addArrangedSubview(ok)
-        } else {
-            let b = NSButton(title: L10n.t("wel.voiceDownload"), target: self, action: #selector(downloadVoice))
-            b.bezelStyle = .rounded
-            b.bezelColor = DS.coral
-            b.contentTintColor = .white
-            voiceBtn = b
-            stack.addArrangedSubview(b)
-        }
+        let downloadButton = NSButton(title: L10n.t("wel.voiceDownload"), target: self, action: #selector(downloadVoice))
+        downloadButton.bezelStyle = .rounded
+        downloadButton.bezelColor = DS.coral
+        downloadButton.contentTintColor = .white
+        voiceBtn = downloadButton
+        stack.addArrangedSubview(downloadButton)
         addWrap(stack, L10n.t("wel.histSafety"), size: 11.5, color: .tertiaryLabelColor)
         addGap(stack, 8)
 
@@ -232,7 +228,12 @@ final class WelcomeWindowController: NSWindowController, NSWindowDelegate {
 
     @objc private func openSettings() { permTimer?.invalidate(); onOpenSettings?(); window?.close() }
     @objc private func goClose() { permTimer?.invalidate(); window?.close() }
-    func windowWillClose(_ n: Notification) { permTimer?.invalidate(); onClose?() }
+    func windowWillClose(_ n: Notification) {
+        permTimer?.invalidate()
+        AppSettings.shared.modelDownloadSelection.dismiss(modelDownloadIntent)
+        modelDownloadIntent = nil
+        onClose?()
+    }
 
     // Фикс «окно уползает вправо при ресайзе высоты»: ширина фиксирована (min.width == max.width == 480),
     // и AppKit при изменении высоты иногда дрейфит origin.x мелкими шажками. Держим x неизменным на время
@@ -251,7 +252,7 @@ final class WelcomeWindowController: NSWindowController, NSWindowDelegate {
         Permissions.openAccessibilitySettings() // и сразу открываем панель — включить тумблер
     }
     @objc private func grantMic() {
-        Task { _ = await AudioRecorder.requestAccess(); await MainActor.run { self.refreshPerms() } }
+        Permissions.requestMicrophoneOrOpenSettings { [weak self] in self?.refreshPerms() }
     }
     private func startPermTimer() {
         permTimer?.invalidate()
@@ -304,24 +305,44 @@ final class WelcomeWindowController: NSWindowController, NSWindowDelegate {
         row.heightAnchor.constraint(greaterThanOrEqualToConstant: 34).isActive = true
         s.addArrangedSubview(row); fullWidth.append(row)
     }
-    @objc private func downloadVoice() {
+    private func refreshVoiceButton() {
         guard !voiceDownloading else { return }
+        let ready = VoiceController.shared.hasUsableModel
+        voiceBtn?.title = L10n.t(ready ? "wel.voiceReady" : "wel.voiceDownload")
+        voiceBtn?.isEnabled = !ready
+    }
+
+    @objc private func downloadVoice() { startVoiceDownload(retrying: nil) }
+
+    private func startVoiceDownload(retrying intent: UUID?) {
+        guard !voiceDownloading, ModelDownloader.shared.canStartDownload(from: window) else { return }
+        let selection = intent ?? AppSettings.shared.modelDownloadSelection.begin()
+        modelDownloadIntent = selection
         voiceDownloading = true
         voiceBtn?.isEnabled = false; voiceBtn?.title = "0%"
         let targetId = ModelDownloader.defaultOnboardingModelId
         ModelDownloader.shared.download(
             targetId,
-            progress: { [weak self] f in
-                DispatchQueue.main.async { self?.voiceBtn?.title = "\(Int(f * 100))%" }
+            progress: { [weak self] f in self?.voiceBtn?.title = "\(Int(f * 100))%" },
+            onFailure: { [weak self] reason in
+                guard let self, self.modelDownloadIntent == selection, let window = self.window, window.isVisible else { return }
+                let alert = NSAlert()
+                alert.messageText = L10n.t("voice.modelInstallFailed")
+                alert.informativeText = reason
+                alert.addButton(withTitle: L10n.t("voice.retryDownload"))
+                alert.addButton(withTitle: L10n.t("act.close"))
+                alert.beginSheetModal(for: window) { [weak self] response in
+                    guard response == .alertFirstButtonReturn, let self, self.modelDownloadIntent == selection else { return }
+                    self.startVoiceDownload(retrying: selection)
+                }
             },
             done: { [weak self] ok in
                 self?.voiceDownloading = false
-                self?.voiceBtn?.isEnabled = true
-                if ok {
+                if ok && AppSettings.shared.modelDownloadSelection.allows(selection) {
                     AppSettings.shared.voiceModel = targetId
                     VoiceController.shared.preload()
                 }
-                self?.voiceBtn?.title = ok ? L10n.t("wel.voiceReady") : L10n.t("wel.voiceDownload")
+                self?.refreshVoiceButton()
             }
         )
     }

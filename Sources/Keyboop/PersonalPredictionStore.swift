@@ -228,6 +228,7 @@ final class PersonalPredictionStore {
     private let lock = NSLock()
     private var enabled = false
     private var revision: UInt64 = 0
+    private var localVersion: UInt64 = 0
     private var history: PersonalPredictionHistory?
     private var peerHistory: PersonalPredictionHistory?
     private var combinedHistory: PersonalPredictionHistory?
@@ -245,6 +246,10 @@ final class PersonalPredictionStore {
     var session: UInt64? { lock.withLock { history == nil ? nil : revision } }
     func snapshot() -> PersonalPredictionHistory? { lock.withLock { combinedHistory ?? history } }
     func localSnapshot() -> PersonalPredictionHistory? { lock.withLock { history } }
+
+    func versionedLocalSnapshot() -> (version: UInt64, history: PersonalPredictionHistory)? {
+        lock.withLock { history.map { (localVersion, $0) } }
+    }
 
     func setPeerHistory(_ peer: PersonalPredictionHistory?) {
         lock.withLock {
@@ -278,6 +283,7 @@ final class PersonalPredictionStore {
             guard session == revision, history != nil, recorded.insert(observation.id).inserted else { return }
             recent.append(observation.id)
             if recent.count > 256 { recorded.remove(recent.removeFirst()) }
+            localVersion &+= 1
             history?.record(observation)
             combinedHistory?.record(observation)
             pendingSave?.cancel()
@@ -290,16 +296,22 @@ final class PersonalPredictionStore {
     func reset(completion: @escaping (Bool) -> Void = { _ in }) {
         lock.withLock {
             cancelPending()
-            history = enabled ? PersonalPredictionHistory() : nil
+            let generation = revision
+            history = nil
             rebuildCombined()
-            // Serial with writes already in progress and loads scheduled by re-enabling.
-            queue.async { [url] in
+            queue.async { [self] in
                 do {
-                    if FileManager.default.fileExists(atPath: url.path) {
-                        try FileManager.default.removeItem(at: url)
+                    do { try FileManager.default.removeItem(at: url) }
+                    catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {}
+                    lock.withLock {
+                        guard revision == generation, enabled else { return }
+                        history = PersonalPredictionHistory()
+                        localVersion &+= 1
+                        rebuildCombined()
                     }
                     completion(true)
                 } catch {
+                    load(session: generation)
                     completion(false)
                 }
             }
@@ -315,17 +327,21 @@ final class PersonalPredictionStore {
     }
 
     private func load(session: UInt64) {
-        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
         let decoded: PersonalPredictionHistory?
-        if (1...16_000_000).contains(size), let file = try? Data(contentsOf: url) {
-            decoded = try? JSONDecoder().decode(PersonalPredictionHistory.self, from: file)
-        } else {
+        do {
+            guard let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  (1...16_000_000).contains(size) else { throw CocoaError(.fileReadCorruptFile) }
+            let value = try JSONDecoder().decode(PersonalPredictionHistory.self, from: Data(contentsOf: url))
+            decoded = value.isValid ? value : nil
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            decoded = PersonalPredictionHistory()
+        } catch {
             decoded = nil
         }
-        let usable = decoded.flatMap { $0.isValid ? $0 : nil }
         lock.withLock {
             guard session == revision, enabled else { return }
-            history = usable ?? PersonalPredictionHistory()
+            history = decoded
+            localVersion &+= 1
             rebuildCombined()
         }
     }

@@ -143,3 +143,45 @@ precondition(rejected == nil && attempts == 2)
 precondition(VoiceStreamFinalizer.finish(recording: captured, acknowledged: captured.count + 1,
     feed: { _ in fatalError("bad coverage") }, finalize: { fatalError("bad coverage") }) == nil)
 print("PASS streamed final includes the exact unsent tail and rejects incomplete coverage and failed feeds")
+
+let deliveries = VoiceDeliveryQueue()
+var written: [Int] = []
+var acknowledge: (() -> Void)?
+for id in 1...5 { deliveries.register(id) }
+deliveries.submit(3) { done in written.append(3); done() }
+deliveries.submit(2) { done in written.append(2); done() }
+precondition(written.isEmpty)
+deliveries.submit(1) { done in written.append(1); acknowledge = done }
+precondition(written == [1])
+deliveries.discard(4)
+deliveries.submit(5) { done in written.append(5); done() }
+acknowledge?()
+acknowledge?()
+precondition(written == [1, 2, 3, 5], "retain recording order through out-of-order ASR, a cancelled job and late callbacks")
+
+var interruptedBuffer = AudioRecorder.RecordingBuffer()
+var capturing = true
+let prefix: [Float] = [0.3, -0.3, 0.2]
+prefix.withUnsafeBufferPointer { interruptedBuffer.append($0, rms: 0.27) }
+let saved = interruptedBuffer.finishInterrupted(capturing: &capturing)
+precondition(saved?.samples == prefix && saved?.hasSignal == true && !capturing)
+precondition(interruptedBuffer.finishInterrupted(capturing: &capturing) == nil)
+capturing = true
+precondition(interruptedBuffer.finishInterrupted(capturing: &capturing)?.hasSignal == false)
+
+for model in ["gigaam-multilingual-v2", "whisper-large-v3-turbo", "small", "parakeet"] {
+    for phrase in ["Спасибо за внимание!", "Thanks for watching.", "www.apple.com", "Адрес сайта. www.apple.com"] {
+        precondition(WhisperGhosts.clean(phrase, modelID: model) == phrase)
+    }
+}
+let withCredit = "Привет! Субтитры сделал DimaTorzok."
+precondition(WhisperGhosts.clean(withCredit, modelID: "gigaam-v4") == withCredit)
+precondition(WhisperGhosts.clean(withCredit, modelID: "whisper-small") == "Привет!")
+
+let formatted = "Первый абзац!\nВторой абзац."
+let credited = "Субтитры сделал DimaTorzok! " + formatted + "\nРедактор субтитров А. Синецкая."
+precondition(WhisperGhosts.clean(credited, modelID: "small") == formatted)
+for phrase in ["Редактор субтитров завис.", "Субтитры сделал сам.", "Субтитры сделал DimaTorzok в прошлый раз.", "…\nАдрес сайта."] {
+    precondition(WhisperGhosts.clean(phrase, modelID: "whisper-small") == phrase)
+}
+print("PASS ordered delivery, retained interrupted audio, model-specific caption filtering")

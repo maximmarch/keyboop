@@ -86,7 +86,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
             return false
         }
 
-        private var requiredPaths: [String] {
+        fileprivate var requiredPaths: [String] {
             let encoder = self == .onnx ? ["encoder.onnx"] : [
                 "encoder.mlpackage/Manifest.json",
                 "encoder.mlpackage/Data/com.apple.CoreML/model.mlmodel",
@@ -251,36 +251,88 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
             return ModelDownloader.legacyModelURL(for: id, in: directory, ggufSize: sizeBytes)
         }
 
-        private var packageEntries: Set<String> {
-            var names = Set(artifacts.map { String($0.installPath.split(separator: "/")[0]) })
-            if preparedStream != nil {
-                names = ["frontend.onnx", "decoder.onnx", "joint.onnx", "tokenizer.model", "stream-install.json",
-                         usesCoreML ? "encoder.mlpackage" : "encoder.onnx"]
+        private var ownedPaths: Set<String> {
+            var paths = Set(artifacts.map(\.installPath))
+            if let preparedStream { paths.formUnion(preparedStream.requiredPaths + ["stream-install.json"]) }
+            if usesCoreML {
+                paths.formUnion(ModelDownloader.compiledEncoderFiles.map { "encoder.mlmodelc/" + $0 })
             }
-            if usesCoreML { names.insert("encoder.mlmodelc") }
-            return names
+            return paths
         }
 
-        /// A partial export can still occupy gigabytes. Its known filenames identify
-        /// model data even if a previous transfer never completed.
         fileprivate func storedDirectory(in directory: URL) -> URL? {
-            guard hasModelDirectory, let root = ModelDownloader.modelURL(filename, in: directory),
-                  let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { return nil }
-            return packageEntries.isDisjoint(with: names) ? nil : root
+            guard hasModelDirectory, let root = ModelDownloader.modelURL(filename, in: directory) else { return nil }
+            let present = ownedPaths.contains { path in
+                let file = root.appendingPathComponent(path)
+                guard file.deletingLastPathComponent().resolvingSymlinksInPath().path ==
+                        file.deletingLastPathComponent().standardizedFileURL.path else { return false }
+                var node = stat()
+                return lstat(file.path, &node) == 0 && (node.st_mode & S_IFMT) != S_IFDIR
+            }
+            return present ? root : nil
+        }
+
+        fileprivate func keepSidecars(from old: URL, in replacement: URL) throws {
+            try ModelDownloader.preserveSidecars(from: old, into: replacement, owned: ownedPaths)
         }
 
         fileprivate func removeStoredPackage(in directory: URL) throws {
             guard let root = storedDirectory(in: directory) else { return }
-            let fm = FileManager.default
-            let entries = packageEntries
-            for name in try fm.contentsOfDirectory(atPath: root.path) where entries.contains(name) {
-                try fm.removeItem(at: root.appendingPathComponent(name))
+            var parents: Set<URL> = [root]
+            for path in ownedPaths {
+                let file = root.appendingPathComponent(path)
+                var parent = file.deletingLastPathComponent()
+                guard parent.resolvingSymlinksInPath().path == parent.standardizedFileURL.path else { continue }
+                // unlink can remove a known leaf or a symlink, but never recursively deletes a directory.
+                if unlink(file.path) != 0 {
+                    let reason = errno
+                    var node = stat()
+                    if ![ENOENT, ENOTDIR].contains(reason),
+                       !(lstat(file.path, &node) == 0 && (node.st_mode & S_IFMT) == S_IFDIR) {
+                        throw POSIXError(POSIXErrorCode(rawValue: reason) ?? .EIO)
+                    }
+                }
+                while parent.path != root.path {
+                    parents.insert(parent)
+                    parent.deleteLastPathComponent()
+                }
             }
-            // rmdir atomically removes only empty directories. Preserve any unrelated file.
-            if rmdir(root.path) != 0, errno != ENOTEMPTY && errno != ENOENT {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            for parent in parents.sorted(by: { $0.path.count > $1.path.count }) {
+                if rmdir(parent.path) != 0 && ![ENOENT, ENOTEMPTY, ENOTDIR].contains(errno) {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
             }
         }
+
+    }
+
+    // Known compiler outputs can be regenerated; other files may belong to the user.
+    static let compiledEncoderFiles: Set<String> = [
+        "weights/weight.bin", "model.mil", "coremldata.bin", "analytics/coremldata.bin", "metadata.json"
+    ]
+
+    /// Copy unrelated contents into the staged tree. Fail before touching the installed
+    /// package if a personal directory/file collides with the type of a required model path.
+    static func preserveSidecars(from old: URL, into replacement: URL, owned: Set<String>) throws {
+        let fm = FileManager.default
+        func merge(_ from: URL, _ to: URL, prefix: String) throws {
+            for file in try fm.contentsOfDirectory(at: from, includingPropertiesForKeys: nil) {
+                let name = file.lastPathComponent
+                let path = prefix + name
+                let destination = to.appendingPathComponent(name)
+                let type = try fm.attributesOfItem(atPath: file.path)[.type] as? FileAttributeType
+                if owned.contains(path), type != .typeDirectory { continue }
+                if type == .typeDirectory && owned.contains(where: { $0.hasPrefix(path + "/") }) {
+                    let existed = fm.fileExists(atPath: destination.path)
+                    try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+                    try merge(file, destination, prefix: path + "/")
+                    if !existed { _ = rmdir(destination.path) }
+                } else {
+                    try fm.copyItem(at: file, to: destination)
+                }
+            }
+        }
+        try merge(old, replacement, prefix: "")
     }
 
     private struct BundledGigaAMModel: Decodable {
@@ -656,6 +708,14 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         return url
     }
 
+    private static func installationURL(_ name: String, in directory: URL) throws -> URL {
+        guard let url = modelURL(name, in: directory) else {
+            let target = directory.appendingPathComponent(name)
+            throw CocoaError(.fileWriteFileExists, userInfo: [NSURLErrorKey: target, NSFilePathErrorKey: target.path])
+        }
+        return url
+    }
+
     private static func modelFileSize(_ url: URL) -> Int64? {
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
               attributes[.type] as? FileAttributeType == .typeRegular,
@@ -814,10 +874,56 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
 
     // MARK: - Model Downloading
 
+    /// Held from staging allocation through promotion and sibling cleanup. Dev and
+    /// production share this directory. A process exit releases the kernel lock.
+    private final class ModelDirectoryLease {
+        let fd: Int32
+
+        init(_ directory: URL) throws {
+            let descriptor = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            if flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+                let reason = errno
+                close(descriptor)
+                throw POSIXError(POSIXErrorCode(rawValue: reason) ?? .EIO)
+            }
+            fd = descriptor
+        }
+
+        deinit { close(fd) }
+    }
+
+    private static let stagingPrefix = ".download-v2-"
+
+    /// Legacy builds lack ownership locks. A directory created before this boot
+    /// cannot belong to a running legacy transfer (each attempt creates a fresh UUID).
+    private static func reapAbandonedDownloads(in directory: URL, lease: ModelDirectoryLease) {
+        withExtendedLifetime(lease) {
+            let fm = FileManager.default
+            guard let entries = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return }
+            var boot = timeval()
+            var length = MemoryLayout.size(ofValue: boot)
+            let bootTime = sysctlbyname("kern.boottime", &boot, &length, nil, 0) == 0 ? boot.tv_sec : 0
+            for url in entries {
+                let name = url.lastPathComponent
+                guard name.hasPrefix(".download-") else { continue }
+                let managed = name.hasPrefix(stagingPrefix)
+                let suffix = String(name.dropFirst((managed ? stagingPrefix : ".download-").count))
+                var node = stat()
+                guard UUID(uuidString: suffix)?.uuidString == suffix, lstat(url.path, &node) == 0,
+                      node.st_mode & S_IFMT == S_IFDIR,
+                      managed || (node.st_birthtimespec.tv_sec > 0 && node.st_birthtimespec.tv_sec < bootTime) else { continue }
+                do { try fm.removeItem(at: url) }
+                catch { kbLog("Could not remove interrupted model transfer: \(error.localizedDescription)") }
+            }
+        }
+    }
+
     private final class Transfer {
         let requestedID: String
         let model: Model
         let staging: URL
+        var lease: ModelDirectoryLease?
         let artifacts: [Artifact]
         let onProgress: (Double) -> Void
         let onFailure: ((String) -> Void)?
@@ -830,11 +936,12 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         var task: URLSessionDownloadTask?
         var lastError: Error?
 
-        init(id: String, model: Model, staging: URL, onProgress: @escaping (Double) -> Void,
+        init(id: String, model: Model, staging: URL, lease: ModelDirectoryLease, onProgress: @escaping (Double) -> Void,
              onFailure: ((String) -> Void)?, onDone: @escaping (Bool) -> Void) {
             self.requestedID = id
             self.model = model
             self.staging = staging
+            self.lease = lease
             self.artifacts = model.artifacts
             self.onProgress = onProgress
             self.onFailure = onFailure
@@ -855,6 +962,10 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 3600
         session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        let directory = VoiceController.modelsDir
+        if let lease = try? ModelDirectoryLease(directory) {
+            Self.reapAbandonedDownloads(in: directory, lease: lease)
+        }
     }
 
     func download(_ id: String, progress: @escaping (Double) -> Void, onFailure: ((String) -> Void)? = nil,
@@ -864,7 +975,10 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         let target = family?.row(selectedID: id, in: directory)?.target ?? Self.model(id: id)
         guard let model = target else {
             kbLog("model download unknown id: \(id)")
-            DispatchQueue.main.async { done(false) }
+            DispatchQueue.main.async {
+                done(false)
+                onFailure?(CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: id]).localizedDescription)
+            }
             return
         }
         transferLock.withLock {
@@ -873,8 +987,12 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
                 previous.installer?.cancel()
                 finish(previous, ok: false)
             }
-            let staging = VoiceController.modelsDir.appendingPathComponent(".download-\(UUID().uuidString)", isDirectory: true)
+            let staging = directory.appendingPathComponent(Self.stagingPrefix + UUID().uuidString, isDirectory: true)
+            let lease: ModelDirectoryLease
             do {
+                lease = try ModelDirectoryLease(directory)
+                _ = try Self.installationURL(model.filename, in: directory)
+                Self.reapAbandonedDownloads(in: directory, lease: lease)
                 try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
             } catch {
                 kbLog("model download staging error \(id): \(error)")
@@ -884,7 +1002,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
                 }
                 return
             }
-            let next = Transfer(id: id, model: model, staging: staging, onProgress: progress, onFailure: onFailure, onDone: done)
+            let next = Transfer(id: id, model: model, staging: staging, lease: lease, onProgress: progress, onFailure: onFailure, onDone: done)
             transfer = next
             if family != nil, model.installedURL(in: directory) != nil {
                 // Older builds could install multiple exports. Reuse the complete stream.
@@ -942,6 +1060,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
     private func finish(_ current: Transfer, ok: Bool, notify: Bool = true, error: Error? = nil) {
         transfer = nil
         try? FileManager.default.removeItem(at: current.staging)
+        current.lease = nil
         if notify {
             DispatchQueue.main.async {
                 current.onDone(ok)
@@ -951,16 +1070,16 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
     }
 
     private func install(_ current: Transfer) {
-        guard let dest = Self.modelURL(current.model.filename, in: VoiceController.modelsDir) else {
-            finish(current, ok: false)
-            return
-        }
         let source = !current.model.hasModelDirectory
             ? current.staging.appendingPathComponent(current.model.filename)
             : current.staging
         do {
+            let dest = try Self.installationURL(current.model.filename, in: VoiceController.modelsDir)
             let files = FileManager.default
             if files.fileExists(atPath: dest.path) {
+                let isDirectory = try files.attributesOfItem(atPath: dest.path)[.type] as? FileAttributeType == .typeDirectory
+                guard isDirectory == current.model.hasModelDirectory else { throw CocoaError(.fileWriteFileExists) }
+                if isDirectory { try current.model.keepSidecars(from: dest, in: source) }
                 _ = try files.replaceItemAt(dest, withItemAt: source)
             } else {
                 try files.moveItem(at: source, to: dest)
@@ -1041,6 +1160,9 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
                 if let current = self.transfer, Self.canonicalModelID(for: id) == Self.canonicalModelID(for: current.requestedID) {
                     return false
                 }
+                // The active local transfer already owns this directory.
+                guard let lease = self.transfer?.lease ?? (try? ModelDirectoryLease(VoiceController.modelsDir)) else { return false }
+                defer { withExtendedLifetime(lease) {} }
                 if let family = GigaAMFamily(rawValue: id) {
                     do {
                         for package in family.packages { try package.removeStoredPackage(in: VoiceController.modelsDir) }
@@ -1050,11 +1172,20 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
                         return false
                     }
                 }
+                if let package = Self.model(id: id), package.hasModelDirectory {
+                    do {
+                        try package.removeStoredPackage(in: VoiceController.modelsDir)
+                        return true
+                    } catch { return false }
+                }
                 let paths = Self.candidates(for: id)
                 guard !paths.isEmpty else { return false }
                 var removed = true
                 for path in Set(paths.map(\.path)) where FileManager.default.fileExists(atPath: path) {
                     do {
+                        // Catalogued single-file models never own a directory at this path.
+                        guard try FileManager.default.attributesOfItem(atPath: path)[.type] as? FileAttributeType == .typeRegular
+                        else { removed = false; continue }
                         try FileManager.default.removeItem(atPath: path)
                         kbLog("model deleted: \(URL(fileURLWithPath: path).lastPathComponent)")
                     } catch {

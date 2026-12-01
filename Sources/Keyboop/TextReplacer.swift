@@ -72,70 +72,10 @@ enum TextReplacer {
     /// реальное нажатие пользователя. См. разбор в Engine рядом с F6.
     static var settleMicros: UInt32 = 9_000
 
-    // ⚠️ ЗДЕСЬ БЫЛА «ДЕШЁВАЯ СТРАХОВКА ОТ ГОНКИ» — УБРАНА 28.07, НЕ ВОЗВРАЩАТЬ БЕЗ РАЗБОРА.
-    //
-    // Идея была такая: если реальная клавиша вклинилась в settle-паузу, а backspace'ы ещё не улетели,
-    // отменить задание целиком — и вместо испорченного «GПривет» человек получит слово как набрал.
-    // Звучит бесплатно. Ревью показало, что нет:
-    //
-    //  1. Задания сниппета и Enter-pre ставятся ПОСЛЕ того, как клавиша уже проглочена тапом
-    //     (пробел-разделитель, сам Enter). Отмена такого задания теряет проглоченное нажатие
-    //     насовсем: «адр» + пробел давало «адрx» вообще без пробела, а проглоченный Enter не
-    //     отправлял сообщение. Съеденный ввод — худший класс бага в этом проекте, см. правило F1.
-    //  2. Хвост конверсии (звук, смена раскладки, счётчик «расколдовано») выполняется на main ДО
-    //     settle-паузы. При отмене человек слышал подтверждение и видел смену языка, а текст не
-    //     менялся — ровно та сигнатура «звук был, а текст не переключился», которую мы сами
-    //     записали как признак поломки.
-    //  3. Прикрывает всего ~9 мс из ~53 мс реального окна гонки (посчитано по логам пользователей),
-    //     то есть около 17%.
-    //
-    // Настоящее лечение — удерживать вклинившуюся клавишу и переигрывать её после замены
-    // (задача #19), оно едет отдельным релизом.
-
-
     private static let backspaceKey: CGKeyCode = 51
 
-    /// Delete-ВПЕРЁД (kVK_ForwardDelete). Нужен ровно в одном месте — см. `killSpotlightSuggestion`.
+    /// Clear confirmed autocomplete selection before counting Backspaces in Spotlight.
     private static let forwardDeleteKey: CGKeyCode = 117
-
-    /// ПОДСКАЗКА SPOTLIGHT СЪЕДАЕТ ПЕРВЫЙ BACKSPACE (05.08.2026).
-    ///
-    /// Spotlight дополняет запрос ВЫДЕЛЕННЫМ хвостом, и первый наш Backspace гасит это выделение
-    /// вместо символа — off-by-one, из-за которого «ghjdthrf» превращалось в «gпров». Диагноз был
-    /// известен с середины июня, и лечили его запретом: 31.07 Spotlight внесли в «не конвертировать».
-    /// Запрет оказался дорогим (вслепую печатают как раз в поиске), поэтому лечим причину.
-    ///
-    /// Лишним Backspace'ом компенсировать НЕЛЬЗЯ: когда подсказки нет, он съест настоящий символ, то
-    /// есть мы поменяем один класс порчи на другой. Читать выделение через AX тоже нельзя — это IPC
-    /// на горячем пути, ровно тот класс, который 31.07 заморозил ввод во всей системе.
-    ///
-    /// Delete-вперёд решает обе половины одним движением, потому что он РАЗЛИЧАЕТ эти случаи сам:
-    /// есть выделение — удаляет выделение; выделения нет, а каретка в конце строки — удалять справа
-    /// нечего, и он не делает ничего. То есть после него число символов слева от каретки одинаково в
-    /// обоих случаях, и наш счёт бэкспейсов снова верен.
-    ///
-    /// Проверено снимками окна 05.08: «ощгк» + подсказка → Delete-вперёд → «ощгк» без подсказки,
-    /// текст цел, каретка в конце → Backspace → «ощг», ровно один символ.
-    ///
-    /// ⚠️ Условие применимости — каретка в конце ввода. Для нашего пути это так по построению
-    /// (конвертируем сразу после набора), но если когда-нибудь появится замена не у конца строки,
-    /// сюда придётся вернуться.
-    /// Убить подсказку автодополнения, дописанную ВЫДЕЛЕНИЕМ справа от каретки: иначе наш первый
-    /// Backspace гасит выделение вместо символа, и слева остаётся ровно один непеределанный знак.
-    ///
-    /// ⚠️ ГЕЙТ БОЛЬШЕ НЕ «ТОЛЬКО SPOTLIGHT» (14.08.2026, отзывы #103, #104, #107 с видео: то же самое
-    /// в адресной строке Chrome). Раньше выбор стоял между «чинить везде и рисковать съесть чужой
-    /// символ у человека, который кликнул в середину строки» и «не чинить нигде, кроме Spotlight».
-    /// Разбор снял этот размен: `AXScreenCheck.hasSelection()` отвечает ровно на тот вопрос, от
-    /// которого зависит безопасность delete-вперёд. Есть выделение — оно и есть подсказка, гасим.
-    /// Нет выделения — справа живой текст, не трогаем. AX молчит (Electron, веб) — ведём себя как
-    /// раньше, то есть чиним только в Spotlight, где это проверено временем.
-    private static func killSpotlightSuggestion(source: CGEventSource?, target: Target, pid: pid_t) -> Bool {
-        guard SpotlightWatch.isOpen || AXScreenCheck.hasSelection() == true else { return true }
-        guard target.validatedPID() == pid, postKey(forwardDeleteKey, source: source, pid: pid) else { return false }
-        usleep(1800)
-        return true
-    }
     private static let returnKey: CGKeyCode = 36
 
     /// ВСЯ синтетика (Backspace + печать Unicode) с usleep-паузами идёт на ВЫДЕЛЕННОЙ serial-очереди,
@@ -226,19 +166,12 @@ enum TextReplacer {
     static func insert(_ text: String, target: Target, thenReturn: Bool = false, returnMods: CGEventFlags = [],
                        completion: @escaping (Bool) -> Void) {
         synthQueue.async {
-            let applied = performWrite(text: text, deleteCount: 0, settle: 0, target: target,
+            let applied = performWrite(text: text, suffix: nil, alternate: nil, settle: 0, target: target,
                                        requireCaret: target.requiresCaret, thenReturn: thenReturn, returnMods: returnMods)
             DispatchQueue.main.async { completion(applied) }
         }
     }
 
-    /// Удалить `deleteCount` символов и впечатать `text`.
-    /// `firstKeySettleMicros` — пауза перед ПЕРВЫМ Backspace: даём приложению зафиксировать только что
-    /// набранное, иначе Backspace прилетает в ещё-незакоммиченное поле и «теряется». Для автозамены
-    /// сниппета пауза больше (триггер мог быть только что добран) — см. Engine.expandSnippet.
-    /// `thenReturn` — после замены отпустить ЗАДЕРЖАННЫЙ Enter (enter-pre конверсия, см.
-    /// Engine.convertBeforeReturn): синтетический Return в ТОМ ЖЕ synth-задании — строго после
-    /// всех Backspace/Unicode, ничто не может вклиниться между заменой и отправкой.
     /// Замена в НАШЕМ собственном поле ввода, через AppKit. true — сделали, синтетика не нужна.
     ///
     /// Работает только когда наше приложение активно и первый откликающийся — редактируемый текст:
@@ -248,23 +181,25 @@ enum TextReplacer {
     /// Удаляем ровно `deleteCount` символов ПЕРЕД кареткой и вставляем новый текст одной операцией:
     /// `insertText(_:replacementRange:)` проходит через штатный ввод, поэтому Undo (⌘Z) продолжает
     /// работать, а делегаты поля (у нас на нём висит плейсхолдер) получают своё уведомление.
-    private static func replaceInOwnField(deleteCount: Int, with text: String, thenReturn: Bool) -> Bool? {
+    static func replaceInOwnField(suffix: String, alternate: String? = nil, with text: String, thenReturn: Bool = false) -> Bool? {
         guard Thread.isMainThread else {
-            return DispatchQueue.main.sync { replaceInOwnField(deleteCount: deleteCount, with: text, thenReturn: thenReturn) }
+            return DispatchQueue.main.sync { replaceInOwnField(suffix: suffix, alternate: alternate, with: text, thenReturn: thenReturn) }
         }
         guard !SpotlightWatch.isOpen, !OverlayFocusWatch.focusIsElsewhere, NSApp?.isActive == true,
               let window = NSApp?.keyWindow, let tv = window.firstResponder as? NSTextView, tv.isEditable else { return nil }
         guard !(tv.delegate is NSSecureTextField), !(tv.superview is NSSecureTextField) else { return false }
-        return applyReplacement(to: tv, deleteCount: deleteCount, text: text, thenReturn: thenReturn) {
+        return applyReplacement(to: tv, deleteCount: suffix.count, expected: suffix, alternate: alternate, text: text, thenReturn: thenReturn) {
             NSApp?.keyWindow === window && window.firstResponder === tv
         }
     }
 
-    static func applyReplacement(to tv: NSTextView, deleteCount: Int, text: String, thenReturn: Bool,
+    static func applyReplacement(to tv: NSTextView, deleteCount: Int, expected: String? = nil, alternate: String? = nil, text: String, thenReturn: Bool,
                                  stillFocused: () -> Bool) -> Bool {
         let sel = tv.selectedRange()
         guard sel.length == 0,
               let range = TextEventUnits.range(before: sel.location, removing: deleteCount, in: tv.string),
+              expected == nil || (tv.string as NSString).substring(with: range) == expected
+                || (alternate != nil && (tv.string as NSString).substring(with: range) == alternate),
               tv.shouldChangeText(in: range, replacementString: text) else { return false }
         tv.insertText(text, replacementRange: range)
         if thenReturn {
@@ -274,43 +209,55 @@ enum TextReplacer {
         return true
     }
 
-    static var onReplacementCancelled: (() -> Void)?
-
-    static func replace(deleteCount: Int, with text: String,
-                        firstKeySettleMicros: UInt32? = nil, thenReturn: Bool = false,
-                        completion: (() -> Void)? = nil) {
-        func finish(_ applied: Bool) {
-            DispatchQueue.main.async {
-                completion?()
-                if !applied { onReplacementCancelled?() }
-            }
+    /// Complete a short edit before returning the physical delimiter from the event tap.
+    /// Longer edits are queued after delivering the delimiter. No Accessibility read occurs here.
+    static func replaceBeforeBoundary(suffix: String, with text: String, post: ((CGEvent) -> Void)?) -> Bool {
+        if let applied = replaceInOwnField(suffix: suffix, alternate: nil, with: text, thenReturn: false) {
+            return applied
         }
-        if let applied = replaceInOwnField(deleteCount: deleteCount, with: text, thenReturn: thenReturn) {
-            finish(applied)
+        guard let post, !SpotlightWatch.isOpen,
+              suffix.utf16.prefix(65).count <= 64, text.utf16.prefix(257).count <= 256 else { return false }
+        return replaceInline(deleteCount: suffix.count, with: text, post: post)
+    }
+
+    static func replaceChecked(suffix: String, alternate: String? = nil, with text: String,
+                               target original: Target? = nil, settle: UInt32? = nil,
+                               completion: @escaping (Bool) -> Void) {
+        if original == nil, let applied = replaceInOwnField(suffix: suffix, alternate: alternate, with: text) {
+            DispatchQueue.main.async { completion(applied) }
             return
         }
-        let target = Target.capture(readCaret: false)
-        let settle = firstKeySettleMicros ?? settleMicros
+        let target = original ?? Target.capture(readCaret: false)
+        let delay = settle ?? settleMicros
         synthQueue.async {
-            finish(performWrite(text: text, deleteCount: deleteCount, settle: settle, target: target,
-                                requireCaret: false, thenReturn: thenReturn, returnMods: []))
+            let applied = performWrite(text: text, suffix: suffix, alternate: alternate, settle: delay,
+                                       target: target, requireCaret: target.requiresCaret,
+                                       thenReturn: false, returnMods: [])
+            DispatchQueue.main.async { completion(applied) }
         }
     }
 
-    private static func performWrite(text: String, deleteCount: Int, settle: UInt32, target: Target,
+    private static func performWrite(text: String, suffix: String?, alternate: String?, settle: UInt32, target: Target,
                                      requireCaret: Bool, thenReturn: Bool, returnMods: CGEventFlags) -> Bool {
-        if deleteCount > 0 { usleep(settle) }
-        guard let pid = target.validatedPID(requireCaret: requireCaret) else { return false }
+        let pid: pid_t
         let source = CGEventSource(stateID: .privateState)
-        if deleteCount > 0 {
-            guard killSpotlightSuggestion(source: source, target: target, pid: pid),
-                  target.validatedPID() == pid else { return false }
-            for i in 0..<deleteCount {
+        if let suffix {
+            if settle > 0 { usleep(settle) }
+            guard let site = target.replacementSite(suffix, alternate: alternate) else { return false }
+            pid = site.pid
+            if site.selected {
+                guard target.generationIsCurrent, postKey(forwardDeleteKey, source: source, pid: pid) else { return false }
+                usleep(1800)
+            }
+            for i in 0..<suffix.count {
                 guard target.canContinue(at: i, pid: pid),
                       postKey(backspaceKey, source: source, pid: pid) else { return false }
                 usleep(1800)
             }
             guard target.validatedPID() == pid else { return false }
+        } else {
+            guard let receiver = target.validatedPID(requireCaret: requireCaret) else { return false }
+            pid = receiver
         }
         guard typeUnicode(text, source: source, pid: pid, target: target) else { return false }
         if thenReturn {
@@ -365,16 +312,8 @@ enum TextReplacer {
         guard n >= 0, let src = inlineSource else { return false }
         var batch: [CGEvent] = []
         batch.reserveCapacity(n * 2 + 6)
-        // Та же подсказка Spotlight, что и в асинхронном пути (см. killSpotlightSuggestion) — здесь
-        // Delete-вперёд просто становится первой парой событий пакета.
-        if SpotlightWatch.isOpen, n > 0 {
-            for down in [true, false] {
-                guard let e = CGEvent(keyboardEventSource: src, virtualKey: forwardDeleteKey, keyDown: down) else { return false }
-                e.flags = []
-                e.setIntegerValueField(.eventSourceUserData, value: kbSyntheticMarker)
-                batch.append(e)
-            }
-        }
+        // An inline callback cannot verify an autocomplete selection without blocking the tap.
+        guard !SpotlightWatch.isOpen || n == 0 else { return false }
         for _ in 0..<n {
             for down in [true, false] {
                 guard let e = CGEvent(keyboardEventSource: src, virtualKey: backspaceKey, keyDown: down) else { return false }
@@ -512,7 +451,7 @@ enum TextReplacer {
     /// Печать строки как Unicode. Лимит ~20 UTF-16 единиц на событие → бьём по 12.
     private static func typeUnicode(_ string: String, source: CGEventSource?, pid: pid_t, target: Target) -> Bool {
         if let bid = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier, isRemoteDesktopBundleID(bid) {
-            let keys = string.compactMap { DynamicKeymap.physicalKey(for: $0) }
+            let keys = DynamicKeymap.physicalKeys(for: string)
             if keys.count == string.count {
                 for (i, key) in keys.enumerated() {
                     guard target.canContinue(at: i, pid: pid),

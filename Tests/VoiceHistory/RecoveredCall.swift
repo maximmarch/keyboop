@@ -13,7 +13,7 @@ func checkRecoveredCallStore(in directory: URL, key: SymmetricKey) throws {
 
     func put(_ text: String, segments: [String]?, audio: String? = nil) -> VoiceHistorySaveResult {
         var result: VoiceHistorySaveResult?
-        store.addImported(text, fileName: "Call", audio: audio, wave: nil, kind: .call,
+        store.addImported(text, fileName: "Call", clip: audio.map { _ in .init(wave: [1]) }, kind: .call,
                           sessionID: name, recoveredSegments: segments) { result = $0 }
         let end = ProcessInfo.processInfo.systemUptime + 5
         while result == nil && ProcessInfo.processInfo.systemUptime < end {
@@ -23,15 +23,47 @@ func checkRecoveredCallStore(in directory: URL, key: SymmetricKey) throws {
     }
     let id = UUID().uuidString
     precondition(put("[Gap]\n\nAAA", segments: ["A"], audio: id) == .saved)
+    let firstID = store.all().first!.audio!
+    precondition(FileManager.default.fileExists(atPath: clips.appendingPathComponent(firstID).path))
     check("incomparable coverage reports previous call retained",
           put("[Gap]\n\nBBB", segments: ["B"], audio: UUID().uuidString) == .partialCallRetained &&
           store.all().first?.text == "[Gap]\n\nAAA")
     check("missing requested audio blocks full-recovery receipt",
-          put("AAA BBB", segments: nil) == .partialCallRetained && store.all().first?.audio == id)
+          put("AAA BBB", segments: nil) == .partialCallRetained && store.all().first?.audio == firstID)
     settings.voiceSaveAudio = false
     check("audio opt-out allows complete text and durable success",
           put("AAA BBB", segments: nil) == .saved && store.all().count == 1 &&
           store.all().first?.text == "AAA BBB" && store.all().first?.audio == nil)
+    let orphan = UUID().uuidString
+    let orphanPath = clips.appendingPathComponent(orphan)
+    try Data([0]).write(to: orphanPath)
+    let entered = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    VoiceClips.orphanCheck = { _ in
+        precondition(!Thread.isMainThread)
+        entered.signal()
+        precondition(release.wait(timeout: .now() + 5) == .success)
+        return [orphan]
+    }
+    defer { VoiceClips.orphanCheck = { _ in [] } }
+    var purge: VoiceHistorySaveResult?
+    store.forgetAudio {
+        precondition(Thread.isMainThread)
+        purge = $0
+    }
+    precondition(entered.wait(timeout: .now() + 5) == .success && purge == nil)
+    var mainQueueRan = false
+    DispatchQueue.main.async {
+        mainQueueRan = true
+        release.signal()
+    }
+    let end = ProcessInfo.processInfo.systemUptime + 5
+    while purge == nil && ProcessInfo.processInfo.systemUptime < end {
+        RunLoop.current.run(until: Date().addingTimeInterval(0.005))
+    }
+    check("UI queue runs while legacy clips are scanned; completion follows commit on main",
+          mainQueueRan && purge == .saved && !FileManager.default.fileExists(atPath: orphanPath.path))
+
     precondition(store.clearConfirmed(store.all()) == .saved)
     precondition(put("[Gap]", segments: ["A"]) == .saved)
     check("a complete quiet retry clears a notice-only card", put("", segments: nil) == .saved && store.all().isEmpty)

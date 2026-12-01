@@ -10,8 +10,11 @@ final class AppSettings {
 }
 extension Notification.Name { static let capsRemapStatusChanged = Self("test-caps") }
 func kbLog(_ text: String) {}
-enum SpotlightWatch { static let isOpen = false }
+enum SpotlightWatch {
+    static let isOpen = false
+    static func ownsSelection(in pid: pid_t) -> Bool { false }
+}
 enum AXScreenCheck { static func hasSelection() -> Bool? { false } }
 enum OverlayFocusWatch { static let focusIsElsewhere = false }
 enum RivalTapWatch { static let present = false }
-enum DynamicKeymap { static func physicalKey(for c: Character) -> (keyCode: Int, shift: Bool)? { nil } }
+enum DynamicKeymap { static func physicalKeys(for text: String) -> [(keyCode: Int, shift: Bool)] { [] } }

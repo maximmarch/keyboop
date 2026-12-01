@@ -261,6 +261,58 @@ let cleaned = afterAttachmentFailure.commit(afterAttachmentFailure.entries, to: 
 check("restart removes unpublished attachment and keeps its text", cleaned == .saved &&
       afterAttachmentFailure.entries == [plain] && !fs.fileExists(atPath: attachmentFile.path))
 
+// An import can be the first entry in a new archive. Interrupt publishing
+// between the encrypted attachment and the archive entry, then reopen it.
+let firstImportURL = directory.appendingPathComponent("first-import.enc")
+let firstClipFile = directory.appendingPathComponent("first-import-audio")
+let firstClipID = UUID().uuidString
+let newImport = HistoryEntry(date: date, text: "first file", audio: firstClipID, kind: .imported)
+var firstImport = VoiceHistoryArchive()
+var writeCount = 0
+let interrupted = firstImport.commit([newImport], to: firstImportURL, key: { key },
+    newClip: (firstClipID, { try Data([9]).write(to: firstClipFile) }), write: { bytes, url in
+        writeCount += 1
+        if writeCount == 2 { throw CocoaError(.fileWriteNoPermission) }
+        try bytes.write(to: url, options: .atomic)
+    }, deleteClip: { _ in false })
+check("first imported attachment interrupted before archive link",
+      interrupted == .writeFailed && fs.fileExists(atPath: firstClipFile.path))
+var restart = VoiceHistoryArchive()
+_ = restart.load(from: firstImportURL) { [key] }
+let resumed = restart.commit(restart.entries, to: firstImportURL, key: { key }) { orphanID in
+    precondition(orphanID == firstClipID)
+    try! fs.removeItem(at: firstClipFile)
+    return true
+}
+check("first imported attachment has recoverable cleanup on restart",
+      resumed == .saved && restart.entries.isEmpty && !fs.fileExists(atPath: firstClipFile.path))
+
+// A temporary key failure must not become a permanent verdict for the process.
+let lockedURL = directory.appendingPathComponent("temporarily-locked.enc")
+try original.write(to: lockedURL)
+var unlocked = false
+let retryStore = VoiceHistory(fileURL: lockedURL, readKeys: { unlocked ? [key] : [] }, writeKey: { key })
+check("key unavailable blocks reads and writes", retryStore.archiveUnavailable && retryStore.all().isEmpty &&
+      retryStore.applyRetention(minutes: 1) == .unavailable)
+var lockedPurge: VoiceHistorySaveResult?
+retryStore.forgetAudio {
+    precondition(Thread.isMainThread)
+    lockedPurge = $0
+}
+let purgeDeadline = ProcessInfo.processInfo.systemUptime + 5
+while lockedPurge == nil && ProcessInfo.processInfo.systemUptime < purgeDeadline {
+    RunLoop.current.run(until: Date().addingTimeInterval(0.005))
+}
+let afterPurgeAttempt = try Data(contentsOf: lockedURL)
+check("purging a locked archive reports the failure on main and preserves it", lockedPurge == .unavailable && afterPurgeAttempt == original)
+unlocked = true
+AppSettings.shared.voiceHistoryMinutes = 0
+let recoveredEntries = retryStore.all()
+check("unlock restores access without restarting or rewriting",
+      !retryStore.archiveUnavailable && !recoveredEntries.isEmpty && recoveredEntries.contains(voice))
+let afterUnlock = try Data(contentsOf: lockedURL)
+check("old archive bytes unchanged on unlock", afterUnlock == original)
+
 try checkDeferredDictation(in: directory, key: key)
 try checkRecoveredCallStore(in: directory, key: key)
 print("\(checks) voice-history checks passed")

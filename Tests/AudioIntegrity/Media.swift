@@ -31,7 +31,82 @@ enum MediaTests {
         preconditionFailure("Timed out waiting for filesystem state")
     }
 
+    // The first AAC track is silent; the second is a generated 880 Hz tone.
+    static func checkMultitrackImport() async throws {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("two-tracks.mp4")
+        let asset = AVURLAsset(url: url)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        precondition(tracks.count == 2)
+        let reference = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16_000,
+            AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false
+        ])
+        reference.add(output)
+        let mixAvailable = reference.startReading()
+        if mixAvailable { reference.cancelReading() }
+        do {
+            let source = try AudioImporter.openMedia(url, isCancelled: { false })
+            var peak: Float = 0
+            while let samples = try source.nextSamples() {
+                peak = max(peak, samples.map(abs).max() ?? 0)
+            }
+            precondition(peak > 0.01, "Importer omitted the audible second track")
+            print("PASS multi-track import includes audio on second track")
+        } catch {
+            if mixAvailable { throw error }
+            print("PASS unavailable system mixer returns recoverable error on two-track MP4")
+        }
+    }
+
+    static func checkCaptureBoundaries() async throws {
+        let queue = DispatchQueue(label: "test.call.restart")
+        let stopped = CallCaptureSession()
+        let next = CallCaptureSession()
+        var actions: [String] = []
+        queue.suspend()
+        stopped.enqueue(on: queue) { actions.append("late restart") }
+        stopped.invalidate()
+        next.enqueue(on: queue) { actions.append("next call") }
+        queue.resume()
+        queue.sync { precondition(actions == ["next call"]) }
+
+        // Same-rate calls must get separate filter state, and the first call must keep its tail.
+        let first = MonoResampler(from: 48_000)!
+        let lastWord = [Float](repeating: 0, count: 4320) + [Float](repeating: 0.75, count: 480)
+        let head = first.convert(lastWord)
+        let tail = first.finish()
+        precondition(!head.isEmpty && !tail.isEmpty && tail.contains { abs($0) > 0.001 })
+        let second = MonoResampler(from: 48_000)!
+        let quiet = second.convert([Float](repeating: 0, count: 4800)) + second.finish()
+        precondition(!quiet.isEmpty && quiet.allSatisfy { $0 == 0 })
+
+        let speakers = OutputVolumeChannel(device: 101, element: 0)
+        let headphones = OutputVolumeChannel(device: 102, element: 0)
+        var route = speakers
+        var volumes: [OutputVolumeChannel: Float] = [speakers: 0.8, headphones: 0.2]
+        let ducker = OutputVolumeDucker(outputs: { [route] }, read: { volumes[$0] },
+                                        write: { volumes[$0] = $1; return true })
+        ducker.duck(to: 0.2)
+        route = headphones
+        await waitFor { abs(volumes[speakers]! - 0.2) < 0.001 }
+        ducker.restore()
+        await waitFor { abs(volumes[speakers]! - 0.8) < 0.001 }
+        precondition(volumes[headphones] == 0.2)
+        route = speakers
+        ducker.duck(to: 0.2)
+        await waitFor { volumes[speakers]! < 0.79 }
+        volumes[speakers] = 0.45
+        ducker.restore()
+        try await Task.sleep(nanoseconds: 250_000_000)
+        precondition(volumes[speakers] == 0.45)
+        print("PASS cancelled watchdog restart, isolated resampler tails and device-bound volume restoration")
+    }
+
     static func run() async throws {
+        try await checkMultitrackImport()
+        try await checkCaptureBoundaries()
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)

@@ -122,7 +122,7 @@ final class AudioImporter {
             }
         }
         let totalSeconds = CMTimeGetSeconds(duration)
-        guard let track = tracks.first, totalSeconds.isFinite, totalSeconds > 0,
+        guard !tracks.isEmpty, totalSeconds.isFinite, totalSeconds > 0,
               totalSeconds < Double(Int.max) / Double(AudioImportPolicy.sampleRate),
               let reader = try? AVAssetReader(asset: asset) else {
             kbLog("импорт: файл не читается (дорожек: \(tracks.count))")
@@ -138,7 +138,7 @@ final class AudioImporter {
             AVLinearPCMIsNonInterleaved: false,
         ]
         // AudioMixOutput, а не TrackOutput: он честно сводит стерео в моно и пересчитывает частоту.
-        let output = AVAssetReaderAudioMixOutput(audioTracks: [track], audioSettings: pcm)
+        let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: pcm)
         output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { throw CocoaError(.fileReadCorruptFile) }
         reader.add(output)
@@ -160,19 +160,11 @@ final class AudioImporter {
                 guard copied == noErr else { throw CocoaError(.fileReadCorruptFile) }
                 return floats
             }
-        } else if let file = try? AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false),
-                  file.length > 0, file.processingFormat.channelCount == 1,
-                  file.processingFormat.sampleRate == Double(AudioImportPolicy.sampleRate),
-                  let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 16_384) {
-            // The offline conversion service can be unavailable. Our call segments and files
-            // already at 16 kHz mono only need linear reads, with no mixing or resampling.
-            let length = file.length
+        } else if tracks.count == 1, let file = try? CallPCMFileReader(url) {
+            // Segment files in the native capture format need no offline mixer.
+            // A single-file fallback cannot represent two independent program tracks.
             nextSamples = {
-                if file.framePosition == length { return nil }
-                try file.read(into: buffer)
-                guard buffer.frameLength > 0, let channel = buffer.floatChannelData?[0] else {
-                    throw CocoaError(.fileReadCorruptFile)
-                }
+                guard let buffer = try file.nextBuffer(), let channel = buffer.floatChannelData?[0] else { return nil }
                 return Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
             }
         } else {
@@ -215,7 +207,7 @@ final class AudioImporter {
         func handle(_ chunk: AudioChunk) -> Bool {   // false = остановиться
             if isCancelled { return false }
             guard let raw = transcribe(chunk.samples, using: recognition) else { engineFailed = true; return false }
-            let text = VoiceDictionary.shared.apply(WhisperGhosts.clean(raw).trimmingCharacters(in: .whitespacesAndNewlines))
+            let text = VoiceDictionary.shared.apply(WhisperGhosts.clean(raw, modelID: recognition.modelID).trimmingCharacters(in: .whitespacesAndNewlines))
             pieces.append(.init(text: text, gapBefore: chunk.gapBefore))
             processed = chunk.startSeconds + chunk.seconds
             report(name: name, processed: processed, total: totalSeconds, elapsed: Date().timeIntervalSince(t0))
@@ -284,10 +276,10 @@ final class AudioImporter {
             finish(.recoveryPartial(processed: processed, total: totalSeconds), tmp: tmp)
             return
         }
-        var clip: (id: String, wave: [UInt8])?
+        var clip: VoiceClips.Prepared?
         if hasCompleteAudio, recoveredCall?.audioIncomplete != true || recoveredSegments != nil, let u = tmp,
            Self.hasCompleteAudio(at: u, frames: capturedFrames), let raw = try? Data(contentsOf: u), let envelope {
-            clip = VoiceClips.saveEncoded(raw, wave: envelope.finish())
+            clip = VoiceClips.prepareEncoded(raw, wave: envelope.finish())
         }
         let missingAudio = saveAudio && clip == nil
         if text.isEmpty && missingAudio { finish(.audioNotSaved, tmp: tmp); return }
@@ -302,7 +294,7 @@ final class AudioImporter {
         let title = partial
             ? String(format: L10n.t("hist.importPartialSource"), name, ImportProgressFormat.clock(processed), ImportProgressFormat.clock(totalSeconds))
             : (recoveredCall?.audioIncomplete == true && recoveredSegments == nil ? String(format: L10n.t("call.partialSource"), name) : name)
-        VoiceHistory.shared.addImported(historyText, fileName: title, audio: clip?.id, wave: clip?.wave,
+        VoiceHistory.shared.addImported(historyText, fileName: title, clip: clip,
                                         kind: recoveredCall == nil ? .imported : .call,
                                         sessionID: recoveredCall?.id, recoveredSegments: recoveredSegments) { result in
             let outcome: Outcome
@@ -321,13 +313,13 @@ final class AudioImporter {
 
     /// A successful write must leave a readable, finalized container spanning the input.
     static func hasCompleteAudio(at url: URL, frames: Int64) -> Bool {
-        guard frames > 0, let file = try? AVAudioFile(forReading: url),
-              file.processingFormat.sampleRate == Double(AudioImportPolicy.sampleRate),
-              file.processingFormat.channelCount == 1, file.length >= frames,
-              let last = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 1) else { return false }
-        file.framePosition = frames - 1
-        do { try file.read(into: last, frameCount: 1); return last.frameLength == 1 }
-        catch { return false }
+        guard frames > 0, let file = try? CallPCMFileReader(url), file.length >= frames else { return false }
+        do {
+            try file.seek(to: frames - 1)
+            return try file.nextBuffer(limit: 1)?.frameLength == 1
+        } catch {
+            return false
+        }
     }
 
     /// Расшифровка куска через общий движок, синхронно для конвейера. nil — отказ или таймаут.
@@ -370,5 +362,64 @@ final class AudioImporter {
             NotificationCenter.default.post(name: .keyboopAudioImportFinished, object: outcome)
             callback?(outcome)
         }
+    }
+}
+
+/// Sequential decoder for the recorder's 16 kHz mono segment format. Core Audio reports
+/// read and seek failures via OSStatus even for containers with a missing decoder.
+final class CallPCMFileReader {
+    private let file: ExtAudioFileRef
+    private let buffer: AVAudioPCMBuffer
+    let length: Int64
+    private(set) var framesRead: Int64 = 0
+
+    init(_ url: URL) throws {
+        var opened: ExtAudioFileRef?
+        try Self.check(ExtAudioFileOpenURL(url as CFURL, &opened))
+        guard let opened else { throw CocoaError(.fileReadCorruptFile) }
+        do {
+            var disk = AudioStreamBasicDescription()
+            var size = UInt32(MemoryLayout.size(ofValue: disk))
+            try Self.check(ExtAudioFileGetProperty(opened, kExtAudioFileProperty_FileDataFormat, &size, &disk))
+            var count: Int64 = 0
+            size = UInt32(MemoryLayout.size(ofValue: count))
+            try Self.check(ExtAudioFileGetProperty(opened, kExtAudioFileProperty_FileLengthFrames, &size, &count))
+            guard disk.mChannelsPerFrame == 1, disk.mSampleRate == Double(AudioImportPolicy.sampleRate), count > 0,
+                  let format = AVAudioFormat(standardFormatWithSampleRate: disk.mSampleRate, channels: 1),
+                  let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16_384) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            var client = format.streamDescription.pointee
+            try Self.check(ExtAudioFileSetProperty(opened, kExtAudioFileProperty_ClientDataFormat,
+                                                  UInt32(MemoryLayout.size(ofValue: client)), &client))
+            self.file = opened
+            self.buffer = buffer
+            self.length = count
+        } catch {
+            ExtAudioFileDispose(opened)
+            throw error
+        }
+    }
+
+    deinit { ExtAudioFileDispose(file) }
+
+    func seek(to frame: Int64) throws {
+        try Self.check(ExtAudioFileSeek(file, frame))
+        framesRead = frame
+    }
+
+    func nextBuffer(limit: UInt32? = nil) throws -> AVAudioPCMBuffer? {
+        guard framesRead < length else { return nil }
+        var frames = UInt32(min(Int64(limit ?? buffer.frameCapacity), length - framesRead))
+        buffer.frameLength = frames
+        try Self.check(ExtAudioFileRead(file, &frames, buffer.mutableAudioBufferList))
+        guard frames > 0 else { throw CocoaError(.fileReadCorruptFile) }
+        framesRead += Int64(frames)
+        buffer.frameLength = frames
+        return buffer
+    }
+
+    private static func check(_ status: OSStatus) throws {
+        guard status == noErr else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
     }
 }

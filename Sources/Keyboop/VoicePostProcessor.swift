@@ -199,7 +199,8 @@ final class VoicePostProcessor {
         baseURL: String? = nil,
         model: String? = nil,
         apiKey: String? = nil,
-        languageHint: String? = nil
+        languageHint: String? = nil,
+        generationID: Int? = nil
     ) async -> Result<String, VoicePostProcessError> {
         let trimmedInput = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedInput.isEmpty else { return .failure(.emptyInput) }
@@ -213,6 +214,7 @@ final class VoicePostProcessor {
         let userContent = wrapTranscript(trimmedInput)
 
         do {
+            var editorStart = ProcessInfo.processInfo.systemUptime
             let rawOutput: String
             switch activeProvider {
             case .apple:
@@ -230,6 +232,11 @@ final class VoicePostProcessor {
                       let alias = connection.modelAlias, let key = connection.apiKey else {
                     throw VoicePostProcessError.unavailable(runtime.statusText)
                 }
+                let readyAt = ProcessInfo.processInfo.systemUptime
+                if let generationID {
+                    kbLog("voice #\(generationID): AI ready \(Int((readyAt - editorStart) * 1000)) ms")
+                }
+                editorStart = readyAt
                 let managedInstructions: String
                 if connection.modelID == PredictionRuntime.gemmaDictationModelID,
                    let preset = Self.presets.first(where: { $0.prompt == activePrompt }),
@@ -264,8 +271,16 @@ final class VoicePostProcessor {
                 )
             }
 
+            if let generationID {
+                kbLog("voice #\(generationID): AI response \(Int((ProcessInfo.processInfo.systemUptime - editorStart) * 1000)) ms")
+            }
             let sanitized = Self.sanitizeOutput(rawOutput)
             guard !sanitized.isEmpty else {
+                return .failure(.invalidResponse)
+            }
+            let ordinaryProofreading = activePrompt == Self.defaultPrompt ||
+                activePrompt.hasPrefix(Self.defaultPrompt + "\n\n")
+            if ordinaryProofreading && !SageCorrectionText.preservesDictationFacts(trimmedInput, sanitized) {
                 return .failure(.invalidResponse)
             }
             return .success(sanitized)

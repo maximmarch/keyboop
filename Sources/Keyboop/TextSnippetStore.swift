@@ -44,8 +44,13 @@ final class TextSnippetStore: PairListStore {
 
     /// Разовое копирование из автозамены по кнопке. Именно КОПИРОВАНИЕ: автозамену не трогаем,
     /// иначе человек нажал бы «скопировать» и молча лишился работающих аббревиатур.
+    static func copyablePairs(_ snippets: [SnippetV2]) -> [(String, String)] {
+        snippets.filter { $0.enabled && !$0.isPrivate && $0.kind == .plain && !$0.trigger.isEmpty }
+            .map { ($0.trigger, $0.body) }
+    }
+
     func copyFromAutoreplace() {
-        let src = SnippetStore.shared.pairs().filter { !$0.0.isEmpty || !$0.1.isEmpty }
+        let src = Self.copyablePairs(SnippetStore.shared.allSnippets())
         guard !src.isEmpty else { return }
         var have = Set(orderedPairs.map { $0.0 })
         var out = orderedPairs

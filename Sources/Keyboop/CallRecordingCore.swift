@@ -261,3 +261,14 @@ struct CallSession: Codable, Equatable {
     var needsRecovery: Bool { state != .done && !segments.isEmpty }
 
 }
+
+/// A pending watchdog action, IO callback or banner action cannot outlive its recording.
+final class CallCaptureSession {
+    private let lock = NSLock()
+    private var active = true
+    var isActive: Bool { lock.withLock { active } }
+    func enqueue(on queue: DispatchQueue, _ work: @escaping () -> Void) {
+        queue.async { [self] in if isActive { work() } }
+    }
+    func invalidate() { lock.withLock { active = false } }
+}

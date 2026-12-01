@@ -131,8 +131,106 @@ let replacement = Target(readCaret: false, frontPID: front, frontmost: { front }
 check(replacement.validatedPID() == front, "delayed replacement armed")
 Target.noteUserEdit()
 check(target.validatedPID() == nil, "typing during voice delivery suppresses further events and Return")
-check(replacement.validatedPID() == front, "typing alone preserves the ordinary replacement policy")
+check(replacement.validatedPID() == nil && !replacement.canContinue(at: 0, pid: front),
+      "even in the same field a newer physical edit invalidates delayed Backspaces")
 Target.invalidateFocus()
 check(replacement.validatedPID() == nil, "moved away and back during settle")
 
+tv.string = "...X"
+tv.setSelectedRange(NSRange(location: 4, length: 0))
+check(!TextReplacer.applyReplacement(to: tv, deleteCount: 3, expected: "...", text: "…", thenReturn: false, stillFocused: { true }),
+      "delayed ellipsis leaves a newly typed suffix intact")
+check(tv.string == "...X", "no characters lost")
+let originalSnippet = snapshot(field: first)
+active = snapshot(field: second)
+let restoredSnippet = Target(readCaret: true, frontPID: front, frontmost: { front }, readSnapshot: { _ in active },
+                             initialSnapshot: originalSnippet)
+check(restoredSnippet.validatedPID(requireCaret: true) == nil, "template cannot resume in a different field of the same application")
+active = snapshot(field: first, location: 4)
+check(restoredSnippet.validatedPID(requireCaret: true) == nil, "template cannot resume at a different caret")
+active = originalSnippet
+check(restoredSnippet.validatedPID(requireCaret: true) == front, "template can resume at original field and selection")
+
+// Exercise the same suffix gate the synthesis queue uses, with an in-memory editor.
+func replacementTarget(text: String, selection: Int = 0, strict: Bool = false) -> Target {
+    let site = Target.Snapshot(receiver: front, field: first, window: nil, document: nil, windowTitle: nil,
+                               selection: CFRange(location: text.utf16.count, length: selection), nearbyTextHash: 1)
+    return Target(readCaret: strict, frontPID: front, frontmost: { front }, readSnapshot: { _ in site }, initialSnapshot: site)
+}
+func suffixReader(_ text: String) -> (AXUIElement, CFRange) -> String? {
+    { _, range in (text as NSString).substring(with: NSRange(location: range.location, length: range.length)) }
+}
+let groupText = "ghbdtn vbh"
+let readyGroup = replacementTarget(text: groupText)
+check(readyGroup.replacementSite(groupText, alternate: nil, readText: suffixReader(groupText))?.pid == front,
+      "group conversion verifies the complete unchanged group")
+Target.noteUserEdit()
+check(!readyGroup.canContinue(at: 3, pid: front), "ordinary input interrupts a long deletion before the next Backspace")
+let spaced = "адр "
+let pendingSnippet = replacementTarget(text: spaced)
+check(pendingSnippet.replacementSite(spaced, alternate: nil, readText: suffixReader(spaced))?.pid == front,
+      "a delivered physical Space can be verified with the trigger")
+Target.noteUserEdit()
+let fastTyping = spaced + "X"
+check(pendingSnippet.replacementSite(spaced, alternate: nil, readText: suffixReader(fastTyping)) == nil,
+      "the next key cancels expansion and the editor retains both Space and X")
+check(replacementTarget(text: "...X").replacementSite("...", alternate: nil, readText: suffixReader("...X")) == nil,
+      "a programmatic edit without a physical event invalidates the expected suffix")
+check(replacementTarget(text: "word. ").replacementSite("word  ", alternate: "word. ", readText: suffixReader("word. ")) != nil,
+      "native double-space punctuation accepts the explicit screen form")
+check(replacementTarget(text: "message", selection: 2).replacementSite("message", alternate: nil,
+      readText: suffixReader("message")) == nil, "a selected range in an ordinary editor is never deleted")
+tv.string = "ghbdtn vbh"
+tv.setSelectedRange(NSRange(location: 6, length: 4))
+check(!TextReplacer.applyReplacement(to: tv, deleteCount: 6, expected: "ghbdtn", text: "привет",
+                                     thenReturn: false, stillFocused: { true }) && tv.string == groupText,
+      "an explicit selection in the app's own editor survives")
+tv.setSelectedRange(NSRange(location: groupText.utf16.count, length: 0))
+check(TextReplacer.applyReplacement(to: tv, deleteCount: groupText.count, expected: groupText, text: "привет мир",
+                                    thenReturn: false, stillFocused: { true }) && tv.string == "привет мир",
+      "ordinary grouped replacement still works in Keyboop's own window")
+
+check(InputEventPolicy.allowsSnippetBoundary([]), "plain Enter/Tab can expand")
+check(!InputEventPolicy.allowsSnippetBoundary(.maskCommand), "command Return preserves sending")
+check(!InputEventPolicy.allowsSnippetBoundary(.maskShift), "shift Tab preserves reverse navigation")
+for flags: CGEventFlags in [.maskAlternate, .maskControl, .maskSecondaryFn, [.maskShift, .maskCommand]] {
+    check(!InputEventPolicy.allowsSnippetBoundary(flags), "modified delimiters pass to their owner")
+}
+check(InputEventPolicy.allowsSnippetBoundary(.maskAlphaShift), "Caps Lock leaves plain boundaries usable")
+var timeouts: [TimeInterval] = []
+for (i, event) in [CGEventType.tapDisabledByUserInput, .tapDisabledByUserInput, .tapDisabledByTimeout,
+                   .tapDisabledByTimeout, .tapDisabledByTimeout].enumerated() {
+    check(InputEventPolicy.reachedTimeoutLimit(event, at: Double(i), window: 60, limit: 3,
+                                              timestamps: &timeouts) == (i == 4), "only actual timeouts can suspend input")
+}
+check(!InputEventPolicy.reachedTimeoutLimit(.tapDisabledByTimeout, at: 66, window: 60, limit: 3,
+                                           timestamps: &timeouts), "expired timeouts are forgotten")
+
 print("Input safety: \(assertions) checks passed")
+
+// A finished write authorizes one exact selection transition in the original editor.
+do {
+    var caret = snapshot(field: first)
+    func origin() -> Target {
+        Target(readCaret: true, frontPID: front, frontmost: { front }, readSnapshot: { _ in caret },
+               initialSnapshot: caret)
+    }
+    let a = origin(), b = origin(), c = origin()
+    caret = snapshot(field: first, location: 5)
+    precondition(a.confirmedInsertion("ab", readText: { _, _ in "zz" }) == nil)
+    let ab = a.confirmedInsertion("ab", readText: { _, range in
+        precondition(range.location == 3 && range.length == 2)
+        return "ab"
+    })!
+    let next = b.rebased(through: [ab])
+    precondition(next.validatedPID(requireCaret: true) == front)
+    caret = snapshot(field: first, location: 6)
+    let add = next.confirmedInsertion("!", readText: { _, _ in "!" })!
+    precondition(c.rebased(through: [ab, add]).validatedPID(requireCaret: true) == front)
+    caret = snapshot(field: second, location: 6)
+    precondition(c.rebased(through: [ab, add]).validatedPID(requireCaret: true) == nil)
+    caret = snapshot(field: first, location: 6)
+    Target.noteUserEdit()
+    precondition(c.rebased(through: [ab, add]).validatedPID(requireCaret: true) == nil)
+    print("PASS two confirmed dictation transitions, caret movement, and physical edits")
+}

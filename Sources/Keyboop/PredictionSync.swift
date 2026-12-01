@@ -1,3 +1,4 @@
+import Darwin
 import CryptoKit
 import Foundation
 
@@ -22,8 +23,32 @@ final class PredictionSync {
         var glossary: String
         var options: [String: Bool]
     }
-    // This cache belongs to the serial worker and only describes a completed publication.
-    private var lastPreferences: (generation: Int, local: Preferences, files: [String: Data])?
+    // Only the sync worker accesses these snapshots. Reconcile periodically even on
+    // file providers which preserve local metadata across content changes.
+    private struct Stamp: Equatable {
+        let inode: ino_t
+        let device: dev_t
+        let size: off_t
+        let modification: Int
+        let modificationNanos: Int
+        let change: Int
+        let changeNanos: Int
+    }
+    private func stamps(_ urls: [URL]) throws -> [String: Stamp] {
+        var result: [String: Stamp] = [:]
+        for url in urls {
+            var info = stat()
+            guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            result[url.lastPathComponent] = Stamp(inode: info.st_ino, device: info.st_dev, size: info.st_size,
+                modification: info.st_mtimespec.tv_sec, modificationNanos: info.st_mtimespec.tv_nsec,
+                change: info.st_ctimespec.tv_sec, changeNanos: info.st_ctimespec.tv_nsec)
+        }
+        return result
+    }
+    private var lastPreferences: (generation: Int, local: Preferences, files: [String: Stamp], checked: TimeInterval)?
+    private var lastPersonal: (generation: Int, version: UInt64, files: [String: Stamp], checked: TimeInterval, publishedDigest: Data)?
     private(set) var status = "sync.off"
     private(set) var lastSuccess: Date?
 
@@ -166,24 +191,16 @@ final class PredictionSync {
         let urls = try folder.files(suffix: Self.ledgerSuffix)
         let local = DispatchQueue.main.sync { preferences() }
         let cache = lastPreferences
-        var fingerprints: [String: Data] = [:]
-
+        let files = try stamps(urls)
+        let now = ProcessInfo.processInfo.systemUptime
         if let cache, cache.generation == token, cache.local == local,
-           Set(urls.map(\.lastPathComponent)) == Set(cache.files.keys) {
-            // Recently published snapshots need only a content check, including our own file.
-            for url in urls {
-                guard active(token) else { return }
-                fingerprints[url.lastPathComponent] = Data(SHA256.hash(data: try folder.read(url, limit: 32_000_000)))
-            }
-            if fingerprints == cache.files { return }
-        }
+           cache.files == files, now - cache.checked < 300 { return }
 
         var peers: [PredictionSyncLedger] = []
         var published: PredictionSyncLedger?
         for url in urls {
             guard active(token) else { return }
             let data = try folder.read(url, limit: 32_000_000)
-            fingerprints[url.lastPathComponent] = Data(SHA256.hash(data: data))
             let peer = try JSONDecoder().decode(PredictionSyncLedger.self, from: data)
             try peer.validate()
             peers.append(peer)
@@ -218,21 +235,27 @@ final class PredictionSync {
         guard committed else { return }
         if needsPublication, let data {
             try folder.write(data, to: own) { self.active(token) }
-            fingerprints[own.lastPathComponent] = Data(SHA256.hash(data: data))
         }
-        lastPreferences = (token, updated, fingerprints)
+        lastPreferences = (token, updated, files, now)
     }
 
     private func exchangePersonal(_ folder: PredictionSyncFolder, token: Int) throws {
         let own = folder.own(Self.historySuffix)
         let allowed = { self.active(token) && self.personalAllowed }
         guard allowed() else { return }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
+        let urls = try folder.files(suffix: Self.historySuffix)
+        let files = try stamps(urls)
+        let now = ProcessInfo.processInfo.systemUptime
+        let local = history.versionedLocalSnapshot()
+        if let local, let cache = lastPersonal, cache.generation == token,
+           cache.version == local.version, files == cache.files, now - cache.checked < 300,
+           DispatchQueue.main.sync(execute: { importedDigest != nil && importedSession == history.session }) {
+            return
+        }
         var source: Data?
         var snapshots: [Data] = []
         var digest = SHA256()
-        for url in try folder.files(suffix: Self.historySuffix) {
+        for url in urls {
             guard allowed() else { return }
             let data = try folder.read(url, limit: 16_000_000)
             if url.lastPathComponent == own.lastPathComponent { source = data }
@@ -259,10 +282,18 @@ final class PredictionSync {
             }
         }
         // Never republish words learned on another Mac.
-        if allowed(), let local = history.localSnapshot() {
-            let data = try encoder.encode(local)
+        if allowed(), let local {
+            if let cache = lastPersonal, cache.generation == token, cache.version == local.version,
+               let source, Data(SHA256.hash(data: source)) == cache.publishedDigest {
+                lastPersonal = (token, local.version, files, now, cache.publishedDigest)
+                return
+            }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            let data = try encoder.encode(local.history)
             guard data.count <= 16_000_000 else { throw CocoaError(.fileWriteOutOfSpace) }
             if data != source { try folder.write(data, to: own, allowed: allowed) }
+            lastPersonal = (token, local.version, files, now, Data(SHA256.hash(data: data)))
         }
     }
 

@@ -1,18 +1,8 @@
 import AppKit
 import Sparkle
 
-/// Автообновления через Sparkle.
-///
-/// Поведение (security review 15.06 + выбор автора): проверка и фоновое скачивание ВКЛ по умолчанию,
-/// но УСТАНОВКА по умолчанию — с согласия пользователя. Sparkle качает апдейт тихо и зовёт делегат
-/// `willInstallUpdateOnQuit`; мы его перехватываем (return true, держим install-блок) и вместо тихой
-/// подмены показываем СВОЁ уведомление «Обновить сейчас / Обновлять автоматически».
-///   • «Обновить сейчас» → ставим эту версию.
-///   • «Обновлять автоматически» → `silentAutoUpdate=true`; дальше ставим ТИХО в простое (когда юзер
-///     отошёл), не мешая. Так пользователь сам выбирает тихий режим — молча у всех мы не ставим.
-///
-/// Приватность: профайлинг выключен, `feedParametersForUpdater` НЕ реализован → ровно один GET за
-/// appcast + GET за DMG, без профиля/идентификатора. Подлинность — EdDSA + Developer ID.
+/// Sparkle asks before download in ordinary mode. In silent mode a prepared update
+/// may relaunch Keyboop during idle time; Sparkle can also install it on quit.
 final class UpdaterController: NSObject, SPUUpdaterDelegate {
     static let shared = UpdaterController()
 
@@ -39,23 +29,11 @@ final class UpdaterController: NSObject, SPUUpdaterDelegate {
             kbLog("updater: SUFeedURL не задан — Sparkle отключён")
             return
         }
-        controller = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: nil)
-        // ⚠️ В dev-режиме отладки апдейтера (KEYBOOP_UPDATER=1) скачивание ЗАПРЕЩЕНО: пусть Sparkle
-        // спрашивает фид и пишет в лог, но не приносит прод-DMG в dev-бандл (инцидент 23.07).
-        let debugDev = (Bundle.main.bundleIdentifier ?? "").hasSuffix(".dev")
-        controller?.updater.automaticallyDownloadsUpdates = automaticChecks && !debugDev
-        kbLog("updater: started (check=\(automaticChecks) silent=\(AppSettings.shared.silentAutoUpdate)"
-              + (debugDev ? ", DEV: скачивание запрещено" : "") + ")")
+        controller = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: self, userDriverDelegate: nil)
+        synchronizeDownloads()
+        controller?.startUpdater()
+        kbLog("updater: started (check=\(automaticChecks) silent=\(AppSettings.shared.silentAutoUpdate))")
 
-        // ПРОВЕРКА ПРИ ЗАПУСКЕ (просьба автора 30.07). Сам Sparkle этого не делает: он помнит время
-        // прошлой проверки (SULastCheckTime переживает перезапуск) и досиживает ОСТАТОК интервала.
-        // В логе это видно дословно — «launched» и сразу «следующая проверка через 119 мин», то есть
-        // запуск проверку не вызвал. Для человека, который открыл Мак утром, разницы нет: интервал
-        // давно истёк и проверка случится сама. А вот «вышел и зашёл» её не даёт, и релиз, вышедший
-        // десять минут назад, ждёт лишние два часа без причины.
-        //
-        // Задержка в 25 секунд намеренная: старт и так занят прогревом модели распознавания и
-        // установкой тапа, лезть туда же с сетью незачем. Пользователь этой секунды не замечает.
         guard automaticChecks else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 25) { [weak self] in
             guard let u = self?.controller?.updater, u.automaticallyChecksForUpdates else { return }
@@ -77,8 +55,16 @@ final class UpdaterController: NSObject, SPUUpdaterDelegate {
         get { controller?.updater.automaticallyChecksForUpdates ?? false }
         set {
             controller?.updater.automaticallyChecksForUpdates = newValue
-            controller?.updater.automaticallyDownloadsUpdates = newValue
+            synchronizeDownloads()
         }
+    }
+
+    // A prepared update can install on quit. In ordinary mode Sparkle must ask before download.
+    private func synchronizeDownloads() {
+        guard let updater = controller?.updater else { return }
+        let allow = automaticChecks && AppSettings.shared.silentAutoUpdate &&
+            !(Bundle.main.bundleIdentifier ?? "").hasSuffix(".dev")
+        if updater.automaticallyDownloadsUpdates != allow { updater.automaticallyDownloadsUpdates = allow }
     }
 
     /// Проверить вручную («Проверить сейчас» / меню). Sparkle сам показывает окно «Проверяю…» → результат
@@ -109,10 +95,7 @@ final class UpdaterController: NSObject, SPUUpdaterDelegate {
         // Кнопка, которая молчит, хуже кнопки, которой нет.
         if pendingInstall != nil {
             kbLog("updater: проверка вручную при готовом \(pendingVersion) — показываю плашку вместо пустого запроса")
-            silentFallback?.cancel(); silentFallback = nil
-            IdleMonitor.shared.stop()
-            armPendingSafety()
-            onUpdateReady?(pendingVersion)
+            showPendingUpdate()
             return
         }
         controller?.checkForUpdates(nil)
@@ -154,9 +137,7 @@ final class UpdaterController: NSObject, SPUUpdaterDelegate {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.pendingInstall != nil else { return }
             kbLog("updater: тихо поставить \(self.pendingVersion) не вышло за \(Int(self.silentFallbackTTL / 60)) мин — показываю плашку")
-            IdleMonitor.shared.stop()
-            self.armPendingSafety()
-            self.onUpdateReady?(self.pendingVersion)
+            self.showPendingUpdate()
         }
         silentFallback = work
         DispatchQueue.main.asyncAfter(deadline: .now() + silentFallbackTTL, execute: work)
@@ -178,39 +159,16 @@ final class UpdaterController: NSObject, SPUUpdaterDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + pendingTTL, execute: work)
     }
 
-    /// ОТКАЗ: человек закрыл плашку крестиком (отзыв #125, 11.08.2026).
-    ///
-    /// Раньше крестик значил «спрятать»: обработчик установки оставался у нас, через `pendingTTL`
-    /// страховка его отпускала, и обновление приезжало при следующем выходе. С точки зрения человека
-    /// это «я отказался, а оно всё равно поставилось» — и он прав. Для программы, которая читает
-    /// клавиатуру, доверие дороже свежести версии.
-    ///
-    /// Что делаем: обработчик НЕ отпускаем (пока он у нас, Sparkle не поставит апдейт при выходе), а
-    /// страховку от вечной парковки перезаводим на сутки вместо десяти минут. То есть отказ работает
-    /// как отказ, но расписание не умирает: через сутки цикл оживёт и предложит снова.
-    ///
-    /// ⚠️ Именно перезавести, а не отменить. Ветка «держим обработчик без страховки» уже стоила нам
-    /// людей, застрявших на 0.2.69 навсегда, и об этом написано этажом выше.
-    func declinePending() {
+    private func showPendingUpdate() {
         guard pendingInstall != nil else { return }
-        kbLog("updater: \(pendingVersion) отклонён крестиком — при выходе НЕ ставим, вернусь через сутки")
-        pendingSafety?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.pendingInstall != nil else { return }
-            self.pendingInstall = nil
-            kbLog("updater: сутки после отказа прошли — перезавожу расписание обновлений")
-            self.controller?.updater.resetUpdateCycle()
-        }
-        pendingSafety = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 24 * 3600, execute: work)
+        IdleMonitor.shared.stop()
+        silentFallback?.cancel()
+        silentFallback = nil
+        lastDeferReason = nil
+        armPendingSafety()
+        onUpdateReady?(pendingVersion)
     }
 
-    /// Поставить отложенный апдейт сейчас (левая кнопка плашки, «Обновить»).
-    ///
-    /// Обработчик установки у нас на руках в ЛЮБОМ режиме (см. делегат), поэтому ставим и
-    /// перезапускаемся сразу, без второго окна и без повторного вопроса. Ветка с `checkNow()` ниже
-    /// остаётся только на случай, когда обработчика нет: например плашка провисела дольше pendingTTL
-    /// и мы уже отпустили установку, а человек нажал кнопку на старой плашке.
     func installPendingNow() {
         pendingSafety?.cancel(); pendingSafety = nil
         silentFallback?.cancel(); silentFallback = nil
@@ -228,6 +186,7 @@ final class UpdaterController: NSObject, SPUUpdaterDelegate {
     /// Включить тихий режим и поставить текущий (кнопка «Обновлять автоматически»).
     func enableSilentAndInstall() {
         AppSettings.shared.silentAutoUpdate = true
+        automaticChecks = true
         kbLog("updater: пользователь выбрал тихие автообновления")
         installPendingNow()
     }
@@ -393,57 +352,23 @@ final class UpdaterController: NSObject, SPUUpdaterDelegate {
         DispatchQueue.main.async { NotificationCenter.default.post(name: .updaterStatusChanged, object: nil) }
     }
 
-    /// Sparkle скачал апдейт и готов ставить. Перехватываем: либо тихо в простое (если юзер выбрал
-    /// «авто»), либо спрашиваем нашим уведомлением.
-    ///
-    /// ⚠️ ВОЗВРАЩАЕМОЕ ЗНАЧЕНИЕ ЗДЕСЬ РЕШАЕТ СУДЬБУ ВСЕХ БУДУЩИХ ПРОВЕРОК (найдено ревью 28.07,
-    /// подтверждено хедером `SPUUpdaterDelegate.h:424-431`). Раньше мы возвращали `true` ВСЕГДА,
-    /// а по документации это значит «я беру установку на себя», и Sparkle в ответ
-    /// «stalls the current update cycle and prevents future update cycles from running».
-    /// То есть у человека с настройками ПО УМОЛЧАНИЮ (тихая установка выключена) всё выглядело так:
-    /// скачался один апдейт, показалась плашка, он её закрыл — и плановые проверки прекратились
-    /// НАВСЕГДА. Приложение живёт в строке меню неделями, так что молча застревало на той версии.
-    /// Комментарий «переспросит на следующей проверке» в AppDelegate обещал ровно то, чего уже не
-    /// могло случиться.
-    ///
-    /// Теперь по документации: `true` только когда мы действительно держим установку у себя
-    /// (тихий режим). В обычном режиме `false` — плашку показываем свою, но расписание остаётся за
-    /// Sparkle: он и переспросит сам, и критические апдейты покажет сразу.
-    /// `immediateInstallHandler` при `false` использовать НЕЛЬЗЯ (хедер, строка 437), поэтому в этой
-    /// ветке мы его даже не сохраняем — кнопка «Обновить сейчас» идёт через обычную проверку.
-    /// ⚠️ Селектор пришпилен, как и у `allowedChannels`, и по той же причине: метод необязательный,
-    /// зовётся через ObjC. Разъедься имя на букву — компилятор смолчит, Sparkle поставит апдейт
-    /// молча при выходе, а наше уведомление «Обновить сейчас» не покажется никогда. Симптом при этом
-    /// ровно тот, с которым к нам приходят: «оно не обновляется само».
+    /// YES lets Keyboop schedule an immediate relaunch. Sparkle still attempts
+    /// installation at a normal quit independently of the retained handler.
     @objc(updater:willInstallUpdateOnQuit:immediateInstallationBlock:)
     func updater(_ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem,
                  immediateInstallationBlock immediateInstallHandler: @escaping () -> Void) -> Bool {
-        pendingVersion = item.displayVersionString
-        let silent = AppSettings.shared.silentAutoUpdate
-        kbLog("updater: \(pendingVersion) скачан, готов к установке (silent=\(silent))")
-        guard silent else {
-            // ⚠️ ТЕПЕРЬ ДЕРЖИМ УСТАНОВКУ У СЕБЯ И В ОБЫЧНОМ РЕЖИМЕ (30.07, просьба автора).
-            // Раньше здесь было `pendingInstall = nil; return false`, и кнопка «Обновить» в нашей
-            // плашке не могла поставить апдейт сама — она отдавала человека штатному окну Sparkle,
-            // где надо было нажать «обновить» ВТОРОЙ раз. автор прошёл этот путь вживую и попросил
-            // убрать лишний шаг: одна кнопка, одно нажатие, приложение перезапускается.
-            //
-            // Но `true` здесь означает «я беру установку на себя», и Sparkle в ответ паркует не
-            // только текущий цикл, но и ВСЕ БУДУЩИЕ проверки. Именно так люди застревали на 0.2.69
-            // навсегда: плашку закрыли, обработчик никто не позвал, расписание умерло. Поэтому
-            // держать обработчик можно ТОЛЬКО вместе со страховкой, которая ниже: не позвали за
-            // pendingTTL — отпускаем установку и перезаводим цикл. Без неё не возвращать true.
-            pendingInstall = immediateInstallHandler
-            armPendingSafety()
-            DispatchQueue.main.async { [weak self] in self?.onUpdateReady?(self?.pendingVersion ?? "") }
-            return true
-        }
-        // Юзер выбрал «авто» → ставим тихо, когда отошёл (5 мин без ввода, не идёт диктовка/окно).
-        pendingInstall = immediateInstallHandler
-        kbLog("updater: жду 5 минут простоя, чтобы поставить \(pendingVersion) тихо")
-        armSilentFallback()   // ⚠️ БЕЗ ЭТОГО апдейт и все будущие проверки паркуются навсегда
-        IdleMonitor.shared.waitForIdle(threshold: idleThreshold) { [weak self] in self?.installWhenClear() }
+        updateIsPrepared(version: item.displayVersionString, install: immediateInstallHandler)
         return true
+    }
+
+    func updateIsPrepared(version: String, install: @escaping () -> Void) {
+        pendingVersion = version
+        pendingInstall = install
+        if AppSettings.shared.silentAutoUpdate {
+            noteSilentModeEnabled()
+        } else {
+            showPendingUpdate()
+        }
     }
 
     /// Тихая установка только когда реально никто не мешает.
@@ -458,16 +383,18 @@ final class UpdaterController: NSObject, SPUUpdaterDelegate {
         // подменяли бинарь и перезапускались вопреки явному «нет»). Правило проекта: установка
         // только с согласия пользователя.
         guard AppSettings.shared.silentAutoUpdate else {
-            IdleMonitor.shared.stop()
+            showPendingUpdate()
             return
         }
         // Причины отказа. Модель качается без возобновления (до 1.6 ГБ), а перезапуск её убьёт;
         // запись хоткея держит движок отключённым, перезапуск посреди неё — гарантированная путаница.
         let reason: String?
-        if VoiceController.shared.isRecording { reason = "идёт диктовка" }
+        if CallRecorder.shared.isBusy { reason = "идёт или завершается запись звонка" }
+        else if AudioImporter.shared.isRunning { reason = "идёт импорт аудио" }
+        else if VoiceController.shared.hasPendingDictationWork { reason = "идёт диктовка или обработка текста" }
         else if ModelDownloader.shared.downloadingName != nil { reason = "качается модель" }
         else if HotkeyRecording.active { reason = "идёт запись комбинации" }
-        else if NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeKey }) { reason = "открыто окно" }
+        else if NSApp?.windows.contains(where: { $0.isVisible && $0.canBecomeKey }) == true { reason = "открыто окно" }
         else { reason = nil }
         guard let reason else { installPendingNow(); return }
         // ⚠️ Логируем только СМЕНУ причины. Ожидание перевзводится каждые ~20с, и строка на каждый
@@ -480,25 +407,17 @@ final class UpdaterController: NSObject, SPUUpdaterDelegate {
         IdleMonitor.shared.waitForIdle(threshold: idleThreshold) { [weak self] in self?.installWhenClear() }
     }
 
-    /// Тумблер тихих обновлений выключили — гасим ожидание простоя.
     func cancelSilentWait() {
-        IdleMonitor.shared.stop()
-        silentFallback?.cancel(); silentFallback = nil
-        lastDeferReason = nil
+        synchronizeDownloads()
+        showPendingUpdate()
     }
 
-    /// Тумблер «обновлять тихо» включили, когда апдейт УЖЕ скачан и ждёт.
-    /// Без этого он продолжал бы ждать нашего уведомления, которого в тихом режиме не будет.
-    ///
-    /// Если handler'а на руках нет, значит на этот апдейт мы уже ответили Sparkle «ставь сам»
-    /// (обычный режим). Взять его обратно нельзя, поэтому просто перезаводим цикл: Sparkle
-    /// переспросит, и следующий апдейт придёт уже в тихом режиме.
     func noteSilentModeEnabled() {
-        guard pendingInstall != nil else {
-            controller?.updater.resetUpdateCycle()
-            return
-        }
-        kbLog("updater: включили тихий режим при готовом апдейте — жду простоя")
+        synchronizeDownloads()
+        guard pendingInstall != nil else { return }
+        pendingSafety?.cancel()
+        pendingSafety = nil
+        lastDeferReason = nil
         armSilentFallback()
         IdleMonitor.shared.waitForIdle(threshold: idleThreshold) { [weak self] in self?.installWhenClear() }
     }

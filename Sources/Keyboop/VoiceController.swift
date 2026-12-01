@@ -35,7 +35,17 @@ final class VoiceController {
     private var sessionForcePostProcess = false
     /// Активное приложение в момент начала диктовки (для контекстных профилей).
     private var sessionTargetBundleID = ""
-    private var sessionTarget: TextReplacer.Target?
+    private final class Destination {
+        let target = TextReplacer.Target.capture()
+        var receipts: [TextReplacer.Target.DictationReceipt] = []
+    }
+    private var sessionTarget: Destination?
+    private let waitingDestinations = NSHashTable<Destination>.weakObjects()
+    private let deliveryOrder = VoiceDeliveryQueue()
+    private let receiptQueue = DispatchQueue(label: "ru.keyboop.dictation.receipts", qos: .userInitiated)
+    private let recoveryBanner = AppBanner()
+    private var recoverableText: [String] = []
+    private var recoveryGeneration = 0
     private var sessionRecognition = VoiceRecognitionJob()
     private var sessionModelID = ""
     private var sessionLanguage = "auto"
@@ -88,20 +98,11 @@ final class VoiceController {
             VoiceIndicator.shared.pushLevel(rms)
             MenuBarController.shared?.pushLevel(rms)
         }
-        recorder.onNotice = { msg in VoiceIndicator.shared.showToast(msg) }
-        recorder.onDied = { [weak self] in
+        recorder.onDied = { [weak self] capture, reason in
             guard let self else { return }
-            kbLog("voice: запись оборвалась (вход недоступен) — диктовка завершена")
-            VoiceGate.set(false)
-            self.invalidateLiveSession()
-            self.sessionRecognition.cancel()
-            self.recorder.setChunkHook(nil)
-            self.pauseSession?.cancel()
-            self.pauseSession = nil
-            self.cancelNativeStreamOnQueue(owner: self.recordingSessionToken)
-            self.sessionForcePostProcess = false
-            self.playCue(self.failSound)
-            self.setState(.idle)
+            kbLog("voice: вход недоступен, завершаю сохранённую часть диктовки")
+            self.end(interruptedCapture: capture)
+            VoiceIndicator.shared.showToast(capture.hasSignal ? L10n.t("voice.inputInterrupted") : reason)
         }
         setupMemoryPressureUnload()
     }
@@ -202,12 +203,17 @@ final class VoiceController {
         starting = true
         abortStart = false
         sessionForcePostProcess = forcePostProcess
-        sessionTarget = TextReplacer.Target.capture()
+        let destination = Destination()
+        waitingDestinations.add(destination)
+        sessionTarget = destination
         sessionTargetBundleID = Engine.frontmostBundleID()
         sessionRecognition = VoiceRecognitionJob()
         lastVoiceUseAt = Date()        // маркер «пользователь диктует» для анти-карусели pressure-выгрузки
         Task { @MainActor in
-            defer { starting = false }
+            defer {
+                starting = false
+                if !recorder.isRecording { sessionTarget = nil }
+            }
             // Доступ к микрофону — ПЕРВЫМ (даже без модели), чтобы новый юзер увидел системный промпт.
             guard await AudioRecorder.requestAccess() else {
                 kbLog("voice: нет доступа к микрофону"); Sounds.beep(); VoiceGate.set(false); sessionForcePostProcess = false; return
@@ -247,6 +253,9 @@ final class VoiceController {
                                           modelId: activeId, showDraft: wantStreamingHUD)
                 // The stream and recorder must start at the same sample, including warm microphone starts.
                 try recorder.start()
+                if (settings.voicePostProcessEnabled || forcePostProcess) && settings.voicePostProcessProvider == .builtIn {
+                    PredictionRuntime.dictation.prepareForDictation()
+                }
                 if abortStart { abortHold(); return }
                 setState(.recording)
                 playCue(startSound)    // восходящее «тук-тук» — пошла запись
@@ -265,17 +274,19 @@ final class VoiceController {
     }
 
     /// Отпустили хоткей — стоп, транскрипция, вставка.
-    func end() {
+    func end() { end(interruptedCapture: nil) }
+
+    private func end(interruptedCapture: AudioRecorder.Recording?) {
         // Отпустили/нажали стоп ДО того как async-begin реально завёл запись — прерываем старт.
-        if starting && !recorder.isRecording {
+        if interruptedCapture == nil && starting && !recorder.isRecording {
             abortStart = true; VoiceGate.set(false); sessionForcePostProcess = false; dropPendingHistoryOnly()
             kbLog("voice: end во время старта — прерываю запуск (запись ещё не пошла)")
             return
         }
-        guard recorder.isRecording else { VoiceGate.set(false); sessionForcePostProcess = false; dropPendingHistoryOnly(); return }
+        guard interruptedCapture != nil || recorder.isRecording else { VoiceGate.set(false); sessionForcePostProcess = false; dropPendingHistoryOnly(); return }
         let target = sessionTarget
         sessionTarget = nil
-        let autoEnter = settings.voiceAutoEnter || sendGestureRequested()
+        let autoEnter = interruptedCapture == nil && (settings.voiceAutoEnter || sendGestureRequested())
         let returnMods = CGEventFlags(rawValue: settings.voiceAutoEnterMods)
         let job = sessionRecognition
         let sessionID = recordingSessionToken
@@ -289,7 +300,7 @@ final class VoiceController {
         recorder.setChunkHook(nil)
         let activePauseSession = pauseSession
         pauseSession = nil
-        let capture = recorder.stopWithLevel()
+        let capture = interruptedCapture ?? recorder.stopWithLevel()
         let samples = capture.samples
         let rms = capture.rms
         let duration = Double(samples.count) / 16_000
@@ -323,7 +334,7 @@ final class VoiceController {
         // человек как раз и не просил.
 
         // Слишком короткое нажатие (< 0.3 c) — просто отмена, без шума.
-        guard duration >= 0.3 else {
+        guard duration >= 0.3 || (interruptedCapture != nil && capture.hasSignal) else {
             job.cancel()
             activePauseSession?.cancel()
             if usedNativeStream { cancelNativeStreamOnQueue(owner: sessionID) }
@@ -365,6 +376,7 @@ final class VoiceController {
         finalTasks[gen] = Task { [weak self] in
             defer { job.stopWatching() }
             guard let self else { return }
+            let recognitionStart = ProcessInfo.processInfo.systemUptime
             let text: String?
             if let activePauseSession {
                 text = await activePauseSession.finishAndAssemble(recording: samples)
@@ -376,6 +388,8 @@ final class VoiceController {
             } else {
                 text = await self.transcribeWithEngine(samples: samples, language: lang, modelId: activeId, job: job)
             }
+
+            kbLog("voice #\(gen): final ASR \(Int((ProcessInfo.processInfo.systemUptime - recognitionStart) * 1000)) ms")
 
             // Model work has left the shared queue (also true when pause chunks supplied
             // the entire text). Continue the same budget through cleanup, SAGE and AI.
@@ -389,7 +403,7 @@ final class VoiceController {
                 }
                 return
             }
-            let ghostsCleaned = WhisperGhosts.clean(text).trimmingCharacters(in: .whitespacesAndNewlines)
+            let ghostsCleaned = WhisperGhosts.clean(text, modelID: activeId).trimmingCharacters(in: .whitespacesAndNewlines)
             let cleaned = VoiceTextCleaner.clean(
                 ghostsCleaned,
                 languageHint: lang,
@@ -402,9 +416,11 @@ final class VoiceController {
                 await MainActor.run {
                     VoiceIndicator.shared.showProcessing(L10n.t("voice.sage.checking"))
                 }
+                let sageStart = ProcessInfo.processInfo.systemUptime
                 corrected = await SageRuntime.shared.correctDictation(cleaned) {
                     await MainActor.run { self.shouldProofread(gen) }
                 }
+                kbLog("voice #\(gen): SAGE \(Int((ProcessInfo.processInfo.systemUptime - sageStart) * 1000)) ms")
             }
             var finalText = VoiceDictionary.shared.apply(corrected)
             var showFallbackToast = false
@@ -420,7 +436,7 @@ final class VoiceController {
                     switch await VoicePostProcessor.shared.process(
                         finalText,
                         prompt: contextDecision.postProcessPromptOverride,
-                        languageHint: lang
+                        languageHint: lang, generationID: gen
                     ) {
                     case .success(let enhanced):
                         finalText = enhanced
@@ -443,21 +459,25 @@ final class VoiceController {
                     _ = self.discardTranscription(gen)
                     return
                 }
-                guard self.endTranscription(gen) else { return }
-                let historyOnly = self.historyOnlyGens.remove(gen) != nil
-                self.deliver(
-                    deliveredText, target: target, autoEnter: autoEnter, returnMods: returnMods, stopStamp: stopStamp,
-                    historyOnly: historyOnly,
-                    alreadyCleaned: true,
-                    languageHint: lang,
-                    contextDecision: contextDecision,
-                    recording: VoiceHistory.DictationAudio(samples: samples, permission: self.settings.dictationAudioPermission)
-                )
-                self.refreshIndicator()
-                if triggerFallbackToast && !historyOnly {
-                    VoiceIndicator.shared.showToast(L10n.t("voice.postprocess.fallbackToast"))
+                guard self.liveTranscriptions.contains(gen) else { return }
+                job.stopWatching()
+                let historyOnly = self.historyOnlyGens.contains(gen)
+                let recording = VoiceHistory.DictationAudio(samples: samples, permission: self.settings.dictationAudioPermission)
+                self.deliveryOrder.submit(gen) { advance in
+                    self.deliver(
+                        deliveredText, destination: target, autoEnter: autoEnter, returnMods: returnMods, stopStamp: stopStamp,
+                        historyOnly: historyOnly, contextDecision: contextDecision, recording: recording
+                    ) {
+                        _ = self.endTranscription(gen)
+                        self.historyOnlyGens.remove(gen)
+                        self.refreshIndicator()
+                        if triggerFallbackToast && !historyOnly {
+                            VoiceIndicator.shared.showToast(L10n.t("voice.postprocess.fallbackToast"))
+                        }
+                        self.scheduleModelRelease()
+                        advance()
+                    }
                 }
-                self.scheduleModelRelease()
             }
         }
     }
@@ -492,6 +512,7 @@ final class VoiceController {
         transcribeGen += 1
         let gen = transcribeGen
         liveTranscriptions.insert(gen)
+        deliveryOrder.register(gen)
         let timeout = min(90, max(15, duration * 1.5)) + extraBudget + (coldLoad ? 60 : 0)
         job.watchActiveTime(timeout) { [weak self, weak pause, weak job] in
             guard let self else { return }
@@ -516,6 +537,7 @@ final class VoiceController {
 
     private func discardTranscription(_ gen: Int) -> Bool {
         guard endTranscription(gen) else { return false }
+        deliveryOrder.discard(gen)
         historyOnlyGens.remove(gen)
         refreshIndicator()
         scheduleModelRelease()
@@ -539,6 +561,8 @@ final class VoiceController {
     /// записи и расшифровки `lastVisible()` отдаёт ПРЕДЫДУЩУЮ диктовку — хоткей вставил бы вчерашний
     /// текст, а через секунду в то же поле приехал бы свежий, и человек разбирал бы склейку.
     /// ⚠️ Только с главного потока: `liveTranscriptions` main-only.
+    var hasPendingDictationWork: Bool { starting || isActive || recorder.isRecording || !liveTranscriptions.isEmpty }
+
     var isBusyWithDictation: Bool {
         recorder.isRecording || liveTranscriptions.contains(where: { !historyOnlyGens.contains($0) })
     }
@@ -587,6 +611,7 @@ final class VoiceController {
             end()
             return
         }
+        sessionTarget = nil
         let owner = recordingSessionToken
         recordingSessionToken &+= 1
         invalidateLiveSession()
@@ -612,6 +637,7 @@ final class VoiceController {
             return
         }
         guard recorder.isRecording else { VoiceGate.set(false); return }
+        sessionTarget = nil
         let owner = recordingSessionToken
         recordingSessionToken &+= 1
         invalidateLiveSession()
@@ -756,43 +782,32 @@ final class VoiceController {
     }
 
     private func deliver(
-        _ text: String, target: TextReplacer.Target?, autoEnter: Bool, returnMods: CGEventFlags, stopStamp: CFAbsoluteTime,
+        _ text: String, destination: Destination?, autoEnter: Bool, returnMods: CGEventFlags, stopStamp: CFAbsoluteTime,
         historyOnly: Bool = false,
-        alreadyCleaned: Bool = false,
-        languageHint: String? = nil,
         contextDecision: VoiceContextDecision? = nil,
-        recording: VoiceHistory.DictationAudio?
+        recording: VoiceHistory.DictationAudio?, completion: @escaping () -> Void
     ) {
-        let clean: String
-        if alreadyCleaned {
-            clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        } else {
-            let ghostsCleaned = WhisperGhosts.clean(text).trimmingCharacters(in: .whitespacesAndNewlines)
-            let normalized = VoiceTextCleaner.clean(
-                ghostsCleaned,
-                languageHint: languageHint,
-                removeFillers: settings.voiceRemoveFillers,
-                collapseStutters: settings.voiceCollapseStutters
-            )
-            clean = VoiceDictionary.shared.apply(normalized)
-        }
+        if let destination { waitingDestinations.remove(destination) }
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         // Диктовку отменили по Escape, но человек попросил её всё-таки сохранять (R37). В поле не
         // пишем ничего: Escape означает «не вставляй». Кладём в историю и говорим об этом тостом,
         // иначе сохранение выглядело бы как то, что программа проигнорировала отмену.
         if historyOnly {
             guard !clean.isEmpty else {
-                kbLog("voice: отменённая диктовка пустая — в историю нечего класть"); return
+                kbLog("voice: отменённая диктовка пустая — в историю нечего класть"); completion(); return
             }
             VoiceHistory.shared.add(clean, recording: recording) { result in
                 if result == .saved { VoiceIndicator.shared.showToast(L10n.t("voice.escSaved")) }
                 else { VoiceHistory.reportFailure(result) }
             }
             noteVoiceStats(clean)
+            completion()
             return
         }
         guard !clean.isEmpty else {
             kbLog("voice: пустой результат — ничего не вставляю")
             playCue(failSound)   // мягкий нисходящий сигнал «не вышло», чтобы не было тихо
+            completion()
             return
         }
         // Поле пароля/системный диалог украли фокус (инцидент 23.07.2026): печатать нельзя,
@@ -800,9 +815,10 @@ final class VoiceController {
         if !SecureInputPolicy.canWrite("диктовка \(clean.count) симв.") {
             VoiceHistory.shared.add(clean, recording: recording) { result in
                 if result == .saved { VoiceIndicator.shared.showToast(L10n.t("voice.securePwd")) }
-                else { VoiceHistory.reportFailure(result) }
+                else { self.offerCopy(clean) }
             }
             noteVoiceStats(clean)
+            completion()
             return
         }
         // Диагностика «пропадает пунктуация» (10.07): считаем ЗНАКИ ПРЕПИНАНИЯ в выводе (только счётчик,
@@ -834,13 +850,58 @@ final class VoiceController {
             VoiceHistory.shared.add(clean, recording: recording) { result in
                 if !inserted, result == .saved {
                     VoiceIndicator.shared.showToast(L10n.t("voice.focusChanged"))
-                } else if !inserted || result != .disabled {
+                } else if !inserted {
+                    self.offerCopy(clean)
+                } else if result != .disabled {
                     VoiceHistory.reportFailure(result)
                 }
             }
+            completion()
         }
-        guard let target else { complete(false); return }
-        TextReplacer.insert(out, target: target, thenReturn: autoEnter, returnMods: returnMods, completion: complete)
+        guard let destination else { complete(false); return }
+        let receipts = destination.receipts
+        receiptQueue.async {
+            let target = destination.target.rebased(through: receipts)
+            TextReplacer.insert(out, target: target, thenReturn: autoEnter, returnMods: returnMods) { inserted in
+                guard inserted, !autoEnter, !self.waitingDestinations.allObjects.isEmpty else {
+                    complete(inserted)
+                    return
+                }
+                self.receiptQueue.async {
+                    // Posted events reach some editors after the final keyUp callback.
+                    var receipt = target.confirmedInsertion(out)
+                    for _ in 0..<3 where receipt == nil && target.generationIsCurrent {
+                        Thread.sleep(forTimeInterval: 0.015)
+                        receipt = target.confirmedInsertion(out)
+                    }
+                    let confirmed = receipt
+                    DispatchQueue.main.async {
+                        if let confirmed {
+                            for other in self.waitingDestinations.allObjects { other.receipts.append(confirmed) }
+                        }
+                        complete(true)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Explicit one-shot recovery when the original field cannot accept the whole result.
+    /// Successive undelivered phrases share one short-lived offer. Nothing is copied on timeout.
+    private func offerCopy(_ text: String) {
+        recoverableText.append(text)
+        recoveryGeneration &+= 1
+        let generation = recoveryGeneration
+        recoveryBanner.show(title: L10n.t("voice.copyUndelivered"), body: L10n.t("voice.copyUndeliveredDetail"),
+                            actions: [.init(title: L10n.t("voice.copyRecovery"), coral: true, handler: { [weak self] in
+            guard let self, self.recoveryGeneration == generation, !self.recoverableText.isEmpty else { return }
+            let content = self.recoverableText.joined(separator: "\n")
+            self.recoverableText.removeAll()
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(content, forType: .string)
+        })], autoDismiss: 20, onAbandon: { [weak self] in
+            if self?.recoveryGeneration == generation { self?.recoverableText.removeAll() }
+        })
     }
 
     /// Копим статистику «надиктовано» для счётчика в «О программе». Считаем ТОЛЬКО длину и число слов —
@@ -1119,7 +1180,7 @@ final class VoiceController {
                                                             modelId: modelId, sessionId: sessionToken)
                 }
             }, onProgress: { [weak self] text, end in
-                self?.handlePauseProgress(text, through: end, sessionToken: sessionToken)
+                self?.handlePauseProgress(text, through: end, sessionToken: sessionToken, modelID: modelId)
             }, transcriber: transcribe)
         } else {
             session = LivePauseSession(transcriber: transcribe)
@@ -1155,7 +1216,7 @@ final class VoiceController {
         }
         streamSampleCount += batch.count
         if showDraft && changed {
-            let clean = WhisperGhosts.clean(rawText).trimmingCharacters(in: .whitespacesAndNewlines)
+            let clean = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
             if !clean.isEmpty {
                 publishLiveHUD(clean, sessionToken: sessionId)
             }
@@ -1231,7 +1292,7 @@ final class VoiceController {
             guard let raw = job.run(prepare: bridge.clearAbort, interrupt: bridge.requestAbort, perform: {
                 bridge.transcribePreview(samples: draft.samples, language: language)
             }) else { return }
-            let cleanTail = WhisperGhosts.clean(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanTail = WhisperGhosts.clean(raw, modelID: modelId).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleanTail.isEmpty else { return }
 
             let composed: String? = self.liveLock.withLock {
@@ -1247,8 +1308,8 @@ final class VoiceController {
         }
     }
 
-    private func handlePauseProgress(_ assembled: String, through endSample: Int, sessionToken: Int) {
-        let cleanPrefix = WhisperGhosts.clean(assembled).trimmingCharacters(in: .whitespacesAndNewlines)
+    private func handlePauseProgress(_ assembled: String, through endSample: Int, sessionToken: Int, modelID: String) {
+        let cleanPrefix = WhisperGhosts.clean(assembled, modelID: modelID).trimmingCharacters(in: .whitespacesAndNewlines)
         let textToShow: String? = liveLock.withLock {
             guard previewSessionId == sessionToken,
                   preview?.commit(through: endSample, now: ProcessInfo.processInfo.systemUptime) == true else { return nil }

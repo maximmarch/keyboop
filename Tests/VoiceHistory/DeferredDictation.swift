@@ -49,7 +49,10 @@ func checkDeferredDictation(in directory: URL, key: SymmetricKey) throws {
         case "clear": precondition(history.clearConfirmed(committed) == .saved)
         case "forget-and-enable":
             settings.voiceSaveAudio = false
-            precondition(history.forgetAudio() == .saved)
+            var purge: VoiceHistorySaveResult?
+            history.forgetAudio { purge = $0 }
+            until { purge != nil }
+            precondition(purge == .saved)
             settings.voiceSaveAudio = true
         case "expire":
             settings.voiceHistoryMinutes = 1

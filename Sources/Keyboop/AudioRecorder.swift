@@ -56,6 +56,12 @@ final class AudioRecorder: NSObject {
             }
         }
 
+        mutating func finishInterrupted(capturing: inout Bool) -> Recording? {
+            guard capturing else { return nil }
+            capturing = false
+            return finish()
+        }
+
         mutating func finish() -> Recording {
             let rms = samples.isEmpty ? Float.zero : Float(sqrt(sumSquares / Double(samples.count)))
             let result = Recording(samples: samples, rms: rms,
@@ -65,6 +71,7 @@ final class AudioRecorder: NSObject {
         }
     }
     private var session: AVCaptureSession?
+    private var activeOutput: AVCaptureAudioDataOutput?   // under lock, rejects callbacks from a retired session
     private var pinnedUID = ""                 // voiceMicUID, на котором собрана текущая сессия
     private var activeDeviceUID = ""           // uniqueID устройства, реально открытого сессией
     private var disconnectObserver: NSObjectProtocol?
@@ -77,7 +84,7 @@ final class AudioRecorder: NSObject {
     private var watchdog: DispatchWorkItem?
     private var deadSignalWatchdog: DispatchWorkItem?   // «буферы идут, но в них ноль» (см. armWatchdog)
     private var rebuildStrikes = 0             // подряд «немых» пересборок (main-only); сброс в start()/при буфере
-    private var deadStrikes = 0                // подряд «нулевых» эскалаций (main-only); сброс в start()/при живом сигнале
+    private var deadStrikes = 0                // под lock, сбрасывается при живом сигнале
     /// Сериализация startRunning/stopRunning при быстрых циклах диктовка/стоп.
     private let sessionQueue = DispatchQueue(label: "ru.keyboop.capture.session")
     /// Очередь доставки сэмпл-буферов делегату (НЕ realtime-поток — можно lock и аллокации).
@@ -91,19 +98,14 @@ final class AudioRecorder: NSObject {
     /// на протяжении секунд = вход мёртв (устройство спит / замьючено / отдаёт пустой поток).
     /// Отличать это от «человек молчит» важно: молчание даёт малый RMS, но не побитовый ноль.
     private var nonZeroSeen = false            // под lock
-    private var levelFrameAcc = 0              // троттлинг уровня по кадрам (только sampleQueue)
+    private var levelFrameAcc = 0              // под lock, троттлинг уровня по кадрам
     private var capturing = false              // реально ли пишем в samples (vs тёплый холостой ход)
     private var warmRelease: DispatchWorkItem?
     private var warmSeconds: Double { Double(AppSettings.shared.voiceWarmSeconds) }  // длина «тёплого окна»
 
     /// Запись умерла и восстановить не удалось (вход пропал, пересборка провалилась) — VoiceController
     /// обязан штатно свернуть диктовку (индикатор, streaming-сессия). Зовётся на main.
-    var onDied: (() -> Void)?
-
-    /// Однострочное человеческое объяснение проблемы со звуком (HUD-тост у VoiceController) —
-    /// вместо молчаливого «тишина — пропуск», из-за которого «программа меня не слышит» выглядит
-    /// как мистика или вирус. Зовётся на main.
-    var onNotice: ((String) -> Void)?
+    var onDied: ((Recording, String) -> Void)?
 
     private var _onChunk: (([Float]) -> Void)?
     func setChunkHook(_ cb: (([Float]) -> Void)?) {
@@ -234,7 +236,7 @@ final class AudioRecorder: NSObject {
         session.addOutput(out)
         session.commitConfiguration()
 
-        levelFrameAcc = 0
+        lock.withLock { activeOutput = out; levelFrameAcc = 0 }
 
         // 4. Старт. startRunning() блокирует ~110–160мс — МЕНЬШЕ прежней сборки движка (211–463мс,
         //    в плохих случаях 2613мс → зависание main и убитый системой event-tap, репорт 21.07).
@@ -254,7 +256,7 @@ final class AudioRecorder: NSObject {
             kbLog("voice rec: сессия не запустилась (\(device.localizedName))")
             DispatchQueue.main.async {
                 guard let self, self.session === session else { return }   // уже сменили — не мешаем
-                self.handleDeviceChange(reason: "сессия не запустилась", ignorePin: true)
+                self.retryFailedSession(reason: "сессия не запустилась")
             }
         }
         self.pinnedUID = uid
@@ -281,7 +283,7 @@ final class AudioRecorder: NSObject {
         disconnectObserver = NotificationCenter.default.addObserver(
             forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: .main
         ) { [weak self] note in
-            guard let self, let d = note.object as? AVCaptureDevice,
+            guard let self, self.session === session, let d = note.object as? AVCaptureDevice,
                   d.uniqueID == self.activeDeviceUID else { return }
             self.handleDeviceChange(reason: "устройство отключено")
         }
@@ -293,15 +295,15 @@ final class AudioRecorder: NSObject {
         runtimeErrorObserver = NotificationCenter.default.addObserver(
             forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: .main
         ) { [weak self] note in
-            guard let self else { return }
+            guard let self, self.session === session else { return }
             let code = (note.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.code ?? 0
             kbLog("voice rec: сессия упала (runtime error \(code)) — пересборка")
-            self.handleDeviceChange(reason: "сессия упала")
+            self.retryFailedSession(reason: "сессия упала")
         }
         if pinnedUID.isEmpty {
             lastDefaultInputUID = AudioDevices.systemDefaultInputUID()
             defaultInputListener = AudioDevices.addDefaultInputListener { [weak self] in
-                guard let self else { return }
+                guard let self, self.session === session else { return }
                 // CoreAudio шлёт нотификацию на КАЖДЫЙ изменившийся адрес свойства, поэтому на одну
                 // реальную смену устройства прилетает пачка вызовов. Гард `rebuilding` их не ловит:
                 // он ставится и снимается внутри одного синхронного вызова, а блоки приходят
@@ -335,19 +337,19 @@ final class AudioRecorder: NSObject {
         // логах и до переезда). Пересборка сохраняет уже накопленные сэмплы.
         let dead = DispatchWorkItem { [weak self] in
             guard let self, self.isRecording else { return }
-            self.lock.lock()
-            let seen = self.firstBufferSeen, alive = self.nonZeroSeen
-            self.lock.unlock()
-            if alive { self.deadStrikes = 0 }
-            guard seen, !alive else { return }   // буферов нет — это дело сторожа ниже; сигнал есть — всё хорошо
+            let strike = self.lock.withLock { () -> Int? in
+                guard self.firstBufferSeen, !self.nonZeroSeen else { return nil }
+                self.deadStrikes += 1
+                return self.deadStrikes
+            }
+            guard let strike else { return }
             // ЭСКАЛАЦИЯ (инцидент 23.07.2026): «системный вход» может оказаться
             // ТЕМ ЖЕ мёртвым устройством (внешний микрофон и есть дефолт) — тогда пересборка ходит
             // по кругу. А нули бывают и ПЕР-КЛИЕНТСКИМИ: coreaudiod молча глушит процесс, чей бандл
             // изменили на диске (TCC при этом отвечает authorized, система микрофон «видит»).
             // Лестница: 1) системный вход → 2) встроенный микрофон (другое железо) → 3) честно
             // сдаться и ОБЪЯСНИТЬ пользователю, что происходит.
-            self.deadStrikes += 1
-            switch self.deadStrikes {
+            switch strike {
             case 1:
                 kbLog("voice rec: 3с цифрового нуля — вход не отдаёт звук, пересборка на системном входе")
                 self.handleDeviceChange(reason: "вход отдаёт тишину", ignorePin: true)
@@ -359,10 +361,7 @@ final class AudioRecorder: NSObject {
                 let exe = Bundle.main.executablePath ?? ""
                 let gutted = exe.isEmpty || !FileManager.default.fileExists(atPath: exe)
                 kbLog("voice rec: нули на всех входах — сдаюсь; бинарь на диске \(gutted ? "ОТСУТСТВУЕТ (бандл изменён под работающим процессом → системный mic-мьют)" : "на месте (микрофон/система)")")
-                self.onNotice?(L10n.t(gutted ? "voice.deadBundle" : "voice.deadMic"))
-                self.setCapturing(false)
-                self.teardownSession()
-                self.onDied?()
+                self.finishInterruptedCapture(reason: L10n.t(gutted ? "voice.deadBundle" : "voice.deadMic"))
             }
         }
         deadSignalWatchdog = dead
@@ -375,19 +374,23 @@ final class AudioRecorder: NSObject {
             // ЭСКАЛАЦИЯ (ревью 21.07, №5): если и системный вход «немой» (открываемое, но молчащее
             // виртуальное устройство), без счётчика цикл «пересборка каждые 2с» молотил бы main
             // бесконечно (~200мс sync-стопов) и onDied не наступал никогда. Три страйка → сдаёмся.
-            self.rebuildStrikes += 1
-            if self.rebuildStrikes >= 3 {
-                kbLog("voice rec: \(self.rebuildStrikes) пересборки без звука — сдаёмся")
-                self.setCapturing(false)
-                self.teardownSession()
-                self.onDied?()
-                return
-            }
-            kbLog("voice rec: 2с без единого буфера (попытка \(self.rebuildStrikes)) — пересборка на системном входе")
-            self.handleDeviceChange(reason: "нет звука с выбранного микрофона", ignorePin: true)
+            self.retryFailedSession(reason: "нет звука с выбранного микрофона")
         }
         watchdog = w
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: w)
+    }
+
+    /// Immediate AVCapture errors may arrive before the watchdog runs. Count them
+    /// against the same restart budget so a broken input eventually releases its PCM.
+    private func retryFailedSession(reason: String) {
+        guard isRecording else { releaseEngine(); return }
+        if lock.withLock({ firstBufferSeen }) { rebuildStrikes = 0 }
+        rebuildStrikes += 1
+        if rebuildStrikes >= 3 {
+            finishInterruptedCapture()
+        } else {
+            handleDeviceChange(reason: reason, ignorePin: true)
+        }
     }
 
     /// Вход сменился/умер. Тёплый простой → отпускаем сессию (следующий старт возьмёт актуальное
@@ -409,10 +412,19 @@ final class AudioRecorder: NSObject {
             try buildEngine(ignorePin: ignorePin, forceUID: forceUID)
             kbLog("voice rec: \(reason) — переключился, запись продолжается")
         } catch {
-            setCapturing(false)
             kbLog("voice rec: \(reason), рестарт не удался: \(error)")
-            onDied?()   // VoiceController штатно сворачивает диктовку (индикатор/стриминг)
+            finishInterruptedCapture()
         }
+    }
+
+    /// Transfer the buffered prefix exactly once, before a new recording can reset it.
+    private func finishInterruptedCapture(reason: String = L10n.t("voice.inputLost")) {
+        let captured: Recording? = lock.withLock {
+            buffer.finishInterrupted(capturing: &capturing)
+        }
+        guard let captured else { return }
+        releaseEngine()
+        onDied?(captured, reason)
     }
 
     /// Отпустить микрофон СРАЗУ, не оставляя тёплым.
@@ -459,6 +471,7 @@ final class AudioRecorder: NSObject {
     }
 
     private func teardownSession() {
+        lock.withLock { activeOutput = nil }
         watchdog?.cancel(); watchdog = nil
         deadSignalWatchdog?.cancel(); deadSignalWatchdog = nil
         if let o = disconnectObserver { NotificationCenter.default.removeObserver(o); disconnectObserver = nil }
@@ -515,6 +528,7 @@ extension AudioRecorder: AVCaptureAudioDataOutputSampleBufferDelegate {
             vDSP_rmsqv(ch, 1, &rms, vDSP_Length(n))
 
             lock.lock()
+            guard output === activeOutput else { lock.unlock(); return }
             firstBufferSeen = true                      // сторож: буферы идут (и в тёплом простое тоже)
             if rms > 0 {
                 nonZeroSeen = true
@@ -530,6 +544,9 @@ extension AudioRecorder: AVCaptureAudioDataOutputSampleBufferDelegate {
             let chunk = cb == nil ? [] : Array(frames)
             let logNow = !loggedInput
             if logNow { loggedInput = true }
+            levelFrameAcc += n
+            let updateLevel = levelFrameAcc >= 1300
+            if updateLevel { levelFrameAcc = 0 }
             lock.unlock()
 
             if logNow {
@@ -540,11 +557,7 @@ extension AudioRecorder: AVCaptureAudioDataOutputSampleBufferDelegate {
             }
             cb?(chunk)
             // Троттлинг уровня ПО КАДРАМ (~12/сек при 16кГц), независимо от размера буферов CoreMedia.
-            levelFrameAcc += n
-            if levelFrameAcc >= 1300 {
-                levelFrameAcc = 0
-                lv?(rms)
-            }
+            if updateLevel { lv?(rms) }
         }
     }
 }

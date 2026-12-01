@@ -63,6 +63,24 @@ final class SageRuntime {
         init(staging: URL) { self.staging = staging }
     }
 
+    /// Stream mode shares one loaded encoder/decoder only for consecutive fragments
+    /// of this dictation. All I/O and teardown run on the correction worker.
+    private final class HelperSession: @unchecked Sendable {
+        let process = Process()
+        let input = Pipe()
+        let output = Pipe()
+        var started = false
+
+        func close() {
+            guard started else { return }
+            try? input.fileHandleForWriting.close()
+            if process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
+            process.waitUntilExit()
+            try? output.fileHandleForReading.close()
+            started = false
+        }
+    }
+
     private final class Correction {
         let id: UUID?
         let completion: (Result<String, Error>) -> Void
@@ -251,6 +269,11 @@ final class SageRuntime {
 
     func correct(_ text: String, requestID: UUID? = nil, deadline: DispatchTime? = nil,
                  completion: @escaping (Result<String, Error>) -> Void) {
+        correct(text, requestID: requestID, deadline: deadline, session: nil, completion: completion)
+    }
+
+    private func correct(_ text: String, requestID: UUID?, deadline: DispatchTime?, session: HelperSession?,
+                         completion: @escaping (Result<String, Error>) -> Void) {
         queue.async { [self] in
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return Self.deliver(.failure(Failure.empty), completion)
@@ -277,7 +300,7 @@ final class SageRuntime {
             }
             self.worker.async { [weak self] in
                 guard let self else { return }
-                let result = Result { try self.runCorrection(text, job: job) }
+                let result = Result { try self.runCorrection(text, job: job, session: session) }
                 self.queue.async { self.completeCorrection(job, result: result) }
             }
         }
@@ -285,6 +308,8 @@ final class SageRuntime {
 
     func correctDictation(_ text: String, isCurrent: () async -> Bool) async -> String {
         let deadline = DispatchTime.now() + Self.dictationBudget
+        let session = HelperSession()
+        defer { worker.async { session.close() } }
         var chunks = SageCorrectionText.dictationChunks(text)
         for index in chunks.indices {
             guard DispatchTime.now() < deadline, await isCurrent() else { break }
@@ -292,7 +317,7 @@ final class SageRuntime {
             guard original.utf8.count <= SageCorrectionText.dictationChunkBytes,
                   SageCorrectionText.supports(original) else { continue }
             let corrected: Result<String, Error> = await withCheckedContinuation { continuation in
-                correct(original, deadline: deadline) { continuation.resume(returning: $0) }
+                correct(original, requestID: nil, deadline: deadline, session: session) { continuation.resume(returning: $0) }
             }
             // When the same model is busy, unavailable or timed out, finish with the
             // transcription and any earlier validated corrections.
@@ -313,7 +338,7 @@ final class SageRuntime {
         }
     }
 
-    private func runCorrection(_ text: String, job: Correction) throws -> String {
+    private func runCorrection(_ text: String, job: Correction, session: HelperSession?) throws -> String {
         let tokenizer: SageTokenizer
         do {
             let vocabulary = directory.appendingPathComponent("vocab.json")
@@ -340,55 +365,50 @@ final class SageRuntime {
         }
         guard !ids.isEmpty, ids.count <= SageTokenizer.maximumInputTokens else { throw Failure.tooLong }
 
-        let process = Process()
-        process.executableURL = helper
-        process.arguments = ["encoder_model.onnx", "decoder_model.onnx"].map {
-            directory.appendingPathComponent($0).path
+        let helperSession = session ?? HelperSession()
+        let process = helperSession.process
+        let writer = helperSession.input.fileHandleForWriting
+        let reader = helperSession.output.fileHandleForReading
+        if !helperSession.started {
+            process.executableURL = helper
+            process.arguments = ["encoder_model.onnx", "decoder_model.onnx"].map {
+                directory.appendingPathComponent($0).path
+            } + (session == nil ? [] : ["--stream"])
+            guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw Failure.inference }
+            process.standardInput = helperSession.input
+            process.standardOutput = helperSession.output
+            process.standardError = FileHandle.nullDevice
         }
-        let input = Pipe()
-        let output = Pipe()
-        let writer = input.fileHandleForWriting
-        // Early helper exit must report an error to the app even if the pipe has no reader.
-        guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw Failure.inference }
-        process.standardInput = input
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
         try queue.sync {
             guard correction === job else { throw CocoaError(.userCancelled) }
-            do {
-                try process.run()
-                job.process = process
-            } catch {
-                throw Failure.inference
+            if !helperSession.started {
+                do { try process.run() } catch { throw Failure.inference }
+                helperSession.started = true
             }
+            job.process = process
         }
-        defer {
-            stop(process)
-            process.waitUntilExit()
-        }
+        defer { if session == nil { helperSession.close() } }
 
-        do {
-            try writer.write(contentsOf: Data((ids.map(String.init).joined(separator: " ") + "\n").utf8))
-            try writer.close()
-        } catch {
-            try? writer.close()
-            throw Failure.inference
-        }
+        try writer.write(contentsOf: Data((ids.map(String.init).joined(separator: " ") + "\n").utf8))
+        if session == nil { try writer.close() }
 
-        let reader = output.fileHandleForReading
         var outputBytes = Data()
-        do {
-            while let chunk = try reader.read(upToCount: 1024), !chunk.isEmpty {
-                outputBytes.append(chunk)
-                guard outputBytes.count <= Self.maxOutputBytes else { throw Failure.inference }
-            }
-        } catch {
-            throw Failure.inference
+        var buffer = [UInt8](repeating: 0, count: 1024)
+        while true {
+            let count = Darwin.read(reader.fileDescriptor, &buffer, buffer.count)
+            if count == 0 { break }
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0, outputBytes.count + count <= Self.maxOutputBytes else { throw Failure.inference }
+            outputBytes.append(contentsOf: buffer.prefix(count))
+            if session != nil, outputBytes.last == 10 { break }
         }
-        process.waitUntilExit()
-        guard process.terminationStatus == 0, let line = String(data: outputBytes, encoding: .utf8) else {
-            throw Failure.inference
+        if session == nil {
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { throw Failure.inference }
+        } else {
+            guard outputBytes.last == 10, !outputBytes.dropLast().contains(10) else { throw Failure.inference }
         }
+        guard let line = String(data: outputBytes, encoding: .utf8) else { throw Failure.inference }
         let fields = line.split(whereSeparator: \.isWhitespace)
         let tokens = fields.compactMap { Int64($0) }
         guard !tokens.isEmpty, tokens.count <= SageTokenizer.maximumOutputTokens, tokens.count == fields.count,

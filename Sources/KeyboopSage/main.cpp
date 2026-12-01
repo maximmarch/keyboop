@@ -162,7 +162,29 @@ int64_t bestToken(OrtValue* value, size_t prefixSize) {
     return best;
 }
 
-std::vector<int64_t> correct(const char* encoderPath, const char* decoderPath, std::vector<int64_t> tokens) {
+std::vector<int64_t> correct(OrtSession* encoder, OrtSession* decoder, OrtMemoryInfo* memory,
+                             std::vector<int64_t>& tokens) {
+    std::vector<int64_t> sourceMask(tokens.size(), 1);
+    auto source = integerTensor(tokens, memory);
+    auto mask = integerTensor(sourceMask, memory);
+    constexpr std::array<const char*, 2> encoderInputs{"input_ids", "attention_mask"};
+    auto encoded = run(encoder, encoderInputs, {source.get(), mask.get()}, "last_hidden_state");
+
+    constexpr std::array<const char*, 3> decoderInputs{"input_ids", "encoder_hidden_states", "encoder_attention_mask"};
+    std::vector<int64_t> output{kPadding};
+    const size_t maximumNewTokens = std::max<size_t>(8, (tokens.size() * 3) / 2);
+    for (size_t i = 0; i < maximumNewTokens; ++i) {
+        auto ids = integerTensor(output, memory);
+        auto logits = run(decoder, decoderInputs, {ids.get(), encoded.get(), mask.get()}, "logits");
+        const auto token = bestToken(logits.get(), output.size());
+        output.push_back(token);
+        if (token == kEOS) return {output.begin() + 1, output.end()};
+    }
+    throw std::runtime_error("SAGE did not complete within the token budget");
+}
+
+void serve(const char* encoderPath, const char* decoderPath, bool multiple) {
+    auto tokens = readTokens();
     auto env = makeHandle(api->ReleaseEnv, [](OrtEnv** result) {
         return api->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "KeyboopSage", result);
     });
@@ -178,23 +200,13 @@ std::vector<int64_t> correct(const char* encoderPath, const char* decoderPath, s
 
     const auto encoder = makeSession(env.get(), options.get(), encoderPath);
     const auto decoder = makeSession(env.get(), options.get(), decoderPath);
-    std::vector<int64_t> sourceMask(tokens.size(), 1);
-    auto source = integerTensor(tokens, memory.get());
-    auto mask = integerTensor(sourceMask, memory.get());
-    constexpr std::array<const char*, 2> encoderInputs{"input_ids", "attention_mask"};
-    auto encoded = run(encoder.get(), encoderInputs, {source.get(), mask.get()}, "last_hidden_state");
-
-    constexpr std::array<const char*, 3> decoderInputs{"input_ids", "encoder_hidden_states", "encoder_attention_mask"};
-    std::vector<int64_t> output{kPadding};
-    const size_t maximumNewTokens = std::max<size_t>(8, (tokens.size() * 3) / 2);
-    for (size_t i = 0; i < maximumNewTokens; ++i) {
-        auto ids = integerTensor(output, memory.get());
-        auto logits = run(decoder.get(), decoderInputs, {ids.get(), encoded.get(), mask.get()}, "logits");
-        const auto token = bestToken(logits.get(), output.size());
-        output.push_back(token);
-        if (token == kEOS) return {output.begin() + 1, output.end()};
+    for (;;) {
+        const auto corrected = correct(encoder.get(), decoder.get(), memory.get(), tokens);
+        for (size_t i = 0; i < corrected.size(); ++i) std::cout << (i == 0 ? "" : " ") << corrected[i];
+        std::cout << '\n' << std::flush;
+        if (!multiple || std::cin.peek() == std::char_traits<char>::eof()) return;
+        tokens = readTokens();
     }
-    throw std::runtime_error("SAGE did not complete within the token budget");
 }
 } // namespace
 
@@ -204,8 +216,9 @@ int main(int argc, const char* argv[]) {
         std::cout << "KeyboopSage (ONNX Runtime " << base->GetVersionString() << ")\n";
         return 0;
     }
-    if (argc != 3) {
-        std::cerr << "Usage: KeyboopSage <encoder.onnx> <decoder.onnx>\n";
+    const bool multiple = argc == 4 && std::string(argv[3]) == "--stream";
+    if (argc != 3 && !multiple) {
+        std::cerr << "Usage: KeyboopSage <encoder.onnx> <decoder.onnx> [--stream]\n";
         return 2;
     }
     api = base->GetApi(ORT_API_VERSION);
@@ -215,9 +228,7 @@ int main(int argc, const char* argv[]) {
     }
     try {
         watchParent();
-        const auto corrected = correct(argv[1], argv[2], readTokens());
-        for (size_t i = 0; i < corrected.size(); ++i) std::cout << (i == 0 ? "" : " ") << corrected[i];
-        std::cout << '\n';
+        serve(argv[1], argv[2], multiple);
         return 0;
     } catch (const std::exception& error) {
         // Runtime model paths and errors stay in stderr. The caller never displays them verbatim.

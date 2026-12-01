@@ -44,3 +44,12 @@ precondition(SnippetStore(defaults: defaults).archiveUnavailable && defaults.obj
 defaults.set(good, forKey: "snippetsV2")
 precondition(SnippetStore(defaults: defaults).allSnippets().first?.id == rich.id)
 print("PASS snippet migration, valid rich V2, unknown schema, damaged archives, duplicate IDs and read-only protection")
+
+let copySource = [
+    SnippetV2(trigger: "public", body: "ordinary"),
+    SnippetV2(trigger: "private", body: "hidden", isPrivate: true),
+    SnippetV2(trigger: "form", kind: .template, body: "{{name}}"),
+    SnippetV2(trigger: "off", body: "disabled", enabled: false)
+]
+precondition(TextSnippetStore.copyablePairs(copySource).map { $0.0 } == ["public"])
+print("PASS only explicit, enabled plain entries are offered to the snippet picker")

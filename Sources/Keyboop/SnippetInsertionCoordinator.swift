@@ -12,89 +12,18 @@ private struct SnippetContextSnapshot {
     let bundleID: String
     let sourceApp: NSRunningApplication?
     weak var ownWindow: NSWindow?
-    let focusedElement: AXUIElement?
-    let windowElement: AXUIElement?
-    let windowTitle: String?
-    let focusedRole: String?
-    let focusedSubrole: String?
+    let input: TextReplacer.Target.Snapshot
     let caretRect: NSRect?
-    let capturedAt: Date
 
     static func captureCurrent() -> SnippetContextSnapshot? {
-        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
-        let pid = front.processIdentifier
-        let bundleID = front.bundleIdentifier ?? ""
-        let ownWin: NSWindow? = (pid == ProcessInfo.processInfo.processIdentifier) ? NSApp.keyWindow : nil
-
-        let sys = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(sys, 0.05)
-
-        var focusedEl: AXUIElement?
-        var windowEl: AXUIElement?
-        var windowTitle: String?
-        var role: String?
-        var subrole: String?
-
-        var focusedRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-           let rawFocused = focusedRef, CFGetTypeID(rawFocused) == AXUIElementGetTypeID() {
-            let el = rawFocused as! AXUIElement
-            var elPid: pid_t = 0
-            AXUIElementGetPid(el, &elPid)
-            // Принимаем AX-элемент только если он принадлежит переднему приложению (защита от накладных панелей).
-            if elPid == pid || elPid == 0 {
-                focusedEl = el
-                AXUIElementSetMessagingTimeout(el, 0.05)
-
-                var roleRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef) == .success {
-                    role = roleRef as? String
-                }
-                var subroleRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &subroleRef) == .success {
-                    subrole = subroleRef as? String
-                }
-                var winRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(el, kAXWindowAttribute as CFString, &winRef) == .success,
-                   let rawWin = winRef, CFGetTypeID(rawWin) == AXUIElementGetTypeID() {
-                    windowEl = (rawWin as! AXUIElement)
-                }
-            }
-        }
-
-        if windowEl == nil {
-            let appEl = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(appEl, 0.05)
-            var winRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
-               let rawWin = winRef, CFGetTypeID(rawWin) == AXUIElementGetTypeID() {
-                windowEl = (rawWin as! AXUIElement)
-            }
-        }
-
-        if let windowEl {
-            AXUIElementSetMessagingTimeout(windowEl, 0.05)
-            var titleRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(windowEl, kAXTitleAttribute as CFString, &titleRef) == .success {
-                windowTitle = titleRef as? String
-            }
-        }
-
-        let caret = CaretLocator.caretScreenRect()
-
-        return SnippetContextSnapshot(
-            pid: pid,
-            bundleID: bundleID,
-            sourceApp: front,
-            ownWindow: ownWin,
-            focusedElement: focusedEl,
-            windowElement: windowEl,
-            windowTitle: windowTitle,
-            focusedRole: role,
-            focusedSubrole: subrole,
-            caretRect: caret,
-            capturedAt: Date()
-        )
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              let input = TextReplacer.Target.snapshot(readCaret: true),
+              input.receiver == front.processIdentifier,
+              input.selection?.length == 0 else { return nil }
+        let own = front.processIdentifier == ProcessInfo.processInfo.processIdentifier
+        return SnippetContextSnapshot(pid: front.processIdentifier, bundleID: front.bundleIdentifier ?? "",
+                                      sourceApp: front, ownWindow: own ? NSApp.keyWindow : nil,
+                                      input: input, caretRect: CaretLocator.caretScreenRect())
     }
 }
 
@@ -149,8 +78,9 @@ final class SnippetInsertionCoordinator {
         _isFormActive = true
         stateLock.unlock()
 
+        let activation = TextReplacer.Target.capture(readCaret: false)
         DispatchQueue.main.async { [weak self] in
-            self?.presentOnMain(snippet: snippet, trigger: trigger, whitespace: whitespace, completion: completion)
+            self?.presentOnMain(snippet: snippet, trigger: trigger, whitespace: whitespace, activation: activation, completion: completion)
         }
     }
 
@@ -158,16 +88,18 @@ final class SnippetInsertionCoordinator {
         snippet: SnippetV2,
         trigger: String,
         whitespace: String,
+        activation: TextReplacer.Target,
         completion: @escaping (SnippetInsertionOutcome?) -> Void
     ) {
-        guard let snapshot = SnippetContextSnapshot.captureCurrent() else {
+        guard activation.generationIsCurrent, let snapshot = SnippetContextSnapshot.captureCurrent(),
+              activation.generationIsCurrent else {
             kbLog("snippet-form: не удалось захватить контекст ввода — отмена")
             setFormActive(false)
             completion(nil)
             return
         }
 
-        if snapshot.focusedSubrole == "AXSecureTextField" || !SecureInputPolicy.canWrite("snippet-form-open") {
+        if !SecureInputPolicy.canWrite("snippet-form-open") {
             kbLog("snippet-form: Secure Input активен в \(snapshot.bundleID) — форма не показана")
             setFormActive(false)
             AppBanner.shared.show(
@@ -222,7 +154,7 @@ final class SnippetInsertionCoordinator {
         restoreFocusAndRun(snapshot: snapshot) { [weak self] in
             guard let self else { return }
             if let failure = self.verifyTargetContext(snapshot: snapshot) {
-                self.reportAbort(failure: failure, bundleID: snapshot.bundleID)
+                self.reportAbort(failure: failure, bundleID: snapshot.bundleID, text: renderedText)
                 self.finishSession(with: nil)
                 return
             }
@@ -241,11 +173,13 @@ final class SnippetInsertionCoordinator {
             }
 
             let finalPayload = renderedText + glue
-            TextReplacer.replace(
-                deleteCount: trigger.count,
-                with: finalPayload,
-                firstKeySettleMicros: 55_000
-            ) { [weak self] in
+            let target = TextReplacer.Target.capture(matching: snapshot.input)
+            TextReplacer.replaceChecked(suffix: trigger, with: finalPayload, target: target, settle: 55_000) { [weak self] applied in
+                guard applied else {
+                    self?.reportAbort(failure: .fieldChanged, bundleID: snapshot.bundleID, text: renderedText)
+                    self?.finishSession(with: nil)
+                    return
+                }
                 kbLog("snippet-form: вставка -\(trigger.count)+\(renderedText.count) симв. в \(snapshot.bundleID)")
                 self?.finishSession(with: SnippetInsertionOutcome(insertedText: renderedText, glue: glue))
             }
@@ -265,8 +199,9 @@ final class SnippetInsertionCoordinator {
             // Проглоченный пробел восстанавливаем только если остались в том же окне/поле.
             // Enter и Tab после отмены НЕ пересылаем, чтобы не отправить неготовый триггер в чат.
             if ws == " ", self.verifyTargetContext(snapshot: snapshot) == nil {
-                TextReplacer.insert(" ") { [weak self] in
-                    kbLog("snippet-form: отмена, пробел восстановлен в \(snapshot.bundleID)")
+                let target = TextReplacer.Target.capture(matching: snapshot.input)
+                TextReplacer.insert(" ", target: target) { [weak self] applied in
+                    if applied { kbLog("snippet-form: отмена, пробел восстановлен в \(snapshot.bundleID)") }
                     self?.finishSession(with: nil)
                 }
             } else {
@@ -338,102 +273,12 @@ final class SnippetInsertionCoordinator {
             }
         }
 
-        let sys = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(sys, 0.05)
-
-        var currentFocused: AXUIElement?
-        var currentFocusedRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &currentFocusedRef) == .success,
-           let raw = currentFocusedRef, CFGetTypeID(raw) == AXUIElementGetTypeID() {
-            let el = raw as! AXUIElement
-            var elPid: pid_t = 0
-            AXUIElementGetPid(el, &elPid)
-            if elPid != snapshot.pid && elPid != 0 {
-                return .appChangedOrTerminated
-            }
-            currentFocused = el
-            AXUIElementSetMessagingTimeout(el, 0.05)
-        }
-
-        // Проверяем окно
-        if let origWin = snapshot.windowElement {
-            var currentWin: AXUIElement?
-            if let currentFocused {
-                var winRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(currentFocused, kAXWindowAttribute as CFString, &winRef) == .success,
-                   let rawWin = winRef, CFGetTypeID(rawWin) == AXUIElementGetTypeID() {
-                    currentWin = (rawWin as! AXUIElement)
-                }
-            }
-            if currentWin == nil {
-                let appEl = AXUIElementCreateApplication(snapshot.pid)
-                AXUIElementSetMessagingTimeout(appEl, 0.05)
-                var winRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
-                   let rawWin = winRef, CFGetTypeID(rawWin) == AXUIElementGetTypeID() {
-                    currentWin = (rawWin as! AXUIElement)
-                }
-            }
-            guard let currentWin else {
-                return .windowChangedOrClosed
-            }
-            if !CFEqual(origWin, currentWin) {
-                return .windowChangedOrClosed
-            }
-        }
-
-        // Проверяем поле ввода (в нативных приложениях CFEqual должен совпадать; в Electron/web допускаем пересозданный proxy с тем же role/subrole).
-        if let origEl = snapshot.focusedElement {
-            guard let currentFocused else {
-                return .fieldChanged
-            }
-            var curSubroleRef: CFTypeRef?
-            var curSubrole: String?
-            if AXUIElementCopyAttributeValue(currentFocused, kAXSubroleAttribute as CFString, &curSubroleRef) == .success {
-                curSubrole = curSubroleRef as? String
-            }
-            if curSubrole == "AXSecureTextField" {
-                return .secureInput
-            }
-
-            if !CFEqual(origEl, currentFocused) {
-                if Self.isWebOrElectron(bundleID: snapshot.bundleID) {
-                    var curRoleRef: CFTypeRef?
-                    var curRole: String?
-                    if AXUIElementCopyAttributeValue(currentFocused, kAXRoleAttribute as CFString, &curRoleRef) == .success {
-                        curRole = curRoleRef as? String
-                    }
-                    if curRole != snapshot.focusedRole || curSubrole != snapshot.focusedSubrole {
-                        return .fieldChanged
-                    }
-                } else {
-                    return .fieldChanged
-                }
-            }
-        }
-
+        // The captured field, window, document and selection are revalidated on the
+        // synthesis queue immediately before the first event, including expected trigger text.
         return nil
     }
 
-    private static func isWebOrElectron(bundleID: String) -> Bool {
-        let lower = bundleID.lowercased()
-        return lower.contains("chrome")
-            || lower.contains("chromium")
-            || lower.contains("brave")
-            || lower.contains("edge")
-            || lower.contains("arc")
-            || lower.contains("opera")
-            || lower.contains("vivaldi")
-            || lower.contains("electron")
-            || lower.contains("vscode")
-            || lower.contains("slack")
-            || lower.contains("discord")
-            || lower.contains("notion")
-            || lower.contains("figma")
-            || lower.contains("obsidian")
-    }
-
-    private func reportAbort(failure: ContextCheckFailure, bundleID: String) {
+    private func reportAbort(failure: ContextCheckFailure, bundleID: String, text: String) {
         let bodyKey: String
         let reasonLog: String
         switch failure {
@@ -454,7 +299,10 @@ final class SnippetInsertionCoordinator {
         AppBanner.shared.show(
             title: L10n.t("snip.form.abortTitle"),
             body: L10n.t(bodyKey),
-            autoDismiss: 4.5
+            actions: [AppBanner.Action(title: L10n.t("hist.copy"), coral: true) {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            }]
         )
     }
 }

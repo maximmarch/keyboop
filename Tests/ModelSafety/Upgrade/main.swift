@@ -22,10 +22,10 @@ final class GigaAMStreamInstaller {
     }
 }
 
-let downloader = ModelDownloader.shared
 let models = VoiceController.modelsDir
 let fm = FileManager.default
 try fm.createDirectory(at: models, withIntermediateDirectories: true)
+let downloader = ModelDownloader.shared
 let family = "gigaam-multilingual-v2"
 let old = ModelDownloader.model(id: family + "-e2e-rnnt")!
 func visibleRow() -> ModelDownloader.CatalogRow {
@@ -63,6 +63,65 @@ func makeOutput(for request: GigaAMStreamInstaller.Request) throws -> Int64 {
 }
 
 if ModelDownloader.PreparedStream.onnx.supported {
+    func stageChild(_ directory: URL, _ mode: String) throws {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+        child.arguments = [directory.path, mode]
+        try child.run()
+        child.waitUntilExit()
+        precondition(child.terminationStatus == 0)
+    }
+    if let mode = CommandLine.arguments.dropFirst(2).first {
+        let names = try fm.contentsOfDirectory(atPath: models.path)
+        if mode == "abandon" {
+            downloader.download(family, progress: { _ in }, done: { _ in fatalError("unexpected completion") })
+            let dir = GigaAMStreamInstaller.requests.last!.directory
+            try Data([42]).write(to: dir.appendingPathComponent("partial-weights"))
+            _exit(0)
+        }
+        if mode == "while-active" {
+            precondition(names.contains { $0.hasPrefix(".download-v2-") })
+            var busy: Bool?
+            downloader.download(family, progress: { _ in }, done: { busy = $0 })
+            wait { busy != nil }
+            precondition(busy == false && GigaAMStreamInstaller.requests.isEmpty)
+        } else {
+            precondition(mode == "recover" && !names.contains { $0.hasPrefix(".download-v2-") })
+        }
+        exit(0)
+    }
+    let interrupted = models.deletingLastPathComponent().appendingPathComponent("interrupted")
+    try stageChild(interrupted, "abandon")
+    try stageChild(interrupted, "recover")
+    // A blocked destination must report a reason both before downloading and at commit.
+    let personal = models.deletingLastPathComponent().appendingPathComponent("personal.wav")
+    let original = Data([1, 2, 3])
+    try original.write(to: personal)
+    let parakeet = ModelDownloader.model(id: "parakeet-tdt-0.6b-v3")!
+    let blocked = models.appendingPathComponent(parakeet.filename)
+    try fm.createSymbolicLink(at: blocked, withDestinationURL: personal)
+    func expectDownloadError(_ id: String, whilePreparing: () throws -> Void = {}) throws {
+        var callbacks: [String] = []
+        downloader.download(id, progress: { _ in }, onFailure: { reason in
+            precondition(!reason.isEmpty)
+            callbacks.append("error")
+        }, done: { ok in precondition(!ok); callbacks.append("done") })
+        try whilePreparing()
+        wait { callbacks == ["done", "error"] }
+    }
+    try expectDownloadError(parakeet.id)
+    try expectDownloadError("missing-catalog-model")
+    let changed = models.appendingPathComponent(visibleRow().target.filename)
+    try expectDownloadError(family) {
+        let preparing = GigaAMStreamInstaller.requests.last!
+        _ = try makeOutput(for: preparing)
+        try fm.createSymbolicLink(at: changed, withDestinationURL: personal)
+        preparing.completion(.success(()))
+    }
+    precondition(try! Data(contentsOf: personal) == original)
+    try fm.removeItem(at: blocked)
+    try fm.removeItem(at: changed)
+    print("PASS unsafe model destination reports failure before transfer and at commit; personal file preserved")
     try installLegacy(old)
     let other = ModelDownloader.model(id: "gigaam-v4-e2e-rnnt")!
     try installLegacy(other)
@@ -98,17 +157,27 @@ if ModelDownloader.PreparedStream.onnx.supported {
     precondition(downloader.cancel(family) && !downloader.cancel(family))
     precondition(!fm.fileExists(atPath: cancelled.directory.path))
     let retry = start()
+    try stageChild(models, "while-active")
+    precondition(fm.fileExists(atPath: retry.directory.path))
     cancelled.completion(.success(()))
     precondition(visibleRow().installed?.id == old.id && visibleRow().needsUpdate)
     let oldRoot = models.appendingPathComponent(old.filename)
     let note = oldRoot.appendingPathComponent("my-notes.wav")
     let noteBytes = Data([0x52, 0x49, 0x46, 0x46])
     try noteBytes.write(to: note)
+    let brokenRoot = models.appendingPathComponent(visibleRow().target.filename)
+    let nested = brokenRoot.appendingPathComponent("encoder.mlpackage/Data/com.apple.CoreML/personal/clip.wav")
+    let top = brokenRoot.appendingPathComponent("notes.txt")
+    try fm.createDirectory(at: nested.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try noteBytes.write(to: nested)
+    try noteBytes.write(to: top)
+    try Data([0]).write(to: brokenRoot.appendingPathComponent("frontend.onnx"))
     let expectedSize = try makeOutput(for: retry)
     retry.completion(.success(()))
     wait { completions.last == true }
     let updated = visibleRow()
     precondition(updated.installed?.id == updated.target.id && updated.target.isGigaAMStream && !updated.needsUpdate)
+    precondition(try! Data(contentsOf: nested) == noteBytes && Data(contentsOf: top) == noteBytes)
     precondition(updated.sizeBytes == expectedSize && other.installedURL(in: models) != nil)
     let keptNote = try Data(contentsOf: note)
     let oldContents = try fm.contentsOfDirectory(atPath: oldRoot.path)
@@ -160,7 +229,8 @@ if ModelDownloader.PreparedStream.onnx.supported {
     precondition(fm.fileExists(atPath: personalFile.path))
     let deletedRootContents = try fm.contentsOfDirectory(atPath: currentRoot.path)
     let keptAfterDeletion = try Data(contentsOf: attachedNote)
-    precondition(deletedRootContents == [attachedNote.lastPathComponent] && keptAfterDeletion == noteBytes)
+    precondition(Set(deletedRootContents) == ["encoder.mlpackage", top.lastPathComponent, attachedNote.lastPathComponent])
+    precondition(keptAfterDeletion == noteBytes && (try! Data(contentsOf: nested)) == noteBytes)
     for suffix in ["", "-coreml", "-stream-640ms", "-stream-640ms-coreml"] {
         let formerID = old.id + suffix
         precondition(ModelDownloader.runtimeModel(for: formerID, in: models) == nil)

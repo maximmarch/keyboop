@@ -1,6 +1,7 @@
 import Foundation
 import ApplicationServices
 import AppKit
+import AVFoundation
 import IOKit.hid
 
 enum Permissions {
@@ -89,6 +90,17 @@ enum Permissions {
 
     static func openInputMonitoringSettings() {
         open("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
+    }
+
+    static func requestMicrophoneOrOpenSettings(refresh: @escaping () -> Void) {
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined else {
+            openMicrophoneSettings()
+            return
+        }
+        Task { @MainActor in
+            _ = await AudioRecorder.requestAccess()
+            refresh()
+        }
     }
 
     static func openMicrophoneSettings() {

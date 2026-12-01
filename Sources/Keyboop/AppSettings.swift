@@ -586,11 +586,16 @@ final class AppSettings {
         }
         set { d.set(newValue, forKey: "voiceHistoryMinutes") }
     }
+    var modelDownloadSelection = ModelDownloadSelection()
+
     /// Идентификатор выбранной модели в каталоге. Старые настройки могут указывать точный пакет CPU или GPU.
     var voiceModel: String {
         // Older preferences pin an exact installed package until the user updates or reselects it.
         get { d.string(forKey: "voiceModel") ?? ModelDownloader.defaultModelId }
-        set { d.set(ModelDownloader.canonicalModelID(for: newValue), forKey: "voiceModel") }
+        set {
+            modelDownloadSelection.didSelectModel()
+            d.set(ModelDownloader.canonicalModelID(for: newValue), forKey: "voiceModel")
+        }
     }
     /// UID выбранного микрофона ("" = системный по умолчанию).
     var voiceMicUID: String { get { d.string(forKey: "voiceMicUID") ?? "" } set { d.set(newValue, forKey: "voiceMicUID") } }

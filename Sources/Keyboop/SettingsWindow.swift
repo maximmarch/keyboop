@@ -776,6 +776,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         }
     }
     func windowWillClose(_ notification: Notification) {
+        detail.dismissModelDownloadPresentation()
         detail.saveAll()
         // Высоту подробных сохраняем и здесь: `windowDidEndLiveResize` не приходит, если размер
         // меняли не мышью (зум, Системные события, менеджер окон), а привычка человека к своей
@@ -2597,7 +2598,7 @@ final class DetailVC: NSViewController {
         let copyBtn = NSButton(title: L10n.t("snip.copyFrom"), target: self, action: #selector(copyFromAutoreplace))
         copyBtn.bezelStyle = .rounded
         let copyHint = hint(L10n.t("snip.copyFromHint"))
-        let showInvite = TextSnippetStore.shared.isEmpty && !SnippetStore.shared.pairs().filter { !$0.0.isEmpty }.isEmpty
+        let showInvite = TextSnippetStore.shared.isEmpty && !TextSnippetStore.copyablePairs(SnippetStore.shared.allSnippets()).isEmpty
         copyBtn.isHidden = !showInvite
         copyHint.isHidden = !showInvite
 
@@ -4166,7 +4167,14 @@ final class DetailVC: NSViewController {
     /// nil — ещё не решали (решим по факту: активна/скачана ли «спрятанная» модель).
     private var voiceOthersExpanded: Bool?
     private var downloadingModelId: String?      // какая модель качается сейчас (одна за раз)
+    private var audioPreferenceRequest: UUID?
     private var downloadRequest: UUID?
+    private var modelDownloadIntent: UUID?
+
+    func dismissModelDownloadPresentation() {
+        settings.modelDownloadSelection.dismiss(modelDownloadIntent)
+        modelDownloadIntent = nil
+    }
     private var downloadProgress = 0.0
     // Сторож застревания загрузки (репорт 23.07.2026: HF-CDN из RU бывает капризным).
     private var dlLastChangeAt = Date()
@@ -4516,55 +4524,30 @@ final class DetailVC: NSViewController {
         panel.makeKeyAndOrderFront(nil)
         var monitor: Any?
         var closed = false
-        // Единая точка выхода: снять монитор и убрать панель. Зовётся из всех трёх путей.
+        let savedMode = settings.voiceHotkeyMode
+        let savedKC = settings.voiceHotkeyKeyCode
+        let savedMod = CGEventFlags(rawValue: settings.voiceHotkeyModifiers)
         func finish() {
             guard !closed else { return }
             closed = true
             if let m = monitor { NSEvent.removeMonitor(m); monitor = nil }
+            HotkeyRecording.end()
             panel.orderOut(nil)
         }
-        // Выход по времени: если человек отвлёкся или ушёл в другую программу, панель не должна
-        // пережить это молча. Пятнадцати секунд хватает на «нажми свой хоткей» с запасом.
+        HotkeyRecording.begin(stop: finish, in: panel)
         DispatchQueue.main.asyncAfter(deadline: .now() + 15) { finish() }
-        // ⚠️ .flagsChanged ТОЖЕ, а не только .keyDown. Заводской хоткей диктовки это ОДИНОЧНЫЙ
-        // модификатор (правый ⌥), а он keyDown не порождает вовсе: проверка «нажми свой хоткей»
-        // для настройки по умолчанию не могла завершиться в принципе и висела до таймаута.
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak panel] ev in
             guard panel != nil, !closed else { return ev }
-            // Esc — отмена проверки, а не «нажатый хоткей».
             if ev.type == .keyDown, ev.keyCode == 53 { finish(); return nil }
-            // Отпускание модификаторов пропускаем: интересует нажатие.
-            let fnPressed = (ev.keyCode == 63 && ev.modifierFlags.contains(.function))
-            if ev.type == .flagsChanged,
-               !fnPressed,
-               ev.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
-                return ev
-            }
-            finish()
-            // Что нажато
             let pressedKC = Int(ev.keyCode)
-            var pressedMod: CGEventFlags = []
-            if ev.modifierFlags.contains(.option)  { pressedMod.insert(.maskAlternate) }
-            if ev.modifierFlags.contains(.shift)   { pressedMod.insert(.maskShift) }
-            if ev.modifierFlags.contains(.command) { pressedMod.insert(.maskCommand) }
-            if ev.modifierFlags.contains(.control) { pressedMod.insert(.maskControl) }
-            if fnPressed { pressedMod.insert(.maskSecondaryFn) }
-            // Что сохранено
-            let savedMode = self.settings.voiceHotkeyMode
-            let savedKC   = self.settings.voiceHotkeyKeyCode
-            let savedMod  = CGEventFlags(rawValue: self.settings.voiceHotkeyModifiers)
-            let relevant: CGEventFlags = [.maskAlternate, .maskShift, .maskCommand, .maskControl, .maskSecondaryFn]
-            let match: Bool
-            switch savedMode {
-            case "key":
-                match = (ev.type == .keyDown) && (pressedKC == savedKC) && (pressedMod.intersection(relevant) == savedMod.intersection(relevant))
-            case "modkey":
-                match = (ev.type == .flagsChanged) && (pressedKC == savedKC)
-            case "combo":
-                match = (ev.type == .flagsChanged) && (pressedMod.intersection(relevant) == savedMod.intersection(relevant))
-            default:
-                match = false
-            }
+            var pressedMod = CGEventFlags(rawValue: UInt64(ev.modifierFlags.rawValue))
+                .intersection([.maskCommand, .maskControl, .maskShift, .maskAlternate])
+            if ev.keyCode == 63, ev.modifierFlags.contains(.function) { pressedMod.insert(.maskSecondaryFn) }
+            let sameKey = HotkeyGuard.sameKey(pressedKC, savedKC)
+            guard let match = VoiceHotkeyDiagnostic.match(mode: savedMode, flags: savedMod,
+                                                          isKeyDown: ev.type == .keyDown, expectedKeyPressed: sameKey,
+                                                          pressedFlags: pressedMod) else { return nil }
+            finish()
             // У .flagsChanged нет свойства charactersIgnoringModifiers — обращение к нему бросает
             // NSInternalInconsistencyException и роняет приложение в модальном цикле (Issue #30).
             let pressedLabel = ev.type == .keyDown ? (ev.charactersIgnoringModifiers?.uppercased() ?? "?") : ""
@@ -4587,7 +4570,7 @@ final class DetailVC: NSViewController {
             info     += "Сохранено: \(savedDisp)"
             if savedMode == "key" { info += "  (kc=\(savedKC), mod=0x\(String(savedMod.rawValue, radix: 16)))" }
             if !match {
-                if savedMode == "key" && pressedKC != savedKC { info += "\n\nkeyCode не совпадает: нажата кнопка kc=\(pressedKC), сохранена kc=\(savedKC)." }
+                if savedMode == "key" && !sameKey { info += "\n\nkeyCode не совпадает: нажата кнопка kc=\(pressedKC), сохранена kc=\(savedKC)." }
                 else if savedMode == "modkey" && pressedKC != savedKC { info += "\n\nНажат другой модификатор (kc=\(pressedKC), сохранён kc=\(savedKC))." }
                 else { info += "\n\nМодификатор не совпадает: нажато 0x\(String(pressedMod.rawValue, radix: 16)), сохранено 0x\(String(savedMod.rawValue, radix: 16))." }
             }
@@ -4597,10 +4580,7 @@ final class DetailVC: NSViewController {
             a.runModal()
             return nil  // не пускаем в поле
         }
-        // Если пользователь просто закрыл панель мышью — чистим монитор через 30 сек
-        DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
-            if let m = monitor { NSEvent.removeMonitor(m); monitor = nil }
-        }
+
     }
 
     /// Где показывать плашку диктовки: у курсора или вверху под чёлкой (задача 125).
@@ -5902,15 +5882,7 @@ final class DetailVC: NSViewController {
     /// Ручной доступ к микрофону: не спрашивали → системный промпт; иначе — открыть
     /// панель System Settings (отозвать/выдать вручную). После промпта — обновить заголовок.
     @objc private func requestMic() {
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
-        case .notDetermined:
-            Task { @MainActor in
-                _ = await AudioRecorder.requestAccess()
-                self.reshow()
-            }
-        default:
-            Permissions.openMicrophoneSettings()
-        }
+        Permissions.requestMicrophoneOrOpenSettings { [weak self] in self?.reshow() }
     }
     @objc private func langChanged(_ s: NSPopUpButton) {
         settings.language = [0: "auto", 1: "ru", 2: "en"][s.indexOfSelectedItem] ?? "auto"
@@ -5991,15 +5963,19 @@ final class DetailVC: NSViewController {
     /// ⚠️ ВЫКЛЮЧЕНИЕ УНОСИТ УЖЕ ЗАПИСАННОЕ. Оставить клипы лежать после того, как человек снял
     /// галочку «сохранять запись голоса», значит соврать ему тумблером: он думает, что записей больше
     /// нет, а на диске остаются часы его речи. Сами тексты истории при этом не трогаем.
-    @objc private func toggleSaveAudio(_ s: NSSwitch) {
-        settings.voiceSaveAudio = (s.state == .on)
-        guard s.state == .off else { return }
-        let result = VoiceHistory.shared.forgetAudio()
-        if result == .saved {
-            VoiceClipPlayerView.stopAll()
-        } else {
-            settings.voiceSaveAudio = true
-            s.state = .on
+    @objc private func toggleSaveAudio(_ sender: NSSwitch) {
+        let request = UUID()
+        audioPreferenceRequest = request
+        settings.voiceSaveAudio = sender.state == .on
+        guard sender.state == .off else { return }
+        VoiceClipPlayerView.stopAll()
+        VoiceHistory.shared.forgetAudio { [weak self, weak sender] result in
+            guard result != .saved else { return }
+            if let self, self.audioPreferenceRequest == request, !self.settings.voiceSaveAudio {
+                self.settings.voiceSaveAudio = true
+                sender?.state = .on
+                if self.currentSection == .voice { self.reshow() }
+            }
             VoiceHistory.reportFailure(result)
         }
     }
@@ -6161,8 +6137,13 @@ final class DetailVC: NSViewController {
 
     @objc private func downloadModelAction(_ s: NSButton) {
         guard unifiedCatalog.indices.contains(s.tag) else { return }
-        let m = unifiedCatalog[s.tag]
-        guard downloadingModelId == nil else { return }   // одна загрузка за раз
+        downloadModel(unifiedCatalog[s.tag])
+    }
+
+    private func downloadModel(_ m: UnifiedModel, retrying intent: UUID? = nil) {
+        guard downloadingModelId == nil, ModelDownloader.shared.canStartDownload(from: view.window) else { return }
+        let selection = intent ?? settings.modelDownloadSelection.begin()
+        modelDownloadIntent = selection
         let request = UUID()
         downloadRequest = request
         downloadingModelId = m.id
@@ -6205,18 +6186,26 @@ final class DetailVC: NSViewController {
             self.downloadingModelId = nil
             // The downloader can deliver a diagnostic after the completion callback.
             if ok { self.downloadRequest = nil }
-            if ok && (!updating || self.isActiveModel(m)) {
+            if ok && self.settings.modelDownloadSelection.allows(selection) && (!updating || self.isActiveModel(m)) {
                 self.activateModel(m)
             } else {
                 self.reshow()
             }
         }
         ModelDownloader.shared.download(m.id, progress: onProgress, onFailure: { [weak self] reason in
-            guard let self, self.downloadRequest == request, m.isFamily, let window = self.view.window else { return }
+            guard let self, self.downloadRequest == request, self.modelDownloadIntent == selection,
+                  let window = self.view.window, window.isVisible else { return }
             let alert = NSAlert()
             alert.messageText = L10n.t(updating ? "voice.modelUpdateFailed" : "voice.modelInstallFailed")
             alert.informativeText = reason
-            alert.beginSheetModal(for: window)
+            alert.addButton(withTitle: L10n.t("voice.retryDownload"))
+            alert.addButton(withTitle: L10n.t("act.close"))
+            alert.beginSheetModal(for: window) { [weak self] response in
+                guard response == .alertFirstButtonReturn, let self, self.downloadRequest == request,
+                      self.modelDownloadIntent == selection,
+                      let current = self.unifiedCatalog.first(where: { $0.id == m.id }) else { return }
+                self.downloadModel(current, retrying: selection)
+            }
         }, done: onDone)
     }
 
@@ -6224,6 +6213,7 @@ final class DetailVC: NSViewController {
         guard unifiedCatalog.indices.contains(sender.tag),
               unifiedCatalog[sender.tag].id == downloadingModelId else { return }
         guard ModelDownloader.shared.cancel(unifiedCatalog[sender.tag].id) else { return }
+        dismissModelDownloadPresentation()
         downloadRequest = nil
         downloadingModelId = nil
         dlStallTimer?.invalidate()

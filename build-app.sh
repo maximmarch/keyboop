@@ -194,7 +194,10 @@ python3 script/configure-updates.py
 bash script/prepare-build-deps.sh --check
 if [ "$FRESH_BUILD" != 1 ]; then
   [ -z "$(keyboop_process_pids "$EXECUTABLE" blocking)" ] || { echo "Bundle became active" >&2; exit 1; }
-  rm -rf "$APP"
+  mkdir -p "$(dirname "$APP")"
+  BUILD_STAGE="$(mktemp -d "$(dirname "$APP")/.keyboop-stage.XXXXXXXX")"
+  trap 'rm -rf "$BUILD_STAGE"' EXIT
+  APP="$BUILD_STAGE/$(basename "$APP_ABSOLUTE")"
 fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
@@ -386,7 +389,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <!-- Sparkle (автообновления). В форке апстримный appcast keyboop.com отключён по умолчанию
          и для dev, и для release-сборок; при необходимости свой URL можно передать через KEYBOOP_FEED_URL. -->
     <key>SUEnableAutomaticChecks</key>         <true/>
-    <key>SUAutomaticallyUpdate</key>           <true/>
+    <key>SUAutomaticallyUpdate</key>           <false/>
     <key>SUEnableSystemProfiling</key>         <false/>
     <key>SUVerifyUpdateBeforeExtraction</key>  <true/>
     <key>SURequireSignedFeed</key>             <true/>
@@ -505,6 +508,12 @@ fi
 if [ "${KEYBOOP_RELEASE:-}" = "1" ]; then
   # A release is distributable only if the app was signed with a Developer ID Application certificate.
   codesign --verify --strict -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$APP"
+fi
+
+if [ "$FRESH_BUILD" != 1 ]; then
+  [ -z "$(keyboop_process_pids "$EXECUTABLE" blocking)" ] || { echo "Bundle became active" >&2; exit 1; }
+  python3 script/install-dev-bundle.py --publish-build "$APP" "$APP_ABSOLUTE"
+  APP="$APP_ABSOLUTE"
 fi
 
 echo "✓ Готово: $APP"

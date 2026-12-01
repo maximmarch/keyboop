@@ -61,16 +61,33 @@ let location = FileManager.default.temporaryDirectory.appendingPathComponent("ke
 defer { try? FileManager.default.removeItem(at: location) }
 try FileManager.default.createDirectory(at: location, withIntermediateDirectories: true)
 let url = location.appendingPathComponent("history.json")
-try Data("broken JSON".utf8).write(to: url)
+
 let queue = DispatchQueue(label: "test.personal-prediction")
 let store = PersonalPredictionStore(url: url, queue: queue, saveDelay: .milliseconds(25))
+for invalid in ["broken JSON", #"{"version":2,"words":{},"contexts":{},"futureMetadata":"keep"}"#, ""] {
+    let original = Data(invalid.utf8)
+    try original.write(to: url)
+    store.setEnabled(true)
+    queue.sync {}
+    precondition(store.session == nil && store.snapshot() == nil && store.versionedLocalSnapshot() == nil)
+    store.record(heard("макет", after: []), session: 0)
+    let preserved = try Data(contentsOf: url)
+    precondition(preserved == original)
+    store.setEnabled(false)
+}
+store.reset()
+queue.sync {}
 store.setEnabled(true)
 queue.sync {}
 precondition(store.snapshot()?.nextWord(after: ["завтра", "пришлю"], at: now) == nil)
 let revision = store.session!
 let duplicate = heard("макет", after: ["завтра", "пришлю"])
+let emptyVersion = store.versionedLocalSnapshot()!.version
 store.record(duplicate, session: revision)
+let observedVersion = store.versionedLocalSnapshot()!.version
+precondition(observedVersion != emptyVersion)
 store.record(duplicate, session: revision)
+precondition(store.versionedLocalSnapshot()!.version == observedVersion)
 precondition(store.snapshot()?.nextWord(after: ["завтра", "пришлю"], at: now) == nil)
 store.record(heard("макет", after: ["завтра", "пришлю"]), session: revision)
 let saved = DispatchSemaphore(value: 0)

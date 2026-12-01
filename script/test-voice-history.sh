@@ -7,3 +7,6 @@ swiftc -module-cache-path "$temporary/modules" \
   Sources/Keyboop/{ClipboardHistoryCore,ClipboardHistoryExport,ClipboardTransfer,VoiceHistoryArchive,VoiceHistory}.swift \
   Tests/VoiceHistory/*.swift -o "$temporary/test"
 "$temporary/test"
+swiftc -module-cache-path "$temporary/modules" Sources/Keyboop/VoiceClips.swift \
+  Tests/VoiceHistory/ClipOwnership/main.swift -o "$temporary/clips"
+"$temporary/clips"

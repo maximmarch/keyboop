@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 final class AppSettings {
     static let shared = AppSettings()
@@ -34,6 +35,10 @@ enum VoiceClips {
         guard FileManager.default.fileExists(atPath: path.path) else { return true }
         do { try FileManager.default.removeItem(at: path); return true }
         catch { return false }
+    }
+    static var orphanCheck: (Set<String>) -> Set<String> = { _ in [] }
+    static func legacyOrphans(excluding referenced: Set<String>, keys: () -> [SymmetricKey]) throws -> Set<String> {
+        orphanCheck(referenced)
     }
     static func delete(_ id: String) { _ = removeUnreferenced(id) }
 }

@@ -1140,9 +1140,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             actions: [
                 .init(title: L10n.t("upd.now"), coral: false) { UpdaterController.shared.installPendingNow() },
                 .init(title: L10n.t("upd.autoShort"), coral: true) { UpdaterController.shared.enableSilentAndInstall() }
-            ],
-            // Крестик = «нет»: ничего не поставится ни сейчас, ни при выходе (отзыв #125).
-            onClose: { UpdaterController.shared.declinePending() }
+            ]
         )
     }
 

@@ -53,6 +53,25 @@ with tempfile.TemporaryDirectory() as root:
             raise AssertionError("foreign destination accepted")
         assert (dev / "marker").read_text() == "second"
         assert (release / "marker").read_text() == "release"
+    stage = root / "stage"
+    stage.mkdir()
+    artifact = fixture(stage / "candidate.app", installer.DEV_ID, "candidate")
+    fixed = root / "fixed.app"
+    installer.publish_build(artifact, fixed)
+    assert (fixed / "marker").read_text() == "candidate"
+    newer = fixture(artifact, installer.DEV_ID, "newer")
+    with mock.patch.object(installer, "rename", side_effect=OSError("swap failed")):
+        try:
+            installer.publish_build(newer, fixed)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("swap failure ignored")
+    assert (fixed / "marker").read_text() == "candidate"
+    installer.publish_build(newer, fixed)
+    assert (fixed / "marker").read_text() == "newer"
+    assert (artifact / "marker").read_text() == "candidate"
+print("PASS failed build publication preserves previous bundle")
 print("PASS isolated development install, replacement, rollback and production protection")
 PY
 

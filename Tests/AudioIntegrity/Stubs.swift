@@ -52,8 +52,9 @@ enum VoiceClips {
         AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 16_000
     ]
     static var accept = true
-    static func saveEncoded(_ raw: Data, wave: [UInt8]) -> (id: String, wave: [UInt8])? {
-        accept ? ("clip",wave) : nil
+    struct Prepared { let wave: [UInt8] }
+    static func prepareEncoded(_ raw: Data, wave: [UInt8]) -> Prepared? {
+        accept ? Prepared(wave: wave) : nil
     }
 }
 enum HistoryKind { case imported, call }
@@ -63,10 +64,10 @@ final class VoiceHistory {
     var result = VoiceHistorySaveResult.saved
     var added: [(text: String, title: String, audio: String?, callID: String?, segments: [String]?)] = []
     static func reportFailure(_ r: VoiceHistorySaveResult) {}
-    func addImported(_ text: String, fileName: String, audio: String?, wave: [UInt8]?, kind: HistoryKind = .imported,
+    func addImported(_ text: String, fileName: String, clip: VoiceClips.Prepared?, kind: HistoryKind = .imported,
                      sessionID: String? = nil, recoveredSegments: [String]? = nil, completion: @escaping (VoiceHistorySaveResult) -> Void) {
         DispatchQueue.main.async {
-            self.added.append((text,fileName,audio,sessionID,recoveredSegments))
+            self.added.append((text,fileName,clip.map { _ in "clip" },sessionID,recoveredSegments))
             completion(self.result)
         }
     }
@@ -81,5 +82,5 @@ final class AppBanner {
     func dismiss() {}
 }
 final class MenuBarController { static var shared: MenuBarController?; func setCallRecording(_ active: Bool) {} }
-enum WhisperGhosts { static func clean(_ s: String) -> String { s } }
+enum WhisperGhosts { static func clean(_ s: String, modelID: String) -> String { s } }
 final class VoiceDictionary { static let shared = VoiceDictionary(); func apply(_ s: String) -> String { s } }

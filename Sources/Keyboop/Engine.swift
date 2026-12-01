@@ -51,6 +51,24 @@ final class Engine: EventTapHandler {
     private var pendingTypographyAfterFlight = false
 
     /// Единая точка завершения полёта синтетики (все completion'ы конверсий).
+    private func resetAfterCancelledReplacement() {
+        contextResetAt = ProcessInfo.processInfo.systemUptime
+        pendingContextClear = true
+        liveFixLast = ""
+        lastTextFix = nil
+        TypographyCoordinator.shared.resetContext()
+        UndoLearner.shared.resetContext()
+    }
+
+    private func replaceTracked(suffix: String, alternate: String? = nil, with text: String, onApplied: @escaping () -> Void) {
+        TextReplacer.replaceChecked(suffix: suffix, alternate: alternate, with: text) { [weak self] applied in
+            guard let self else { return }
+            if applied { onApplied() }
+            else { self.resetAfterCancelledReplacement() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + self.muteDrain) { self.endSyntheticFlight() }
+        }
+    }
+
     private func endSyntheticFlight() {
         if inFlightRealKeys > 0 {
             kbLog("⚠️ в полёт синтетики вклинились реальные клавиши (\(inFlightRealKeys)) — буфер очищен (страховка)")
@@ -263,14 +281,6 @@ final class Engine: EventTapHandler {
         if !didSetup {
             systemDoubleSpacePeriodEnabled = Self.readSystemDoubleSpacePeriodEnabled()
             eventTap.handler = self
-            TextReplacer.onReplacementCancelled = { [weak self] in
-                self?.contextResetAt = ProcessInfo.processInfo.systemUptime
-                self?.pendingContextClear = true
-                self?.liveFixLast = ""
-                self?.lastTextFix = nil
-                TypographyCoordinator.shared.resetContext()
-                UndoLearner.shared.resetContext()
-            }
             sageTypingMode = settings.sageTypingMode
             sageReady = SageRuntime.shared.state == .ready
             NotificationCenter.default.addObserver(forName: SageRuntime.didChange, object: nil, queue: .main) { [weak self] _ in
@@ -723,15 +733,9 @@ final class Engine: EventTapHandler {
             // этого нажатия пропускаем (см. асинхронный блок ниже), иначе слово пропадёт.
             let shortcutSpace = keyCode == 49 && cmdOrCtrl
             let ws = shortcutSpace ? "" : (keyCode == 48 ? "\t" : (keyCode == 36 ? "\n" : " "))
-            // СНИППЕТ: проверяем ТЕКУЩЕЕ слово ДО boundary (currentWord = триггер, как на экране).
-            // Совпало → ГЛОТАЕМ клавишу-границу и раскрываем сами. Не пускаем пробел в приложение →
-            // не приходится потом удалять только что нажатый пробел → нет гонки «Backspace прилетел
-            // раньше, чем приложение зафиксировало пробел/триггер» (баг автозамены: триггер не
-            // удалялся + мусор в конце + «длинный пробел»). Раскладка не влияет — матч канонический,
-            // а длину триггера берём по экрану (буфер == экран).
             // Разворот сниппета — только по выбранным в настройках клавишам (пробел/Enter/Tab).
             // Все галочки сняты → автозамена выключена (snippetsDisabled), сниппеты не трогаем.
-            let snipKeyOK = !shortcutSpace && ((keyCode == 49 && settings.snippetExpandSpace)
+            let snipKeyOK = InputEventPolicy.allowsSnippetBoundary(flags) && ((keyCode == 49 && settings.snippetExpandSpace)
                          || (keyCode == 36 && settings.snippetExpandEnter)
                          || (keyCode == 48 && settings.snippetExpandTab))
             // ⚠️ ИСКЛЮЧЕНИЯ РАСПРОСТРАНЯЮТСЯ И НА СНИППЕТЫ (31.07). До этого дня раскрытие смотрело
@@ -753,8 +757,19 @@ final class Engine: EventTapHandler {
                let snippet = SnippetStore.shared.snippet(forTyped: buffer.currentWord) {
                 switch snippet.kind {
                 case .plain:
-                    expandSnippet(trigger: buffer.currentWord, expansion: snippet.body, whitespace: ws)
-                    return true   // граница проглочена — в приложение не уходит
+                    let trigger = buffer.currentWord
+                    let body = Self.sanitizeSnippet(snippet.body)
+                    let payload = Self.snippetPayload(body, boundary: ws)
+                    if let applied = TextReplacer.replaceInOwnField(suffix: trigger, with: payload) {
+                        if applied { recordSnippet(trigger: trigger, body: body, payload: payload) }
+                        else { buffer.clear(); TypographyCoordinator.shared.resetContext() }
+                        return applied
+                    }
+                    guard let swallow = stageSnippetBoundary(ws, post: post) else { break }
+                    let target = TextReplacer.Target.capture(readCaret: false)
+                    muted = true
+                    applyDeferredSnippet(trigger: trigger, body: body, whitespace: ws, target: target)
+                    return swallow
                 case .template:
                     let parsed = SnippetTemplateParser.parse(snippet.body)
                     guard parsed.isValid else {
@@ -767,16 +782,17 @@ final class Engine: EventTapHandler {
                         expandInteractiveTemplate(snippet, trigger: buffer.currentWord, whitespace: ws)
                         return true
                     } else {
+                        guard let swallow = stageSnippetBoundary(ws, post: post) else { break }
                         expandAutoTemplate(snippet, trigger: buffer.currentWord, whitespace: ws, eventTime: eventTime)
-                        return true
+                        return swallow
                     }
                 }
             }
             // Enter: чинить надо ДО того, как клавиша уйдёт в приложение — чаты отправляют по Enter
             // мгновенно, и boundary-конверсия (async ниже) опаздывала в пустое поле (репорт 11.07,
             // см. convertBeforeReturn). Пробел/Tab не отправляют — им async-путь ниже подходит.
-            if keyCode == 36, convertBeforeReturn(flags: flags) {
-                return true   // Enter проглочен — уйдёт синтетикой строго после замены
+            if keyCode == 36, convertBeforeReturn(flags: flags, post: post) {
+                return false  // Физический Enter идёт вслед за уже готовой правкой.
             }
             buffer.boundary(ws, at: eventTime)
             TypographyCoordinator.shared.appendBoundary(ws)
@@ -1556,16 +1572,14 @@ final class Engine: EventTapHandler {
                 liveFixLast = ""; buffer.clear(); return
             }
             muted = true
-            layout.selectLayout(cyrillic: true)
-            TextReplacer.replace(deleteCount: tail.count, with: convTail) { [weak self] in
-                guard let self else { return }
-                DispatchQueue.main.asyncAfter(deadline: .now() + self.muteDrain) { self.endSyntheticFlight() }
+            replaceTracked(suffix: tail, with: convTail) { [self] in
+                layout.selectLayout(cyrillic: true)
+                buffer.applyConversion(converted: prefix + convTail)
+                liveFixLast = prefix + convTail
+                onLayoutMaybeChanged?()
+                playSound()
+                kbLog("live-heal: хвост \(tail.count) симв.")   // контент не логируем (приватность)
             }
-            buffer.applyConversion(converted: prefix + convTail)
-            liveFixLast = prefix + convTail
-            onLayoutMaybeChanged?()
-            playSound()
-            kbLog("live-heal: хвост \(tail.count) симв.")   // контент не логируем (приватность)
             return
         }
         guard case .convert(let toCyr) = LayoutDetector.liveDecide(word: word) else { return }
@@ -1590,21 +1604,17 @@ final class Engine: EventTapHandler {
             return
         }
         muted = true
-        layout.selectLayout(cyrillic: toCyr)            // раскладка — раньше ретайпа
-        // Снятие muted — в completion (после async-постинга синтетики на serial-очереди), а не по
-        // фикс-таймеру: иначе размьютит до того, как backspace+ретайп отыграют → re-entrancy.
-        TextReplacer.replace(deleteCount: word.count, with: converted) { [weak self] in
-            guard let self else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + self.muteDrain) { self.endSyntheticFlight() }
+        replaceTracked(suffix: word, with: converted) { [self] in
+            layout.selectLayout(cyrillic: toCyr)
+            buffer.applyConversion(converted: converted)
+            UndoLearner.shared.noteConversion(original: word, converted: converted)   // кандидат на откат
+            settings.rescuedCount += 1                       // мид-слово тоже считаем
+            onLayoutMaybeChanged?()
+            playSound()                                     // звук конвертации (как в обычном переключении)
+            liveFixLast = converted
+            kbLog("live-fix: \(word.count)→\(converted.count) симв. \(Self.scriptClass(word))→\(Self.scriptClass(converted))")   // контент в лог не пишем (приватность)
+            noteConvRepeat(word: word, produced: converted, path: "live")
         }
-        buffer.applyConversion(converted: converted)
-        UndoLearner.shared.noteConversion(original: word, converted: converted)   // кандидат на откат
-        settings.rescuedCount += 1                       // мид-слово тоже считаем
-        onLayoutMaybeChanged?()
-        playSound()                                     // звук конвертации (как в обычном переключении)
-        liveFixLast = converted
-        kbLog("live-fix: \(word.count)→\(converted.count) симв. \(Self.scriptClass(word))→\(Self.scriptClass(converted))")   // контент в лог не пишем (приватность)
-        noteConvRepeat(word: word, produced: converted, path: "live")
     }
 
     func handleSwitchHotkey() {
@@ -1821,18 +1831,13 @@ final class Engine: EventTapHandler {
 
         muted = true
         kbLog("convert-group(хоткей): \(g.words.count) слов, \(g.deleteCount) симв.")   // без контента
-        // Синтетика — async на serial-очереди (не морозим main с активным tap'ом). Снятие muted — в
-        // completion: оно сработает РОВНО после постинга, поэтому length-scaling задержки больше не нужен
-        // (раньше масштабировали под время синхронного постинга на main, G4) — хватает дренаж-константы.
-        TextReplacer.replace(deleteCount: g.deleteCount, with: out) { [weak self] in
-            guard let self else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + self.muteDrain) { self.endSyntheticFlight() }
+        replaceTracked(suffix: g.words.map { $0.word + $0.tail }.joined(), with: out) { [self] in
+            settings.rescuedCount += convertedN            // вся группа разом — по числу починенных слов
+            buffer.clear()                                 // состояние слов изменилось — начинаем сессию заново
+            layout.selectLayout(cyrillic: lastToCyrillic)  // раскладку — по последнему сконвертированному
+            onLayoutMaybeChanged?()
+            playSound()
         }
-        settings.rescuedCount += convertedN            // вся группа разом — по числу починенных слов
-        buffer.clear()                                 // состояние слов изменилось — начинаем сессию заново
-        layout.selectLayout(cyrillic: lastToCyrillic)  // раскладку — по последнему сконвертированному
-        onLayoutMaybeChanged?()
-        playSound()
         return true
     }
 
@@ -1965,63 +1970,59 @@ final class Engine: EventTapHandler {
 
         muted = true
         kbLog("\(autoProp?.rescue == true ? "mixed-rescue" : "convert-word")\(manual ? "(хоткей)" : "(авто)"): \(item.deleteCount) симв. \(Self.scriptClass(word)) → \(toCyrillic ? "RU" : "EN")")   // без контента
-        noteConvRepeat(word: word, produced: converted, path: manual ? "хоткей" : "boundary")
-        // Снятие muted — в completion (после async-постинга), а не фикс-таймером (см. live-fix выше).
-        TextReplacer.replace(deleteCount: item.deleteCount, with: converted + replacementTail) { [weak self] in
-            guard let self else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + self.muteDrain) { self.endSyntheticFlight() }
-        }
-        let tailT0 = CACurrentMediaTime()
-        if manual {
-            buffer.applyConversion(converted: converted)
-            TypographyCoordinator.shared.replaceTail(oldSuffix: word, newSuffix: converted)
-        } else {
-            buffer.applyCompletedConversion(converted: converted)       // огрызок следующего слова не трогаем (C2)
-            if preservedDoubleSpacePeriod {
-                buffer.applyCompletedTail(completedTail)
-                kbLog("двойной пробел: системная точка сохранена при boundary-конверсии")
+        replaceTracked(suffix: item.word + item.tail, alternate: preservedDoubleSpacePeriod ? item.word + replacementTail : nil, with: converted + replacementTail) { [self] in
+            noteConvRepeat(word: word, produced: converted, path: manual ? "хоткей" : "boundary")
+            let tailT0 = CACurrentMediaTime()
+            if manual {
+                buffer.applyConversion(converted: converted)
+                TypographyCoordinator.shared.replaceTail(oldSuffix: word, newSuffix: converted)
+            } else {
+                buffer.applyCompletedConversion(converted: converted)       // огрызок следующего слова не трогаем (C2)
+                if preservedDoubleSpacePeriod {
+                    buffer.applyCompletedTail(completedTail)
+                    kbLog("двойной пробел: системная точка сохранена при boundary-конверсии")
+                }
+                TypographyCoordinator.shared.replaceTail(
+                    oldSuffix: word + item.tail,
+                    newSuffix: converted + replacementTail
+                )
             }
-            TypographyCoordinator.shared.replaceTail(
-                oldSuffix: word + item.tail,
-                newSuffix: converted + replacementTail
+            // Обучение на отмене: авто-конверсия → кандидат на откат; ручной ре-флип, отменяющий нашу
+            // недавнюю авто-конверсию (U1), — засчитываем как откат.
+            if manual {
+                UndoLearner.shared.noteManualConvert(from: word, to: converted)
+                // Любая ручная конверсия → защищаем РЕЗУЛЬТАТ от немедленной повторной авто-конверсии:
+                // юзер сам выбрал раскладку слова, следующий пробел не должен флипнуть его обратно «не туда»
+                // (просьба автора 2026-06-22). Сбрасывается на смене контекста (клик/навигация).
+                UndoLearner.shared.protect(converted)
+            } else if autoProp?.rescue != true {
+                // mixed-rescue не учим на отмене (артефакт нашего же флипа, не выбор юзера) — как и раньше.
+                UndoLearner.shared.noteConversion(original: word, converted: converted)
+            }
+            let modelDone = CACurrentMediaTime()
+            settings.rescuedCount += 1                      // зверёк расколдовал ещё одно слово
+            let statsDone = CACurrentMediaTime()
+            layout.selectLayout(cyrillic: toCyrillic)
+            if manual {
+                FocusLayoutPredictor.shared.noteManualLayoutChoice(cyrillic: toCyrillic)
+            } else if autoProp?.rescue != true {
+                FocusLayoutPredictor.shared.noteConfirmedTypingLayout(cyrillic: toCyrillic)
+            }
+            let layoutDone = CACurrentMediaTime()
+            onLayoutMaybeChanged?()
+            let callbackDone = CACurrentMediaTime()
+            playSound()
+            let soundDone = CACurrentMediaTime()
+            let tailSpans = ConversionTailSpans(
+                modelMs: (modelDone - tailT0) * 1_000,
+                statsMs: (statsDone - modelDone) * 1_000,
+                layoutMs: (layoutDone - statsDone) * 1_000,
+                callbackMs: (callbackDone - layoutDone) * 1_000,
+                soundMs: (soundDone - callbackDone) * 1_000,
+                totalMs: (soundDone - tailT0) * 1_000
             )
+            if tailSpans.isSlow { kbLog(tailSpans.logLine(manual: manual)) }
         }
-        // Обучение на отмене: авто-конверсия → кандидат на откат; ручной ре-флип, отменяющий нашу
-        // недавнюю авто-конверсию (U1), — засчитываем как откат.
-        if manual {
-            UndoLearner.shared.noteManualConvert(from: word, to: converted)
-            // Любая ручная конверсия → защищаем РЕЗУЛЬТАТ от немедленной повторной авто-конверсии:
-            // юзер сам выбрал раскладку слова, следующий пробел не должен флипнуть его обратно «не туда»
-            // (просьба автора 2026-06-22). Сбрасывается на смене контекста (клик/навигация).
-            UndoLearner.shared.protect(converted)
-        } else if autoProp?.rescue != true {
-            // mixed-rescue не учим на отмене (артефакт нашего же флипа, не выбор юзера) — как и раньше.
-            UndoLearner.shared.noteConversion(original: word, converted: converted)
-        }
-        let modelDone = CACurrentMediaTime()
-        settings.rescuedCount += 1                      // зверёк расколдовал ещё одно слово
-        let statsDone = CACurrentMediaTime()
-        layout.selectLayout(cyrillic: toCyrillic)
-        if manual {
-            FocusLayoutPredictor.shared.noteManualLayoutChoice(cyrillic: toCyrillic)
-        } else if autoProp?.rescue != true {
-            FocusLayoutPredictor.shared.noteConfirmedTypingLayout(cyrillic: toCyrillic)
-        }
-        let layoutDone = CACurrentMediaTime()
-        onLayoutMaybeChanged?()
-        let callbackDone = CACurrentMediaTime()
-        playSound()
-        let soundDone = CACurrentMediaTime()
-        let tailSpans = ConversionTailSpans(
-            modelMs: (modelDone - tailT0) * 1_000,
-            statsMs: (statsDone - modelDone) * 1_000,
-            layoutMs: (layoutDone - statsDone) * 1_000,
-            callbackMs: (callbackDone - layoutDone) * 1_000,
-            soundMs: (soundDone - callbackDone) * 1_000,
-            totalMs: (soundDone - tailT0) * 1_000
-        )
-        if tailSpans.isSlow { kbLog(tailSpans.logLine(manual: manual)) }
-        // muted снимается в completion TextReplacer выше (после постинга синтетики).
     }
 
     /// Слова, которые ВЫГЛЯДЯТ как опечатка «две заглавные», но ею не являются. См. fixTwoLeadingCaps.
@@ -2083,12 +2084,10 @@ final class Engine: EventTapHandler {
         }
         muted = true
         kbLog("две заглавные: \(item.deleteCount) симв. исправлено")   // без контента (принцип №2)
-        TextReplacer.replace(deleteCount: item.deleteCount, with: fixed + item.tail) { [weak self] in
-            guard let self else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + self.muteDrain) { self.endSyntheticFlight() }
+        replaceTracked(suffix: item.word + item.tail, with: fixed + item.tail) { [self] in
+            buffer.applyCompletedConversion(converted: fixed)
+            TypographyCoordinator.shared.replaceTail(oldSuffix: word + item.tail, newSuffix: fixed + item.tail)
         }
-        buffer.applyCompletedConversion(converted: fixed)
-        TypographyCoordinator.shared.replaceTail(oldSuffix: word + item.tail, newSuffix: fixed + item.tail)
     }
 
     /// ОПЕЧАТКА В СЛОВЕ: «тедефон» → «телефон» (задача 114). Стоит ровно там же, где правка двух
@@ -2133,14 +2132,12 @@ final class Engine: EventTapHandler {
         guard fixed != word else { return false }   // уже написано правильно — молчим
         muted = true
         kbLog("caps lock: \(item.deleteCount) симв. развёрнуто")   // без контента (принцип №2)
-        UndoLearner.shared.noteConversion(original: word, converted: fixed)
-        lastTextFix = (word, fixed)                                           // чтобы хоткей мог вернуть
-        TextReplacer.replace(deleteCount: item.deleteCount, with: fixed + item.tail) { [weak self] in
-            guard let self else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + self.muteDrain) { self.endSyntheticFlight() }
+        replaceTracked(suffix: item.word + item.tail, with: fixed + item.tail) { [self] in
+            UndoLearner.shared.noteConversion(original: word, converted: fixed)
+            lastTextFix = (word, fixed)
+            buffer.applyCompletedConversion(converted: fixed)
+            TypographyCoordinator.shared.replaceTail(oldSuffix: word + item.tail, newSuffix: fixed + item.tail)
         }
-        buffer.applyCompletedConversion(converted: fixed)
-        TypographyCoordinator.shared.replaceTail(oldSuffix: word + item.tail, newSuffix: fixed + item.tail)
         return true
     }
 
@@ -2169,17 +2166,13 @@ final class Engine: EventTapHandler {
         guard item.word == fix.fixed else { lastTextFix = nil; return false }
         muted = true
         kbLog("отмена правки: \(item.deleteCount) симв. возвращено")   // без контента (принцип №2)
-        _ = UndoLearner.shared.noteManualConvert(from: fix.fixed, to: fix.original)
-        // Даже если 4-секундное окно обучения уже истекло, это всё равно явный выбор пользователя:
-        // не даём автоисправлению немедленно превратить возвращённое слово обратно.
-        UndoLearner.shared.protect(fix.original)
-        lastTextFix = nil
-        TextReplacer.replace(deleteCount: item.deleteCount, with: fix.original + item.tail) { [weak self] in
-            guard let self else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + self.muteDrain) { self.endSyntheticFlight() }
+        replaceTracked(suffix: item.word + item.tail, with: fix.original + item.tail) { [self] in
+            _ = UndoLearner.shared.noteManualConvert(from: fix.fixed, to: fix.original)
+            UndoLearner.shared.protect(fix.original)
+            lastTextFix = nil
+            buffer.applyCompletedConversion(converted: fix.original)
+            playSound()
         }
-        buffer.applyCompletedConversion(converted: fix.original)
-        playSound()
         return true
     }
 
@@ -2189,14 +2182,12 @@ final class Engine: EventTapHandler {
         guard let fixed = TypoFix.shared.suggest(word, enabledOverride: resolvedContext.effectiveTypoFix) else { return }
         muted = true
         kbLog("опечатка: \(item.deleteCount) симв. исправлено")   // без контента (принцип №2)
-        UndoLearner.shared.noteConversion(original: word, converted: fixed)   // откат научит нас навсегда
-        lastTextFix = (word, fixed)                                           // чтобы хоткей мог вернуть
-        TextReplacer.replace(deleteCount: item.deleteCount, with: fixed + item.tail) { [weak self] in
-            guard let self else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + self.muteDrain) { self.endSyntheticFlight() }
+        replaceTracked(suffix: item.word + item.tail, with: fixed + item.tail) { [self] in
+            UndoLearner.shared.noteConversion(original: word, converted: fixed)
+            lastTextFix = (word, fixed)
+            buffer.applyCompletedConversion(converted: fixed)
+            TypographyCoordinator.shared.replaceTail(oldSuffix: word + item.tail, newSuffix: fixed + item.tail)
         }
-        buffer.applyCompletedConversion(converted: fixed)
-        TypographyCoordinator.shared.replaceTail(oldSuffix: word + item.tail, newSuffix: fixed + item.tail)
     }
 
     /// ЧИСТОЕ авто-решение для слова (без побочных эффектов): текст замены + направление + признак
@@ -2332,41 +2323,28 @@ final class Engine: EventTapHandler {
     /// исправить, чем исправить правильное».
     private static let softMaxIntraWordGap: TimeInterval = 1.0
 
-    /// Общая атомарная доставка точной опечатки перед Enter. Реальный Enter уже проглочен:
-    /// сначала заменяем слово, затем тем же synth-заданием отдаём Return приложению.
-    private func applyTypoBeforeReturn(word: String, fixed: String, kind: String) -> Bool {
-        muted = true
-        kbLog("\(kind)(enter-pre): \(word.count) симв. исправлено")   // без контента
-        // После отправки отменять уже нечего. Убираем и старую пару, иначе запоздалая boundary-правка
-        // может совпасть с новым буфером и вернуть исходник в уже очищенное поле чата.
+    /// Correct the word before the physical Return reaches the application.
+    private func applyTypoBeforeReturn(word: String, fixed: String, kind: String, post: ((CGEvent) -> Void)?) -> Bool {
+        guard TextReplacer.replaceBeforeBoundary(suffix: word, with: fixed, post: post) else { return false }
+        kbLog("\(kind)(enter-pre): \(word.count) симв. исправлено")
         lastTextFix = nil
-        TextReplacer.replace(deleteCount: word.count, with: fixed, thenReturn: true) { [weak self] in
-            guard let self else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + self.muteDrain) { self.endSyntheticFlight() }
-        }
         buffer.applyConversion(converted: fixed)
         buffer.boundary("\n")
         TypographyCoordinator.shared.replaceTail(oldSuffix: word, newSuffix: fixed + "\n")
         return true
     }
 
-    /// Enter-гонка «send on Enter» (репорт Жени 11.07, скрин: «nbgf» отправлен, «типа» осталось в
-    /// строке ввода): чат отправляет сообщение по Enter МГНОВЕННО, а boundary-конверсия приходила
-    /// через 30мс в уже ПУСТОЕ поле — сообщение улетало неисправленным, и исправленное слово
-    /// печаталось в опустевшую строку. Фикс: голый Enter ГЛОТАЕМ (тап активный — прецедент
-    /// сниппетов), чиним слово, пока оно ЕЩЁ на экране, и отпускаем синтетический Return строго
-    /// ПОСЛЕ замены (thenReturn в том же synth-задании) → приложение отправляет уже починенный
-    /// текст. В редакторах то же: починка, затем перенос. Задержка Enter ≈ длина слова × 2.7мс +
-    /// 10мс — незаметно. Аварийный откат без релиза: defaults write ru.keyboop.app enterPreConvert -bool NO.
-    /// Возвращает true, если Enter проглочен (уйдёт синтетикой).
-    private func convertBeforeReturn(flags: CGEventFlags) -> Bool {
+    /// A chat can submit on Return. Post the entire correction ahead of the native Return,
+    /// or pass the native Return unchanged if the synchronous edit is unavailable.
+    private func convertBeforeReturn(flags: CGEventFlags, post: ((CGEvent) -> Void)?) -> Bool {
+        guard inlineHealthy else { return false }
         let ctx = resolvedContext
         guard Warm.isReady else { return false }   // см. Warm
         guard settings.enterPreConvert, (ctx.effectiveAutoSwitch || ctx.effectiveTypoFix),
               settings.triggerEnter, !muted, !Pause.active else { return false }
         // Только «голый» Enter: ⇧/⌘/⌥/⌃+Enter несут свою семантику (newline/alt-send) — не задерживаем,
         // а синтетический Return всё равно ушёл бы без модификаторов (postKey шлёт flags=[]).
-        guard flags.intersection([.maskShift, .maskCommand, .maskAlternate, .maskControl]).isEmpty else { return false }
+        guard InputEventPolicy.allowsSnippetBoundary(flags) else { return false }
         let word = buffer.currentWord
         guard !word.isEmpty else { return false }   // слово уже завершено пробелом → обычный путь
         // Сверка с реальностью (аудит-гэп): enter-pre работает синхронно и не проходил через
@@ -2390,11 +2368,10 @@ final class Engine: EventTapHandler {
         //
         // Обычная правка опечаток живёт на границе слова, но в чатах реальный Enter мгновенно
         // отправляет и очищает поле. Если ждать async-boundary, замена прилетит уже в пустую строку.
-        // Поэтому этот детерминированный случай глотаем и выпускаем синтетический Return строго
-        // после замены — тем же безопасным путём, что конверсия раскладки ниже. Раскладку, счётчик
+        // Поэтому этот детерминированный случай исправляем в callback перед физическим Return. Раскладку, счётчик
         // «расколдовано» и звук не трогаем: это правка текста внутри общего typoFix.
         if let fixed = TypoFix.shared.numericSuggestion(word, enabledOverride: ctx.effectiveTypoFix) {
-            return applyTypoBeforeReturn(word: word, fixed: fixed, kind: "числовая опечатка")
+            return applyTypoBeforeReturn(word: word, fixed: fixed, kind: "числовая опечатка", post: post)
         }
         let prop = ctx.effectiveAutoSwitch
             ? autoConversionProposal(word: word, soft: ctx.effectiveExceptionMode == "soft")
@@ -2403,7 +2380,7 @@ final class Engine: EventTapHandler {
         // разрешаем только O(1)-правку из курируемой таблицы: это закрывает Telegram-send, не
         // добавляя перебор словаря в самый горячий callback проекта.
         if prop == nil, let fixed = TypoFix.shared.curatedSuggestion(word, enabledOverride: ctx.effectiveTypoFix) {
-            return applyTypoBeforeReturn(word: word, fixed: fixed, kind: "курируемая опечатка")
+            return applyTypoBeforeReturn(word: word, fixed: fixed, kind: "курируемая опечатка", post: post)
         }
         guard let prop else { return false }
         // AX-предохранителя здесь НЕТ намеренно (финал аудита 24.07, R1): enter-pre работает
@@ -2415,15 +2392,11 @@ final class Engine: EventTapHandler {
         guard antiResonance.allow(word: word, produced: prop.text) else {
             liveFixLast = ""; buffer.clear(); TypographyCoordinator.shared.resetContext(); return false   // резонанс — разрываем цикл, Enter пропускаем
         }
-        muted = true
-        kbLog("\(prop.rescue ? "mixed-rescue" : "convert-word")(enter-pre): \(word.count) симв. → \(prop.toCyrillic ? "RU" : "EN")")   // без контента
+        guard TextReplacer.replaceBeforeBoundary(suffix: word, with: prop.text, post: post) else { return false }
+        kbLog("\(prop.rescue ? "mixed-rescue" : "convert-word")(enter-pre): \(word.count) симв. → \(prop.toCyrillic ? "RU" : "EN")")
         noteConvRepeat(word: word, produced: prop.text, path: "enter")
-        TextReplacer.replace(deleteCount: word.count, with: prop.text, thenReturn: true) { [weak self] in
-            guard let self else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + self.muteDrain) { self.endSyntheticFlight() }
-        }
         buffer.applyConversion(converted: prop.text)   // экран после замены = converted
-        buffer.boundary("\n")                          // граница в модели: Enter уйдёт нашей синтетикой
+        buffer.boundary("\n")                          // физический Enter уйдёт сразу за исправлением
         TypographyCoordinator.shared.replaceTail(oldSuffix: word, newSuffix: prop.text + "\n")
         if !prop.rescue { UndoLearner.shared.noteConversion(original: word, converted: prop.text) }
 
@@ -2606,34 +2579,39 @@ final class Engine: EventTapHandler {
         return ExceptionStore.shared.appMode(bid)
     }
 
-    /// Автозамена сниппета с ПРОГЛОЧЕННОЙ границей. Клавишу-границу (пробел/таб/Enter) мы уже
-    /// проглотили в handleKeyDown → в приложение она не ушла. Здесь: удаляем ТОЛЬКО триггер (он на
-    /// экране давно, зафиксирован) и печатаем раскрытие + разделитель (разделитель — наш Unicode,
-    /// а не удаление свежего пробела). Этим убираем гонку, из-за которой триггер не удалялся / в конце
-    /// появлялся мусор / «длинный пробел». `firstKeySettle` крупнее обычного — страховка, что последний
-    /// символ триггера успел закоммититься в поле (раньше эту паузу «съедал» ещё-несохранённый пробел).
-    private func expandSnippet(trigger: String, expansion: String, whitespace ws: String) {
-        muted = true
-        let body = Self.sanitizeSnippet(expansion)
-        // Не плодим «длинный»/двойной пробел: если раскрытие уже кончается таким же пробелом/табом,
-        // что и проглоченный разделитель — не дублируем разделитель.
-        let glue: String
-        if let last = body.last, last == " " || last == "\t", String(last) == ws { glue = "" } else { glue = ws }
-        TextReplacer.replace(deleteCount: trigger.count, with: body + glue, firstKeySettleMicros: 45_000) { [weak self] in
+    /// Let Space reach the editor. An expansion uses Tab/Return as literal text so they
+    /// cannot navigate or submit the trigger. Emit this separator before any later physical key.
+    private func stageSnippetBoundary(_ ws: String, post: ((CGEvent) -> Void)?) -> Bool? {
+        if ws == " " { return false }
+        guard let post, TextReplacer.replaceInline(deleteCount: 0, with: ws, post: post) else { return nil }
+        return true
+    }
+
+    private static func snippetPayload(_ body: String, boundary: String) -> String {
+        if (boundary == " " || boundary == "\t"), body.hasSuffix(boundary) { return body }
+        return body + boundary
+    }
+
+    private func applyDeferredSnippet(trigger: String, body: String, whitespace: String, target: TextReplacer.Target) {
+        let payload = Self.snippetPayload(body, boundary: whitespace)
+        TextReplacer.replaceChecked(suffix: trigger + whitespace, with: payload, target: target, settle: 45_000) { [weak self] applied in
             guard let self else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + self.muteDrain) { self.endSyntheticFlight() }
+            if applied {
+                self.recordSnippet(trigger: trigger, body: body, payload: payload)
+            } else {
+                self.resetAfterCancelledReplacement()
+            }
+            self.endSyntheticFlight()
         }
-        buffer.commitSnippet(expansion: expansion, whitespace: ws)   // буфер: триггер→раскрытие, затем граница
-        buffer.invalidateGroupHistory()   // сниппет изменил длину экрана не 1:1 → группа недействительна (G1)
-        TypographyCoordinator.shared.replaceTail(oldSuffix: trigger, newSuffix: body + glue)
-        // ⚠️ ЗВУК И ЛОГ — С КОЛБЭКА ДОЛОЙ (01.08). `playSound()` создаёт NSSound, и первый вызов
-        // ЧИТАЕТ ФАЙЛ С ДИСКА (/System/Library/Sounds или наш ресурс) прямо внутри окна, которое
-        // WindowServer нам отмеряет. От звука и строки лога не зависит ни одно следующее событие,
-        // поэтому им тут делать нечего. Ровно так же уже поступают tryInlineLiveFix и
-        // convertBeforeReturn. Уходят одним блоком, поэтому порядок между ними сохраняется.
+    }
+
+    private func recordSnippet(trigger: String, body: String, payload: String) {
+        buffer.commitSnippet(expansion: body, whitespace: String(payload.dropFirst(body.count)))
+        buffer.invalidateGroupHistory()
+        TypographyCoordinator.shared.replaceTail(oldSuffix: trigger, newSuffix: payload)
         DispatchQueue.main.async { [weak self] in
             self?.playSound()
-            kbLog("snippet: \(trigger.count)→\(body.count) симв., граница проглочена")  // контент не логируем
+            kbLog("snippet: \(trigger.count)→\(body.count) симв.")
         }
     }
 
@@ -2642,6 +2620,7 @@ final class Engine: EventTapHandler {
     private func expandAutoTemplate(_ snippet: SnippetV2, trigger: String, whitespace ws: String, eventTime: TimeInterval) {
         muted = true
         mutedAt = eventTime
+        let target = TextReplacer.Target.capture(readCaret: false)
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let clipReader: (() -> String?)? = snippet.allowClipboard ? {
@@ -2669,33 +2648,12 @@ final class Engine: EventTapHandler {
                         autoDismiss: 4.0
                     )
                 }
-                if ws == " " {
-                    TextReplacer.insert(" ") { [weak self] in
-                        guard let self else { return }
-                        self.buffer.boundary(" ")
-                        TypographyCoordinator.shared.appendBoundary(" ")
-                        self.endSyntheticFlight()
-                    }
-                } else {
-                    self.buffer.clear()
-                    TypographyCoordinator.shared.resetContext()
-                    self.endSyntheticFlight()
-                }
+                self.buffer.clear()
+                TypographyCoordinator.shared.resetContext()
+                self.endSyntheticFlight()
                 return
             }
-
-            let body = result.text
-            let glue: String
-            if let last = body.last, last == " " || last == "\t", String(last) == ws { glue = "" } else { glue = ws }
-            TextReplacer.replace(deleteCount: trigger.count, with: body + glue, firstKeySettleMicros: 45_000) { [weak self] in
-                guard let self else { return }
-                DispatchQueue.main.asyncAfter(deadline: .now() + self.muteDrain) { self.endSyntheticFlight() }
-            }
-            self.buffer.commitSnippet(expansion: body, whitespace: glue)
-            TypographyCoordinator.shared.replaceTail(oldSuffix: trigger, newSuffix: body + glue)
-            self.buffer.invalidateGroupHistory()
-            self.playSound()
-            kbLog("snippet-tpl: \(trigger.count)→\(body.count) симв., граница проглочена")
+            self.applyDeferredSnippet(trigger: trigger, body: result.text, whitespace: ws, target: target)
         }
     }
 

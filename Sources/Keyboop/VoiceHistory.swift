@@ -15,11 +15,17 @@ final class VoiceHistory {
     private let writeKey: () -> SymmetricKey?
     private let now: () -> Date
     private var archive = VoiceHistoryArchive()
-    private lazy var didLoad: Void = {
-        if let key = archive.load(from: fileURL, keys: readKeys) {
+    private var loaded = false
+
+    private func ensureLoaded() {
+        guard !loaded || archive.unavailable else { return }
+        var fresh = VoiceHistoryArchive()
+        if let key = fresh.load(from: fileURL, keys: readKeys) {
             Self.keyLock.withLock { Self.cachedKey = key }
         }
-    }()
+        archive = fresh
+        loaded = true
+    }
 
     typealias Entry = HistoryEntry
 
@@ -38,13 +44,13 @@ final class VoiceHistory {
     func resumePendingCleanup() {
         queue.async { [self] in
             guard FileManager.default.fileExists(atPath: VoiceHistoryArchive.cleanupURL(for: fileURL).path) else { return }
-            _ = didLoad
+            ensureLoaded()
             _ = commit(archive.entries)
         }
     }
 
     var archiveUnavailable: Bool {
-        queue.sync { _ = didLoad; return archive.unavailable }
+        queue.sync { ensureLoaded(); return archive.unavailable }
     }
 
     struct DictationAudio {
@@ -68,17 +74,26 @@ final class VoiceHistory {
         }
     }
 
-    func addImported(_ text: String, fileName: String, audio: String?, wave: [UInt8]?,
+    func addImported(_ text: String, fileName: String, clip: VoiceClips.Prepared?,
                      kind: HistoryKind = .imported, sessionID: String? = nil, recoveredSegments: [String]? = nil,
                      completion: @escaping (VoiceHistorySaveResult) -> Void) {
-        enqueue(Entry(date: Date(), text: text, audio: audio, wave: wave, kind: kind, app: fileName,
-                      sessionID: sessionID, recoveredSegments: recoveredSegments),
-                completion: completion)
+        enqueue(Entry(date: Date(), text: text, audio: clip.map { _ in UUID().uuidString }, wave: clip?.wave,
+                      kind: kind, app: fileName, sessionID: sessionID, recoveredSegments: recoveredSegments),
+                clip: clip, completion: completion)
     }
 
-    private func enqueue(_ entry: Entry, recording: DictationAudio? = nil, completion: @escaping (VoiceHistorySaveResult) -> Void) {
+    private func enqueue(_ entry: Entry, recording: DictationAudio? = nil, clip: VoiceClips.Prepared? = nil,
+                         completion: @escaping (VoiceHistorySaveResult) -> Void) {
         queue.async { [self] in
-            _ = didLoad
+            ensureLoaded()
+            // A replay may keep an older attachment. Only materialize this one
+            // if its own UUID survives merging, retention and current preferences.
+            func publish(_ entries: [Entry]) -> VoiceHistorySaveResult {
+                if let clip, let id = entry.audio, entries.contains(where: { $0.audio == id }) {
+                    return commit(entries, newClip: (id, { try VoiceClips.write(clip, id: id) }))
+                }
+                return commit(entries)
+            }
             let result: VoiceHistorySaveResult
             if let replay = HistoryPolicy.replayCall(entry, in: archive.entries,
                                                      allowAudio: settings.voiceHistoryEnabled && settings.voiceSaveAudio,
@@ -88,7 +103,7 @@ final class VoiceHistory {
                         entry.callCoverage.map({ !Set($0).isSubset(of: Set(retained)) }) ?? true {
                     result = .partialCallRetained
                 }
-                else { result = commit(replay) }
+                else { result = publish(replay) }
             } else if settings.voiceHistoryEnabled {
                 var proposed = archive.entries
                 var entry = entry
@@ -96,17 +111,11 @@ final class VoiceHistory {
                 // A verified silent full call needs no empty card. A prior partial card was
                 // reconciled above. Commit still verifies the on-disk snapshot before cleanup.
                 if entry.kind != .call || !entry.text.isEmpty || entry.audio != nil { proposed.append(entry) }
-                result = commit(HistoryPolicy.capped(retained(proposed)).kept)
+                result = publish(HistoryPolicy.capped(retained(proposed)).kept)
             } else {
                 result = .disabled
             }
 
-            // The producer owns a newly staged clip. Never delete it if the archive is unknown
-            // or if any committed entry still references it.
-            if let clip = entry.audio, !archive.unavailable,
-               !archive.entries.contains(where: { $0.audio == clip }) {
-                VoiceClips.delete(clip)
-            }
             DispatchQueue.main.async { completion(result) }
             if result == .saved, let recording, let id = entry.sessionID {
                 attachAudio(recording, to: id)
@@ -145,9 +154,12 @@ final class VoiceHistory {
         return entries.filter { !HistoryPolicy.isExpired($0, before: cutoff) }
     }
 
-    private func commit(_ proposed: [Entry], newClip: (id: String, write: () throws -> Void)? = nil) -> VoiceHistorySaveResult {
+    private func commit(_ proposed: [Entry], newClip: (id: String, write: () throws -> Void)? = nil,
+                        discoverLegacyAudio: Bool = false) -> VoiceHistorySaveResult {
         let changed = proposed != archive.entries
-        let result = archive.commit(proposed, to: fileURL, key: writeKey, newClip: newClip, write: { data, url in
+        let result = archive.commit(proposed, to: fileURL, key: writeKey, newClip: newClip,
+                                    legacyOrphans: discoverLegacyAudio ? { try VoiceClips.legacyOrphans(excluding: $0, keys: self.readKeys) } : nil,
+                                    write: { data, url in
             try data.write(to: url, options: .atomic)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }, deleteClip: VoiceClips.removeUnreferenced)
@@ -155,36 +167,37 @@ final class VoiceHistory {
         return result
     }
 
-    func forgetAudio() -> VoiceHistorySaveResult {
-        queue.sync {
-            _ = didLoad
-            return commit(archive.entries.map {
+    func forgetAudio(completion: @escaping (VoiceHistorySaveResult) -> Void) {
+        queue.async { [self] in
+            ensureLoaded()
+            let result = commit(archive.entries.map {
                 guard !$0.isClipboard else { return $0 }
                 var entry = $0
                 entry.audio = nil
                 entry.wave = nil
                 return entry
-            })
+            }, discoverLegacyAudio: true)
+            DispatchQueue.main.async { completion(result) }
         }
     }
 
     func countOlder(thanMinutes mins: Int) -> Int {
         queue.sync {
-            _ = didLoad
+            ensureLoaded()
             return archive.entries.count - retained(archive.entries, minutes: mins).count
         }
     }
 
     func applyRetention(minutes: Int) -> VoiceHistorySaveResult {
         queue.sync {
-            _ = didLoad
+            ensureLoaded()
             return commit(retained(archive.entries, minutes: minutes))
         }
     }
 
     func all() -> [Entry] {
         queue.sync {
-            _ = didLoad
+            ensureLoaded()
             let visible = retained(archive.entries)
             if visible != archive.entries { _ = commit(visible) }
             return archive.unavailable ? [] : HistoryPolicy.visibleVoiceEntries(visible)
@@ -193,40 +206,40 @@ final class VoiceHistory {
 
     func lastVisible() -> Entry? {
         queue.sync {
-            _ = didLoad
+            ensureLoaded()
             guard settings.voiceHistoryEnabled, !archive.unavailable else { return nil }
             return HistoryPolicy.lastDictation(retained(archive.entries))
         }
     }
 
     var hasAnyDictation: Bool {
-        queue.sync { _ = didLoad; return HistoryPolicy.lastDictation(archive.entries) != nil }
+        queue.sync { ensureLoaded(); return HistoryPolicy.lastDictation(archive.entries) != nil }
     }
 
     func remove(date: Date, text: String) -> VoiceHistorySaveResult {
         queue.sync {
-            _ = didLoad
+            ensureLoaded()
             return commit(archive.entries.filter { $0.isClipboard || $0.date != date || $0.text != text })
         }
     }
 
     func resetAfterForgottenPassword() -> VoiceHistorySaveResult {
         queue.sync {
-            _ = didLoad
+            ensureLoaded()
             return commit([])
         }
     }
 
     func snapshotForClear() -> [Entry]? {
         queue.sync {
-            _ = didLoad
+            ensureLoaded()
             return archive.unavailable ? nil : HistoryPolicy.visibleVoiceEntries(archive.entries)
         }
     }
 
     func clearConfirmed(_ snapshot: [Entry]) -> VoiceHistorySaveResult {
         queue.sync {
-            _ = didLoad
+            ensureLoaded()
             guard let kept = HistoryPolicy.clearingVoice(in: archive.entries, confirmed: snapshot) else { return .changed }
             return commit(kept)
         }

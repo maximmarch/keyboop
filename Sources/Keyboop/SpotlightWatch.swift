@@ -68,6 +68,12 @@ enum SpotlightWatch {
         ("com.apple.campo", 400, true),
     ]
 
+    /// Called from the synthesis queue before discarding a selected autocomplete tail.
+    static func ownsSelection(in pid: pid_t) -> Bool {
+        guard isOpen, let id = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier else { return false }
+        return hosts.contains { $0.id == id }
+    }
+
     /// Интервал опроса. 250 мс подобраны так: первая буква в Spotlight конверсию не вызывает (для
     /// неё нужно слово), значит к моменту, когда мы впервые захотим тронуть текст, проба уже прошла.
     private static let interval: CFTimeInterval = 0.25

@@ -145,16 +145,12 @@ enum VoiceClips {
 
     /// Сохранить уже закодированный .m4a (импорт файла, задача 229). Байты шифруются так же, как у
     /// диктовки; огибающая приходит снаружи, потому что сэмплов целиком у импорта нет никогда.
-    static func saveEncoded(_ raw: Data, wave: [UInt8]) -> (id: String, wave: [UInt8])? {
+    static func prepareEncoded(_ raw: Data, wave: [UInt8]) -> Prepared? {
         guard AppSettings.shared.voiceSaveAudio, !raw.isEmpty, let key = VoiceHistory.storageKey else { return nil }
         do {
             let sealed = try AES.GCM.seal(raw, using: key)
             guard let combined = sealed.combined else { return nil }
-            let id = UUID().uuidString
-            try combined.write(to: url(id), options: [.atomic])
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url(id).path)
-            kbLog("аудио импорта: сохранено \(combined.count / 1024) КБ")
-            return (id, wave)
+            return Prepared(ciphertext: combined, wave: wave)
         } catch {
             kbLog("аудио импорта: не зашифровать (\(error))")
             return nil
@@ -206,6 +202,31 @@ enum VoiceClips {
     }
 
     static func exists(_ id: String) -> Bool { FileManager.default.fileExists(atPath: url(id).path) }
+
+    /// Importers in older builds could publish a clip before the archive knew its ID.
+    /// Only an explicit audio purge scans for these, under the history write lock.
+    static func legacyOrphans(in directory: URL = dir, excluding referenced: Set<String>, keys: () -> [SymmetricKey]) throws -> Set<String> {
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        let candidates = files.filter { url in
+            let id = url.deletingPathExtension().lastPathComponent
+            return url.pathExtension == "enc" && UUID(uuidString: id) != nil && !referenced.contains(id)
+        }
+        guard !candidates.isEmpty else { return [] }
+        let existing = keys()
+        guard !existing.isEmpty else { throw CocoaError(.fileReadNoPermission) }
+        var ids = Set<String>()
+        for url in candidates {
+            let info = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard info.isRegularFile == true, info.isSymbolicLink != true else { continue }
+            let owned = try autoreleasepool {
+                let blob = try Data(contentsOf: url, options: .mappedIfSafe)
+                guard let box = try? AES.GCM.SealedBox(combined: blob) else { return false }
+                return existing.contains { (try? AES.GCM.open(box, using: $0)) != nil }
+            }
+            if owned { ids.insert(url.deletingPathExtension().lastPathComponent) }
+        }
+        return ids
+    }
 
     static func delete(_ id: String) { _ = removeUnreferenced(id) }
 

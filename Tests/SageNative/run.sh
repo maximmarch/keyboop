@@ -17,7 +17,10 @@ if [ -n "$models" ]; then
     corrected="$(printf '50357 1358 2012 283 306 4897 428 481 4452\n' |
         "$helper" "$models/encoder_model.onnx" "$models/decoder_model.onnx")"
     [ "$corrected" = "1358 3027 4897 16 428 481 4452 18 2" ]
-    echo "SAGE native inference corrected spelling and punctuation"
+    streamed="$(printf '%s\n' '50357 1358 2012 283 306 4897 428 481 4452' '50357 1358 2012 283 306 4897 428 481 4452' |
+        "$helper" "$models/encoder_model.onnx" "$models/decoder_model.onnx" --stream)"
+    [[ "$streamed" == "$corrected"$'\n'"$corrected" ]]
+    echo "SAGE native inference corrected individual and streamed requests"
 fi
 
 echo "SAGE native token protocol passed"

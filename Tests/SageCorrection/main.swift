@@ -153,3 +153,10 @@ for (original, corrected) in [
     precondition(SageCorrectionText.typingEdit(from: original, to: corrected) != nil, original)
     precondition(SageCorrectionText.validatedDictation(corrected, for: original) == corrected, original)
 }
+
+precondition(SageCorrectionText.preservesDictationFacts("я открыл Keyboop", "Я открыл Keyboop."))
+precondition(!SageCorrectionText.preservesDictationFacts("звонок в 15:30", "Звонок в 15:00."))
+precondition(!SageCorrectionText.preservesDictationFacts("do not send", "Do send."))
+precondition(!SageCorrectionText.preservesDictationFacts("don’t send", "Do send."))
+precondition(SageCorrectionText.preservesDictationFacts("don't send", "Don’t send."))
+precondition(!SageCorrectionText.preservesDictationFacts("поменяй file_ID", "Поменяй другой файл."))

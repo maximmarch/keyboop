@@ -124,7 +124,24 @@ def install(source, directory):
     return destination
 
 
-if __name__ == "__main__":
+def publish_build(staged, destination):
+    # Build and sign in a private sibling directory; swap only complete bundles.
+    if destination.is_symlink() or staged.parent.parent != destination.parent:
+        raise ValueError("Invalid build destination")
+    if destination.exists():
+        with (destination / "Contents/Info.plist").open("rb") as file:
+            if plistlib.load(file).get("CFBundleIdentifier") not in (DEV_ID, "ru.keyboop.app"):
+                raise ValueError(f"В каталоге находится другое приложение: {destination}")
+        rename(staged, destination, RENAME_SWAP)
+    else:
+        rename(staged, destination, RENAME_EXCL)
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--publish-build"]:
+    if len(sys.argv) != 4:
+        sys.exit("Usage: --publish-build STAGED DESTINATION")
+    publish_build(Path(sys.argv[2]), Path(sys.argv[3]))
+elif __name__ == "__main__":
     if len(sys.argv) != 2:
         sys.exit("Usage: install-dev-bundle.py /path/to/Keyboop.app")
     print(f"Установлена dev-сборка: {install(Path(sys.argv[1]), Path('/Applications'))}")

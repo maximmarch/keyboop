@@ -210,6 +210,25 @@ final class MonoResampler {
         guard status != .error, let out = outBuf.floatChannelData?[0] else { return [] }
         return Array(UnsafeBufferPointer(start: out, count: Int(outBuf.frameLength)))
     }
+    /// Finish the current converter before releasing it. Its filter can retain the end of a word.
+    func finish() -> [Float] {
+        guard let converter,
+              let buffer = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: 1024) else { return [] }
+        var result: [Float] = []
+        while true {
+            buffer.frameLength = 0
+            var error: NSError?
+            let status = converter.convert(to: buffer, error: &error) { _, outStatus in
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+            guard status != .error, let samples = buffer.floatChannelData?[0] else { break }
+            result.append(contentsOf: UnsafeBufferPointer(start: samples, count: Int(buffer.frameLength)))
+            if status == .endOfStream || buffer.frameLength == 0 { break }
+        }
+        return result
+    }
+
 }
 
 // MARK: - Рекордер
@@ -241,6 +260,8 @@ final class CallRecorder {
     /// не закрылся, файл остался без заголовка, сессия осталась «recording».
     private let control = DispatchQueue(label: "ru.keyboop.call.control", qos: .userInitiated)
     private var capture: AnyObject?
+    // Main owns the reference. Each queued callback retains only its originating session.
+    private var captureSession: CallCaptureSession?
     /// Статистика системного захвата, снятая при остановке: к финалу `capture` уже nil.
     private var captureStats: (streams: Int, heard: Set<Int>)?
     private var resampler: MonoResampler?
@@ -324,43 +345,57 @@ final class CallRecorder {
         session = s; sessionDir = dir; save(s)
         let pinned = AppSettings.shared.voiceMicUID
         micUID = pinned.isEmpty ? AudioDevices.systemDefaultInputUID() : pinned
+        let owner = CallCaptureSession()
+        captureSession = owner
+        captureStats = nil
         isRecording = true; stopping = false
         MenuBarController.shared?.setCallRecording(true)
         let now = ProcessInfo.processInfo.systemUptime
         processing.sync { [self] in
             chunker = AudioChunker(); planner = SegmentPlanner(); envelope = LiveEnvelope()
             silence = SilenceWatch(startAt: now); watchdog = StreamWatchdog(startAt: now)
+            resampler = nil
+            lastSilenceLogMinute = 0
             recordedFrames = 0; replayFromDisk = false
         }
         transcribing.async { [self] in pieces.removeAll(); chunksDone = 0; recognitionFailed = false }
-        control.async { [self] in
-            if let err = openCapture() {
-                DispatchQueue.main.async { self.captureFailed(err) }
+        owner.enqueue(on: control) { [self] in
+            if let err = openCapture(owner) {
+                DispatchQueue.main.async { if owner.isActive { self.captureFailed(err) } }
                 return
             }
             DispatchQueue.main.async {
-                guard self.isRecording else { return }
+                guard owner.isActive else { return }
                 self.startWatchdog()
                 VoiceIndicator.shared.showToast(L10n.t("call.started"))
-                kbLog("звонок: запись началась, микрофон \(self.micUID == nil ? "нет" : "есть"), частота \(Int(self.resampler?.inputRate ?? 0)) Гц")
+                kbLog("звонок: запись началась, микрофон \(self.micUID == nil ? "нет" : "есть")")
             }
         }
     }
 
     /// На очереди control. nil — захват поднят. Ресемплер выставляется ДО старта IO, чтобы первые
     /// буферы не попали в конвертер с чужой частотой.
-    private func openCapture() -> Error? {
+    private func openCapture(_ owner: CallCaptureSession) -> Error? {
+        guard owner.isActive else { return nil }
         guard #available(macOS 14.2, *) else {
             return NSError(domain: "ru.keyboop.call", code: -1, userInfo: [NSLocalizedDescriptionKey: "macOS < 14.2"])
         }
-        let cap = SystemAudioCapture(queue: processing) { [weak self] mono in self?.ingest(mono) }
+        let cap = SystemAudioCapture(queue: processing) { [weak self] mono in
+            guard owner.isActive else { return }
+            self?.ingest(mono, owner: owner)
+        }
         do {
             try cap.prepare(micUID: micUID)
             let rate = cap.sampleRate
             processing.sync { [self] in
-                if resampler == nil || resampler?.inputRate != rate { resampler = MonoResampler(from: rate) }
+                if resampler?.inputRate != rate {
+                    finishResampling()
+                    resampler = MonoResampler(from: rate)
+                }
             }
+            guard owner.isActive else { cap.stop(); return nil }
             try cap.run()
+            guard owner.isActive else { cap.stop(); return nil }
         } catch { cap.stop(); return error }
         capture = cap
         return nil
@@ -383,6 +418,8 @@ final class CallRecorder {
 
     private func captureFailed(_ error: Error) {
         kbLog("звонок: захват не поднялся (\(error))")
+        captureSession?.invalidate()
+        captureSession = nil
         isRecording = false
         MenuBarController.shared?.setCallRecording(false)
         if let dir = sessionDir {
@@ -402,11 +439,13 @@ final class CallRecorder {
     func stop(_ reason: StopReason) {
         guard isRecording, !stopping else { return }
         stopping = true
+        captureSession?.invalidate()
+        captureSession = nil
         isRecording = false
         MenuBarController.shared?.setCallRecording(false)
         watchTimer?.invalidate(); watchTimer = nil
         if reason == .silence { AppBanner.shared.dismiss() }
-        kbLog("звонок: остановка (\(reason)), записано \(ImportProgressFormat.clock(Double(recordedFrames) / Double(AudioImportPolicy.sampleRate)))")
+        kbLog("звонок: остановка (\(reason))")
         control.async { [self] in
             if #available(macOS 14.2, *) { (capture as? SystemAudioCapture)?.stop() }
             if #available(macOS 14.2, *), let sys = capture as? SystemAudioCapture {
@@ -414,6 +453,7 @@ final class CallRecorder {
             }
             capture = nil
             processing.async { [self] in
+                finishResampling()
                 closeSegment()
                 for chunk in chunker.flush() { schedule(chunk) }
                 if var s = session { s.state = .stopped; s.recordedSeconds = Double(recordedFrames) / Double(AudioImportPolicy.sampleRate); session = s; save(s) }
@@ -426,6 +466,8 @@ final class CallRecorder {
     /// следующий запуск.
     func stopForTermination() {
         guard isRecording || session != nil else { return }
+        captureSession?.invalidate()
+        captureSession = nil
         isRecording = false; stopping = true
         watchTimer?.invalidate(); watchTimer = nil
         control.sync { [self] in
@@ -436,6 +478,7 @@ final class CallRecorder {
         // зависнуть из-за очереди.
         let done = DispatchGroup(); done.enter()
         processing.async { [self] in
+            finishResampling()
             closeSegment()
             if var s = session { s.state = .stopped; s.recordedSeconds = Double(recordedFrames) / Double(AudioImportPolicy.sampleRate); save(s) }
             done.leave()
@@ -446,15 +489,26 @@ final class CallRecorder {
 
     // MARK: конвейер (очередь processing)
 
-    private func ingest(_ mono: [Float]) {
+    private func finishResampling() {
+        if let resampler { acceptSamples(resampler.finish(), owner: nil) }
+        resampler = nil
+    }
+
+    private func ingest(_ mono: [Float], owner: CallCaptureSession) {
         let now = ProcessInfo.processInfo.systemUptime
         watchdog.noteBuffer(at: now)
         guard let r = resampler else { return }
-        let s16 = r.convert(mono)
+        acceptSamples(r.convert(mono), owner: owner)
+    }
+
+    private func acceptSamples(_ s16: [Float], owner: CallCaptureSession?) {
         guard !s16.isEmpty else { return }
         envelope.feed(s16)
         writeSegment(s16)
         recordedFrames += s16.count
+        for chunk in chunker.feed(s16) { schedule(chunk) }
+        guard let owner else { return }
+        let now = ProcessInfo.processInfo.systemUptime
         let rms = AudioChunker.rms(s16)
         switch silence.feed(rms: rms, at: now) {
         case .none:
@@ -469,12 +523,11 @@ final class CallRecorder {
             if silent == 0 { lastSilenceLogMinute = 0 }
         case .prompt:
             kbLog("запись: 5 минут тишины — спрашиваю, продолжать ли")
-            DispatchQueue.main.async { self.promptSilence() }
+            DispatchQueue.main.async { if owner.isActive { self.promptSilence(owner) } }
         case .stop:
             kbLog("запись: 7 минут тишины — останавливаю сам")
-            DispatchQueue.main.async { self.stop(.silence) }
+            DispatchQueue.main.async { if owner.isActive { self.stop(.silence) } }
         }
-        for chunk in chunker.feed(s16) { schedule(chunk) }
     }
 
     /// Never block the audio queue. Slower-than-real-time inference can catch up from the AAC spool.
@@ -528,7 +581,7 @@ final class CallRecorder {
             recognitionFailed = true
             kbLog("звонок: кусок \(chunksDone + 1) не расшифрован (движок молчит)"); return
         }
-        let text = VoiceDictionary.shared.apply(WhisperGhosts.clean(raw).trimmingCharacters(in: .whitespacesAndNewlines))
+        let text = VoiceDictionary.shared.apply(WhisperGhosts.clean(raw, modelID: recognition.modelID).trimmingCharacters(in: .whitespacesAndNewlines))
         pieces.append(.init(text: text, gapBefore: chunk.gapBefore))
         chunksDone += 1
         if chunksDone % 10 == 0 { kbLog("звонок: расшифровано кусков \(chunksDone)") }
@@ -551,9 +604,9 @@ final class CallRecorder {
         let wave = envelope.finish()
         let needsReplay = recognitionFailed || replayFromDisk
         let wantsAudio = AppSettings.shared.voiceSaveAudio
-        var clip: (id: String, wave: [UInt8])?
+        var clip: VoiceClips.Prepared?
         if !needsReplay, wantsAudio, let dir, let s, s.audioIncomplete != true {
-            if let data = Self.mergeSegments(in: dir, names: s.segments, minimumFrames: Int64(recordedFrames)) { clip = VoiceClips.saveEncoded(data, wave: wave) }
+            if let data = Self.mergeSegments(in: dir, names: s.segments, minimumFrames: Int64(recordedFrames)) { clip = VoiceClips.prepareEncoded(data, wave: wave) }
         }
         DispatchQueue.main.async { [self] in
             func finish(removeSession: Bool) {
@@ -563,7 +616,7 @@ final class CallRecorder {
             }
             if needsReplay, let dir, let s, s.audioIncomplete == true, !text.isEmpty {
                 let title = String(format: L10n.t("call.partialSource"), s.app)
-                VoiceHistory.shared.addImported(text, fileName: title, audio: nil, wave: nil, kind: .call,
+                VoiceHistory.shared.addImported(text, fileName: title, clip: nil, kind: .call,
                                                 sessionID: s.id, recoveredSegments: []) { result in
                     finish(removeSession: false)
                     if result != .saved { VoiceHistory.reportFailure(result) }
@@ -611,7 +664,7 @@ final class CallRecorder {
                 return
             }
             let title = s.audioIncomplete == true ? String(format: L10n.t("call.partialSource"), s.app) : s.app
-            VoiceHistory.shared.addImported(text, fileName: title, audio: clip?.id, wave: clip?.wave, kind: .call,
+            VoiceHistory.shared.addImported(text, fileName: title, clip: clip, kind: .call,
                                             sessionID: s.id, recoveredSegments: s.audioIncomplete == true ? [] : nil) { result in
                 let complete = result == .saved && s.audioIncomplete != true && (!wantsAudio || clip != nil)
                 finish(removeSession: complete)
@@ -657,20 +710,9 @@ final class CallRecorder {
         guard try FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType == .typeRegular else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        let file = try AVAudioFile(forReading: url)
-        guard file.length > 0, file.processingFormat.sampleRate == Double(AudioImportPolicy.sampleRate),
-              file.processingFormat.channelCount == 1,
-              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 32_768) else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
-        var frames: Int64 = 0
-        while file.framePosition < file.length {
-            try file.read(into: buffer)
-            guard buffer.frameLength > 0 else { throw CocoaError(.fileReadCorruptFile) }
-            try consume(buffer)
-            frames += Int64(buffer.frameLength)
-        }
-        return frames
+        let file = try CallPCMFileReader(url)
+        while let buffer = try file.nextBuffer() { try consume(buffer) }
+        return file.framesRead
     }
 
     private static func writeSegments(in dir: URL, names: [String], to output: URL, minimumFrames: Int64) throws {
@@ -702,14 +744,14 @@ final class CallRecorder {
         return available
     }
 
-    private func promptSilence() {
+    private func promptSilence(_ owner: CallCaptureSession) {
         guard isRecording else { return }
         AppBanner.shared.show(title: L10n.t("call.silenceTitle"), body: L10n.t("call.silenceBody"), actions: [
-            AppBanner.Action(title: L10n.t("call.silenceStop"), coral: true) { [weak self] in self?.stop(.silence) },
+            AppBanner.Action(title: L10n.t("call.silenceStop"), coral: true) { [weak self] in if owner.isActive { self?.stop(.silence) } },
             AppBanner.Action(title: L10n.t("call.silenceContinue"), coral: false) { [weak self] in
                 guard let self else { return }
                 let now = ProcessInfo.processInfo.systemUptime
-                self.processing.async { self.silence.snooze(at: now) }
+                self.processing.async { if owner.isActive { self.silence.snooze(at: now) } }
             },
         ], autoDismiss: 0)
     }
@@ -727,20 +769,22 @@ final class CallRecorder {
     @objc private func wokeUp() { watchTick() }
 
     private func watchTick() {
-        guard isRecording else { return }
+        guard let owner = captureSession, owner.isActive else { return }
         let now = ProcessInfo.processInfo.systemUptime
         processing.async { [self] in
+            guard owner.isActive else { return }
             switch watchdog.check(now: now) {
             case .fine: return
             case .restart(let attempt):
                 kbLog("звонок: звук не приходит, перезапуск захвата №\(attempt)")
-                control.async { [self] in
+                owner.enqueue(on: control) { [self] in
                     if #available(macOS 14.2, *) { (capture as? SystemAudioCapture)?.stop() }
                     capture = nil
-                    if let err = openCapture() { kbLog("звонок: перезапуск не удался (\(err))") }
+                    if let err = openCapture(owner) { kbLog("звонок: перезапуск не удался (\(err))") }
                 }
             case .giveUp:
                 DispatchQueue.main.async { [self] in
+                    guard owner.isActive else { return }
                     AppBanner.shared.show(title: L10n.t("call.stalledTitle"), body: L10n.t("call.stalledBody"), autoDismiss: 30)
                     stop(.stalled)
                 }

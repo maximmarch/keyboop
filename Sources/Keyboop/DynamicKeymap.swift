@@ -17,8 +17,8 @@ enum DynamicKeymap {
 
     private(set) static var enToRu: [Character: Character] = [:]
     private(set) static var ruToEn: [Character: Character] = [:]
-    private(set) static var latinPhysicalKeys: [Character: PhysicalKey] = [:]
-    private(set) static var cyrillicPhysicalKeys: [Character: PhysicalKey] = [:]
+    private static let physicalMapLock = NSLock()
+    private static var physicalMap: [Character: PhysicalKey] = [:]
     /// Физическая клавиша каждой строчной латинской буквы в ЛАТИНСКОЙ раскладке человека (той же,
     /// что в паре выше): у AZERTY «a» стоит не там, где у U.S. Нужна скрытым дублям пунктов меню
     /// (задача 255, `MenuBarController.addLayoutTwins`). Пусто, пока таблица не построена.
@@ -81,8 +81,8 @@ enum DynamicKeymap {
 
         let t = buildTables(latin: L, cyrillic: C, keyboardType: keyboardType)
         latinKeyCodes = t.latinKeyCodes
-        latinPhysicalKeys = t.latinPhysicalKeys
-        cyrillicPhysicalKeys = t.cyrillicPhysicalKeys
+        let physical = t.latinPhysicalKeys.merging(t.cyrillicPhysicalKeys) { latin, _ in latin }
+        physicalMapLock.withLock { physicalMap = physical }
         guard !t.enToRu.isEmpty else { return }
         enToRu = t.enToRu
         ruToEn = t.ruToEn
@@ -234,9 +234,9 @@ enum DynamicKeymap {
 
     /// Физическая клавиша символа в реальной Latin/Cyrillic раскладке пользователя.
     /// Используется для ввода в клиентах удалённого рабочего стола, где Unicode CGEvent теряет payload.
-    static func physicalKey(for character: Character) -> PhysicalKey? {
-        if let key = latinPhysicalKeys[character] { return key }
-        return cyrillicPhysicalKeys[character]
+    static func physicalKeys(for text: String) -> [PhysicalKey] {
+        let snapshot = physicalMapLock.withLock { physicalMap }
+        return text.compactMap { snapshot[$0] }
     }
 
     // MARK: - UCKeyTranslate

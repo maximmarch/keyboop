@@ -303,7 +303,7 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
     /// Поэтому подтверждение теперь ОТДЕЛЬНЫЙ экран, и закрывает его человек, а не таймер.
     /// Заодно честно говорим, что без контакта ответить некуда: это тот же довод, что и в подписи
     /// под полем, но здесь он приходит в момент, когда человек уже написал и ждёт ответа.
-    private func makeDoneContent() -> NSView {
+    private func makeDoneContent(missingFile: Bool) -> NSView {
         let title = NSTextField(labelWithString: L10n.t("fb.doneTitle"))
         title.font = .systemFont(ofSize: 17, weight: .semibold)
 
@@ -314,7 +314,14 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
         close.bezelStyle = .rounded
         close.keyEquivalent = "\r"
 
-        let btnRow = NSStackView(views: [NSView(), close])
+        let btnRow = NSStackView(views: [NSView()])
+        if missingFile {
+            let canAttach = attachment.map { NSSharingService(named: .composeEmail)?.canPerform(withItems: [$0.url]) == true } ?? false
+            let mail = NSButton(title: L10n.t(canAttach ? "fb.sendAttachmentMail" : "fb.showAttachment"),
+                                target: self, action: canAttach ? #selector(mailAttachment) : #selector(revealAttachment))
+            btnRow.addArrangedSubview(mail)
+        }
+        btnRow.addArrangedSubview(close)
         btnRow.orientation = .horizontal
 
         let stack = NSStackView(views: [title, doneText, btnRow])
@@ -339,11 +346,12 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
         return content
     }
 
-    private func showDone(hasContact: Bool, withFile: Bool = false) {
+    private func showDone(hasContact: Bool, withFile: Bool = false, missingFile: Bool = false) {
         guard let w = window else { return }
         doneText.stringValue = L10n.t(hasContact ? "fb.doneWithContact" : "fb.doneNoContact")
             + (withFile ? "\n\n" + L10n.t("fb.doneFile") : "")
-        let done = makeDoneContent()
+        if missingFile { doneText.stringValue += "\n\n" + L10n.t("fb.fileFail") }
+        let done = makeDoneContent(missingFile: missingFile)
         w.contentView = done
         w.setContentSize(done.fittingSize); w.clampToScreen()
         w.makeFirstResponder(nil)
@@ -570,13 +578,29 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
                 return
             }
             if attachment != nil { kbLog("feedback: сервер файл не ждёт, ушёл только текст") }
-            showDone(hasContact: sentWithContact)
+            self.attachment = attachment
+            showDone(hasContact: sentWithContact, missingFile: attachment != nil)
         } else {
             status.textColor = .systemOrange
             status.stringValue = L10n.t("fb.fail")
             mailBtn.isHidden = false
             kbLog("feedback: сеть не ответила — предложен фолбэк почтой")
         }
+    }
+
+    @objc private func revealAttachment() {
+        if let file = attachment?.url { NSWorkspace.shared.activateFileViewerSelecting([file]) }
+    }
+
+    @objc private func mailAttachment() {
+        guard let file = attachment?.url else { return }
+        guard let mail = NSSharingService(named: .composeEmail), mail.canPerform(withItems: [file]) else {
+            revealAttachment()
+            return
+        }
+        mail.recipients = ["hi@keyboop.com"]
+        mail.subject = L10n.t("fb.title")
+        mail.perform(withItems: [file])
     }
 
     @objc private func sendMail() { Permissions.openFeedbackMail() }

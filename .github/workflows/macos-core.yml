@@ -24,13 +24,14 @@ jobs:
   bundle:
     name: Build and verify arm64 app
     needs: core
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     runs-on: macos-26
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Prepare pinned arm64 dependencies
         run: bash script/prepare-build-deps.sh
+      - name: Check updater behavior with Sparkle available
+        run: ./Tests/SettingsPolicies/run.sh
       - name: Compile, link and sign the development bundle
         env:
           KEYBOOP_BUILD_APP: build/ci/Keyboop.app
