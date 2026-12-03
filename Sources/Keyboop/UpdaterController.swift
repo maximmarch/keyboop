@@ -6,6 +6,21 @@ import Sparkle
 final class UpdaterController: NSObject, SPUUpdaterDelegate {
     static let shared = UpdaterController()
 
+    private let defaults: UserDefaults
+    private let now: () -> Date
+    private let schedule: (TimeInterval, DispatchWorkItem) -> Void
+    private var availableBeta: String?
+
+    init(defaults: UserDefaults = .standard, now: @escaping () -> Date = Date.init,
+         schedule: @escaping (TimeInterval, DispatchWorkItem) -> Void = {
+             DispatchQueue.main.asyncAfter(deadline: .now() + $0, execute: $1)
+         }) {
+        self.defaults = defaults
+        self.now = now
+        self.schedule = schedule
+        super.init()
+    }
+
     private var controller: SPUStandardUpdaterController?
     private var pendingInstall: (() -> Void)?       // immediateInstallHandler от Sparkle, ждёт решения
     private(set) var pendingVersion = ""
@@ -72,66 +87,25 @@ final class UpdaterController: NSObject, SPUUpdaterDelegate {
     /// в доке: без явной активации это окно НЕ выходит вперёд, и юзеру кажется, что «ничего не произошло»
     /// (фидбэк 16.06). Поэтому активируем приложение прямо перед проверкой.
     func checkNow() {
+        kbLog("updater: нажата проверка вручную (версия \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"), канал \(AppSettings.shared.betaChannel ? "beta" : "стабильный"))")
+        if pendingInstall != nil {
+            NSApp?.activate(ignoringOtherApps: true)
+            showPendingUpdate()
+            return
+        }
         guard Self.hasFeed else {
             NSWorkspace.shared.open(URL(string: "https://github.com/maximmarch/keyboop/releases")!)
             return
         }
-        // ⚠️ ЗАПИСЬ О САМОМ НАЖАТИИ, ДО ВСЯКОЙ ЛОГИКИ (13.09.2026, отзыв #268). Человек пишет:
-        // «нажимаешь обновить, ничего не происходит; заходишь в раздел Обновления, жмёшь проверить
-        // сейчас, тоже ничего». В его диагностике за всё окно лога НЕТ НИ ОДНОЙ строки про
-        // обновление, и это значит ровно одно: мы не знаем, дошло ли нажатие до нас вообще. Разбор
-        // упирается в отсутствие следа, а не в загадку. Одна строка здесь стоит ноль и превращает
-        // «непонятно» в «видно».
-        kbLog("updater: нажата проверка вручную (версия \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"), канал \(AppSettings.shared.betaChannel ? "beta" : "стабильный"))")
         NSApp.activate(ignoringOtherApps: true)
-        // ⚠️ ЕСЛИ АПДЕЙТ УЖЕ У НАС НА РУКАХ, кнопка обязана показать ЕГО, а не уходить в Sparkle.
-        //
-        // Воспроизведено на реальной машине 09.08 (0.3.16): 0.3.17 скачана в 10:23, тихая установка
-        // отложена в 11:00 («открыто окно»), и с тех пор нажатие «Проверить сейчас» не делает
-        // РОВНО НИЧЕГО: ни окна, ни строки в логе. Причина та же, что у задачи 110: вернув `true`
-        // из `willInstallUpdateOnQuit`, мы забрали цикл себе, и `checkForUpdates` внутри Sparkle
-        // становится пустышкой. Человек при этом видит мёртвую кнопку и идёт качать с сайта.
-        //
-        // Кнопка, которая молчит, хуже кнопки, которой нет.
-        if pendingInstall != nil {
-            kbLog("updater: проверка вручную при готовом \(pendingVersion) — показываю плашку вместо пустого запроса")
-            showPendingUpdate()
-            return
-        }
         controller?.checkForUpdates(nil)
     }
 
-    /// Как долго держим у себя право установить, если человек не нажал ни одной кнопки в плашке.
-    /// По истечении — отпускаем и перезаводим цикл Sparkle, иначе плановые проверки не возобновятся
-    /// (см. большой комментарий в делегате). Десять минут: плашка живёт на экране куда меньше.
-    private let pendingTTL: TimeInterval = 600
-    private var pendingSafety: DispatchWorkItem?
-
-    /// Сколько ждём удобного момента в ТИХОМ режиме, прежде чем перестать молчать.
-    ///
-    /// ⚠️ Час, а не десять минут: тихая установка ждёт пяти минут без ввода, и у человека, который
-    /// весь день за компьютером, такой паузы может не случиться до вечера. Ронять её раньше значит
-    /// показывать плашку тем, кто явно попросил его не трогать.
+    // If no idle period occurs, surface the prepared update. The installation
+    // handler remains usable even after the banner has disappeared.
     private let silentFallbackTTL: TimeInterval = 3600
     private var silentFallback: DispatchWorkItem?
 
-    /// ⚠️ ГЛАВНАЯ ПОЧИНКА 09.08.2026: в тихом режиме апдейт мог зависнуть НАВСЕГДА.
-    ///
-    /// Возврат `true` из `willInstallUpdateOnQuit` означает «установку беру на себя», и Sparkle в
-    /// ответ паркует не только этот цикл, но и ВСЕ будущие проверки. В обычном режиме от этого
-    /// защищает `armPendingSafety()`, и рядом с ним прямо написано «без неё не возвращать true».
-    /// А тихая ветка возвращала `true` БЕЗ всякой страховки. Дальше достаточно, чтобы пяти минут
-    /// простоя не случилось (человек работает, окно открыто, идёт диктовка), и апдейт оставался
-    /// скачанным, но не поставленным, а проверки не возобновлялись уже никогда. Ровно это люди и
-    /// описывают словами «само не обновляется, скачал с сайта руками».
-    ///
-    /// Симптом воспроизведён на реальной машине 09.08: 0.3.17 скачана в 10:23, и после строки
-    /// «готов к установке (silent=true)» в логе НЕТ НИ ОДНОЙ строки про обновления. Не потому что
-    /// всё хорошо, а потому что состояние стало невидимым.
-    ///
-    /// Что делаем по истечении часа: перестаём молчать и показываем обычную плашку. Это честнее
-    /// тишины, и человек получает кнопку. Заодно взводим `armPendingSafety()`, то есть дальше
-    /// работает обычный десятиминутный предохранитель.
     private func armSilentFallback() {
         silentFallback?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -140,23 +114,7 @@ final class UpdaterController: NSObject, SPUUpdaterDelegate {
             self.showPendingUpdate()
         }
         silentFallback = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + silentFallbackTTL, execute: work)
-    }
-
-    /// Страховка от «плашку закрыли, а установку никто не позвал». Без неё возврат `true` из делегата
-    /// убивает ВСЕ будущие проверки обновлений — тот самый механизм, из-за которого люди сидят на
-    /// 0.2.69 до сих пор.
-    private func armPendingSafety() {
-        pendingSafety?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.pendingInstall != nil else { return }
-            self.pendingInstall = nil
-            kbLog("updater: плашку \(self.pendingVersion) не тронули за \(Int(self.pendingTTL / 60)) мин — "
-                  + "отпускаю установку и перезавожу расписание")
-            self.controller?.updater.resetUpdateCycle()
-        }
-        pendingSafety = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + pendingTTL, execute: work)
+        schedule(silentFallbackTTL, work)
     }
 
     private func showPendingUpdate() {
@@ -165,12 +123,10 @@ final class UpdaterController: NSObject, SPUUpdaterDelegate {
         silentFallback?.cancel()
         silentFallback = nil
         lastDeferReason = nil
-        armPendingSafety()
         onUpdateReady?(pendingVersion)
     }
 
     func installPendingNow() {
-        pendingSafety?.cancel(); pendingSafety = nil
         silentFallback?.cancel(); silentFallback = nil
         IdleMonitor.shared.stop()
         guard let block = pendingInstall else {
@@ -230,21 +186,26 @@ final class UpdaterController: NSObject, SPUUpdaterDelegate {
 
     @objc(updater:didFinishLoadingAppcast:)
     func updater(_ updater: SPUUpdater, didFinishLoading appcast: SUAppcast) {
+        rememberBeta(in: appcast.items, signed: appcast.signingValidationStatus == .succeeded,
+                     currentVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
         let top = appcast.items.first?.displayVersionString ?? "?"
         kbLog("updater: фид получен, записей \(appcast.items.count), верхняя \(top)")
     }
 
     @objc(updater:didFindValidUpdate:)
     func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
+        recordSuccessfulCheck()
         kbLog("updater: найден апдейт \(item.displayVersionString)\(item.isCriticalUpdate ? " (критический)" : "")")
     }
 
     @objc(updaterDidNotFindUpdate:error:)
     func updaterDidNotFindUpdate(_ updater: SPUUpdater, error: Error) {
+        recordSuccessfulCheck()
         let e = error as NSError
         // Sparkle кладёт сюда ПРИЧИНУ отказа. Без неё «апдейта нет» неотличимо от «мы его отбраковали».
         let why: String
-        switch e.userInfo[SPUNoUpdateFoundReasonKey] as? Int {
+        let reason = e.userInfo[SPUNoUpdateFoundReasonKey] as? Int
+        switch reason {
         case Int(SPUNoUpdateFoundReason.onLatestVersion.rawValue):          why = "у нас уже свежая"
         case Int(SPUNoUpdateFoundReason.onNewerThanLatestVersion.rawValue): why = "у нас новее, чем в фиде"
         case Int(SPUNoUpdateFoundReason.systemIsTooOld.rawValue):           why = "версия требует более новой macOS"
@@ -255,33 +216,29 @@ final class UpdaterController: NSObject, SPUUpdaterDelegate {
         let latestItem = e.userInfo[SPULatestAppcastItemFoundKey] as? SUAppcastItem
         let latest = latestItem?.displayVersionString
         kbLog("updater: апдейта нет — \(why)\(latest.map { ", свежайшая в фиде \($0)" } ?? "")")
-        offerBetaIfNewerExists(latestItem)
+        guard reason == Int(SPUNoUpdateFoundReason.onLatestVersion.rawValue) ||
+                reason == Int(SPUNoUpdateFoundReason.onNewerThanLatestVersion.rawValue),
+              e.userInfo[SPUNoUpdateFoundUserInitiatedKey] as? Bool == true,
+              !AppSettings.shared.betaChannel, let ver = availableBeta else { return }
+        offerBeta(version: ver)
     }
 
-    /// «У ВАС ПОСЛЕДНЯЯ ВЕРСИЯ», КОГДА НОВЕЕ ЕСТЬ, НО ОНА БЕТА (задача 107).
-    ///
-    /// Это не баг, но выглядит багом, и в отзыве это видно построчно: человек честно нажимает
-    /// «Проверить обновления», Sparkle честно отвечает «установлена последняя версия», а на сайте в
-    /// это же время лежит версия новее. Он делает единственный доступный вывод: обновления сломаны.
-    /// Правда же в том, что новее только бета, а бета-канал у него выключен, и об этом ему никто не
-    /// сказал ни словом.
-    ///
-    /// Поэтому после ответа «нечего ставить» мы смотрим, что за версия лежит в фиде самой свежей.
-    /// Если она НОВЕЕ нашей, значит существует сборка, которую мы сознательно не берём, и человеку
-    /// про неё говорим сами, вместе с кнопкой включить бета-канал.
-    ///
-    /// ⚠️ ЧЕСТНО ПРО ГРАНИЦУ ЗНАНИЯ. Отдаёт ли Sparkle в `SPULatestAppcastItemFoundKey` сборку из
-    /// ЧУЖОГО канала или уже отфильтрованную, из документации не следует, а проверить это можно
-    /// только на живой бете новее нашей: сейчас такой в фиде нет. Код написан так, что оба ответа
-    /// безопасны. Пришла версия новее — говорим о ней. Пришла отфильтрованная (не новее) — молчим,
-    /// как молчали раньше, и ни одного ложного сообщения не появляется. Проверить на следующем же
-    /// бета-релизе: `Tools/updateprobe` умеет притвориться клиентом любой версии.
-    private func offerBetaIfNewerExists(_ latest: SUAppcastItem?) {
-        guard !AppSettings.shared.betaChannel else { return }   // человек и так на бете, говорить не о чем
-        guard let latest, let ver = latest.displayVersionString as String? else { return }
-        let mine = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
-        guard ver.compare(mine, options: .numeric) == .orderedDescending else { return }
-        kbLog("updater: в фиде есть \(ver), новее нашей \(mine), но бета-канал выключен — предлагаю включить")
+    // Sparkle filters channels before reporting its no-update result. Only the
+    // original verified appcast can identify a newer beta when the channel is off.
+    func rememberBeta(in items: [SUAppcastItem], signed: Bool, currentVersion: String?) {
+        availableBeta = nil
+        guard signed, !AppSettings.shared.betaChannel, let currentVersion else { return }
+        let comparator = SUStandardVersionComparator.default
+        let beta = items.filter {
+            $0.channel == "beta" && $0.isMacOsUpdate && !$0.isDeltaUpdate && !$0.isInformationOnlyUpdate &&
+            $0.minimumOperatingSystemVersionIsOK && $0.maximumOperatingSystemVersionIsOK &&
+            $0.arm64HardwareRequirementIsOK && $0.minimumUpdateVersionIsOK &&
+            comparator.compareVersion($0.versionString, toVersion: currentVersion) == .orderedDescending
+        }.max { comparator.compareVersion($0.versionString, toVersion: $1.versionString) == .orderedAscending }
+        availableBeta = beta?.displayVersionString
+    }
+
+    private func offerBeta(version ver: String) {
         DispatchQueue.main.async {
             AppBanner.shared.show(
                 title: L10n.t("upd.betaExistsTitle"),
@@ -309,47 +266,40 @@ final class UpdaterController: NSObject, SPUUpdaterDelegate {
         kbLog("updater: следующая проверка через \(Int(delay / 60)) мин")
     }
 
-    /// Любой обрыв цикла проверки. `noUpdateError` — это не обрыв, а нормальный ответ «нечего ставить»,
-    /// его уже написал `updaterDidNotFindUpdate`, второй раз не дублируем.
-    /// Последний сбой проверки обновлений: текст для человека и когда случился. `nil` — всё в порядке.
-    ///
-    /// ⚠️ ЗАВЕДЕНО, ПОТОМУ ЧТО СБОЙ БЫЛ МОЛЧАЛИВЫМ (03.08.2026). Раньше эта функция только писала в
-    /// лог, и человек не узнавал ничего: жмёт «Проверить обновления», а в ответ тишина. Ровно так
-    /// выглядела жалоба («скачал с сайта, пару дней обновлялось, потом перестало, нажимаю проверить
-    /// и ничего не происходит») и ровно это видно в отчёте с Intel-мака, где в логе висело
-    /// «код 1005» — Sparkle отказывался обновлять приложение, запущенное не из «Программ».
-    ///
-    /// Причин, по которым проверка срывается, много и все они снаружи: нет сети, VPN режет домен,
-    /// корпоративный фильтр, антивирус, запуск не из «Программ». Мы ни одну из них не исправим,
-    /// но человек ОБЯЗАН узнать, что обновления не работают, иначе он месяцами сидит на старой
-    /// версии и жалуется на давно починенное. Половина нашей почты именно такая.
-    static private(set) var lastFailure: (text: String, at: Date)?
-
-    /// Когда в последний раз проверка ЗАВЕРШИЛАСЬ УСПЕШНО (неважно, нашла обновление или нет).
-    /// По ней считаем «давно не проверялось»: одиночный сбой это шум, две недели тишины это поломка.
-    static var lastSuccessfulCheck: Date? {
-        UpdaterController.shared.controller?.updater.lastUpdateCheckDate
+    // SULastCheckTime advances on a failed request. Keep the successful check
+    // and the first failed attempt independently across application restarts.
+    private var checkHistory: [String: Any] {
+        get { defaults.dictionary(forKey: "KeyboopUpdateCheckHistory") ?? [:] }
+        set { defaults.set(newValue, forKey: "KeyboopUpdateCheckHistory") }
     }
 
-    /// Сколько дней тишины считаем поводом сказать вслух. Неделя: при интервале в два часа это
-    /// восемьдесят с лишним неудачных попыток подряд, случайностью такое уже не объяснить.
-    static let staleAfterDays = 7
+    var lastSuccessfulCheck: Date? { checkHistory["success"] as? Date }
+    var lastCheckError: String? { checkHistory["error"] as? String }
 
-    /// Проверки не проходят достаточно долго, чтобы об этом сказать.
-    static var updatesLookBroken: Bool {
-        // Сам выключил проверки — не наше дело напоминать.
-        guard UpdaterController.shared.automaticChecks else { return false }
-        guard let last = lastSuccessfulCheck else { return lastFailure != nil }
-        return Date().timeIntervalSince(last) > Double(staleAfterDays) * 86400
+    func checksAreStale(automatic: Bool) -> Bool {
+        guard automatic, let since = lastSuccessfulCheck ?? checkHistory["firstFailure"] as? Date else { return false }
+        return now().timeIntervalSince(since) >= 7 * 86400
+    }
+
+    private func recordSuccessfulCheck() {
+        checkHistory = ["success": now()]
+        notifyStatusChanged()
+    }
+
+    private func notifyStatusChanged() {
+        DispatchQueue.main.async { NotificationCenter.default.post(name: .updaterStatusChanged, object: nil) }
     }
 
     @objc(updater:didAbortWithError:)
     func updater(_ updater: SPUUpdater, didAbortWithError error: Error) {
         let e = error as NSError
-        guard e.code != Int(SUError.noUpdateError.rawValue) else { return }
+        guard e.domain != SUSparkleErrorDomain || e.code != Int(SUError.noUpdateError.rawValue) else { return }
         kbLog("updater: проверка сорвалась — \(e.localizedDescription) (код \(e.code))")
-        Self.lastFailure = (e.localizedDescription, Date())
-        DispatchQueue.main.async { NotificationCenter.default.post(name: .updaterStatusChanged, object: nil) }
+        var history = checkHistory
+        if history["firstFailure"] == nil { history["firstFailure"] = now() }
+        history["error"] = e.localizedDescription
+        checkHistory = history
+        notifyStatusChanged()
     }
 
     /// YES lets Keyboop schedule an immediate relaunch. Sparkle still attempts
@@ -415,8 +365,6 @@ final class UpdaterController: NSObject, SPUUpdaterDelegate {
     func noteSilentModeEnabled() {
         synchronizeDownloads()
         guard pendingInstall != nil else { return }
-        pendingSafety?.cancel()
-        pendingSafety = nil
         lastDeferReason = nil
         armSilentFallback()
         IdleMonitor.shared.waitForIdle(threshold: idleThreshold) { [weak self] in self?.installWhenClear() }

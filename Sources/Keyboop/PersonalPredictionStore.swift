@@ -233,6 +233,7 @@ final class PersonalPredictionStore {
     private var peerHistory: PersonalPredictionHistory?
     private var combinedHistory: PersonalPredictionHistory?
     private var pendingSave: DispatchWorkItem?
+    private var needsSave = false
     private var recorded: Set<UUID> = []
     private var recent: [UUID] = []
 
@@ -286,11 +287,18 @@ final class PersonalPredictionStore {
             localVersion &+= 1
             history?.record(observation)
             combinedHistory?.record(observation)
-            pendingSave?.cancel()
+            needsSave = true
+            // Keep the first deadline even when typing continues without a pause.
+            guard pendingSave == nil else { return }
             let write = DispatchWorkItem { [weak self] in self?.save(session: session) }
             pendingSave = write
             queue.asyncAfter(deadline: .now() + saveDelay, execute: write)
         }
+    }
+
+    /// Drain an in-progress checkpoint and commit any observations still waiting for their timer.
+    func flush() {
+        queue.sync { save(session: lock.withLock { revision }) }
     }
 
     func reset(completion: @escaping (Bool) -> Void = { _ in }) {
@@ -322,6 +330,7 @@ final class PersonalPredictionStore {
         revision &+= 1
         pendingSave?.cancel()
         pendingSave = nil
+        needsSave = false
         recorded.removeAll()
         recent.removeAll()
     }
@@ -347,13 +356,21 @@ final class PersonalPredictionStore {
     }
 
     private func save(session: UInt64) {
-        guard let snapshot = lock.withLock({ session == revision ? history : nil }) else { return }
+        let snapshot = lock.withLock { () -> PersonalPredictionHistory? in
+            guard session == revision, needsSave else { return nil }
+            pendingSave?.cancel()
+            pendingSave = nil
+            needsSave = false
+            return history
+        }
+        guard let snapshot else { return }
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
             try JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         } catch {
+            lock.withLock { if revision == session { needsSave = true } }
             NSLog("Keyboop: could not save personal prediction history")
         }
     }

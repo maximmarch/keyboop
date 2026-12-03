@@ -1161,7 +1161,6 @@ final class DetailVC: NSViewController {
     /// Кнопки «Скачать» по id модели. Как и метки выше, ПЕРЕрегистрируются при каждой сборке
     /// раздела — иначе обработчик прогресса держал бы ссылку на кнопку, которой уже нет.
     private var voiceModelButton: [String: NSButton] = [:]
-    private var historyWC: VoiceHistoryWindowController?
     private var ppPromptWindow: NSWindow?
     private var ctxProfilesWindow: NSWindow?
     private weak var ctxProfilesStack: NSStackView?
@@ -1629,6 +1628,7 @@ final class DetailVC: NSViewController {
         return "\(ModelDownloader.catalog.count)#\(filesSig)"
     }
     private var lastModelsSignature: String?
+    private var displayedInputUID: String?
 
     /// Пере-проверить статус моделей (файлы на диске), если сейчас показан раздел «Голос».
     /// Нужно, когда модель удалили ИЗВНЕ (Finder/rm) — строка статуса строится один раз по живой
@@ -1652,6 +1652,10 @@ final class DetailVC: NSViewController {
     }
 
     func revalidateVoiceIfShown() {
+        if currentSection == .voice, !showingRoot {
+            if displayedInputUID != AudioRecorder.inputDevice(preferredUID: settings.voiceMicUID)?.uniqueID { reshow() }
+            return
+        }
         guard currentSection == .models else { return }
         let sig = modelsSignature()
         guard sig != lastModelsSignature else { return }   // на диске ничего не менялось — не трогаем UI
@@ -2342,6 +2346,7 @@ final class DetailVC: NSViewController {
     @objc private func backToExceptions() { (view.window?.windowController as? SettingsWindowController)?.show(section: .exceptions) }
 
     private func buildSites() -> NSView {
+        let editable = !SiteRuleStore.shared.isReadOnly
         let statusLbl = NSTextField(labelWithString: "")
         statusLbl.font = .systemFont(ofSize: 13)
         statusLbl.lineBreakMode = .byTruncatingTail
@@ -2382,6 +2387,7 @@ final class DetailVC: NSViewController {
 
         let addBtn = NSButton(title: L10n.t("sites.btn.add"), target: self, action: #selector(addSiteRuleClicked))
         addBtn.bezelStyle = .rounded
+        addBtn.isEnabled = editable
         let editBtn = NSButton(title: L10n.t("sites.btn.edit"), target: self, action: #selector(editSiteRuleClicked))
         editBtn.bezelStyle = .rounded
         sitesEditBtn = editBtn
@@ -2392,7 +2398,7 @@ final class DetailVC: NSViewController {
         applyCurrentBtn.bezelStyle = .rounded
         sitesApplyCurrentBtn = applyCurrentBtn
 
-        let views: [NSView] = [
+        var views: [NSView] = [
             title(L10n.t("sites.title")),
             sub(L10n.t("sites.subtitle")),
             group(6),
@@ -2403,7 +2409,7 @@ final class DetailVC: NSViewController {
                 outcomeWrap,
                 switchRow(L10n.t("sites.incognito"), L10n.t("sites.incognitoSub"),
                           SiteRuleStore.shared.trackIncognito, #selector(toggleSiteTrackIncognito(_:)),
-                          key: "sites.incognito")
+                          enabled: editable, key: "sites.incognito")
             ]),
             hint(L10n.t("sites.bridgeHint")),
             group(8),
@@ -2413,6 +2419,10 @@ final class DetailVC: NSViewController {
             hint(L10n.t("sites.rulesHint"))
         ]
 
+        if !editable {
+            let reset = NSButton(title: L10n.t("sites.resetArchive"), target: self, action: #selector(confirmSiteArchiveReset))
+            views += [hint(L10n.t("sites.archiveUnavailable")), buttonRow([reset])]
+        }
         let stack = vstack(views)
         refreshSitesStateUI()
         return stack
@@ -2455,7 +2465,22 @@ final class DetailVC: NSViewController {
         let hasSel = sitesTableView?.selectedRule != nil
         sitesEditBtn?.isEnabled = hasSel
         sitesDeleteBtn?.isEnabled = hasSel
-        sitesApplyCurrentBtn?.isEnabled = WebsiteContextProvider.shared.activeSiteForQuickAdd() != nil
+        sitesApplyCurrentBtn?.isEnabled = !SiteRuleStore.shared.isReadOnly && WebsiteContextProvider.shared.activeSiteForQuickAdd() != nil
+    }
+
+    @objc private func confirmSiteArchiveReset() {
+        guard let window = view.window, SiteRuleStore.shared.isReadOnly else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L10n.t("sites.resetArchive")
+        alert.informativeText = L10n.t("sites.resetArchiveDetail")
+        alert.addButton(withTitle: L10n.t("common.cancel"))
+        alert.addButton(withTitle: L10n.t("sites.resetArchive"))
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertSecondButtonReturn else { return }
+            SiteRuleStore.shared.resetUnreadableArchive()
+            self?.reshow()
+        }
     }
 
     @objc private func installChromeBridge() {
@@ -2503,6 +2528,10 @@ final class DetailVC: NSViewController {
 
     func openSiteRuleEditor(editing: SiteRule?, prefillDomain: String?, prefillBrowser: SiteBrowser?) {
         guard let hostWindow = view.window else { return }
+        guard !SiteRuleStore.shared.isReadOnly else {
+            confirmSiteArchiveReset()
+            return
+        }
         let existing: SiteRule?
         if let editing {
             existing = editing
@@ -3604,8 +3633,9 @@ final class DetailVC: NSViewController {
     ///
     /// Порог намеренно НЕ нулевой: одиночный сбой это шум (Wi-Fi моргнул), неделя тишины это поломка.
     private func updateProblemViews() -> [NSView] {
-        guard UpdaterController.updatesLookBroken else { return [] }
-        let why = UpdaterController.lastFailure?.text ?? L10n.t("upd.problemUnknown")
+        let updater = UpdaterController.shared
+        guard updater.checksAreStale(automatic: updater.automaticChecks) else { return [] }
+        let why = updater.lastCheckError ?? L10n.t("upd.problemUnknown")
         let report = NSButton(title: L10n.t("upd.problemReport"), target: self,
                               action: #selector(reportUpdateProblem))
         report.bezelStyle = .rounded
@@ -4007,6 +4037,9 @@ final class DetailVC: NSViewController {
         // потому что коралловый акцент, встречающийся шесть раз на экране, перестаёт быть акцентом.
         warmBox = nil; volumeBox = nil; autoEnterBox = nil; othersBox = nil; outputBox = nil; ctxProfilesBox = nil
         catalogRefreshButton = nil; catalogRefreshLabel = nil   // ссылки прошлой сборки недействительны
+        let inputUID = AudioRecorder.inputDevice(preferredUID: settings.voiceMicUID)?.uniqueID
+        displayedInputUID = inputUID
+        let gainSupported = MicVolume.supported(onUID: inputUID)
         var views: [NSView] = [
             blockTitle("voice.title"),
             group(8),
@@ -4042,10 +4075,10 @@ final class DetailVC: NSViewController {
                 // «громкость» не повод их смешивать: рядом уже стоит кнопка в системные настройки
                 // ровно про этот же ползунок.
                 switchRow(L10n.t("voice.micGain"),
-                          MicVolume.supported() ? L10n.t("voice.micGainSub") : L10n.t("voice.micGainUnsupported"),
+                          gainSupported ? L10n.t("voice.micGainSub") : L10n.t("voice.micGainUnsupported"),
                           settings.voiceMicGain, #selector(toggleMicGain),
-                          enabled: MicVolume.supported(), help: L10n.t("voice.micGainHelp"), key: "voice.micGain"),
-            ] + (settings.voiceMicGain && MicVolume.supported()
+                          enabled: gainSupported, help: L10n.t("voice.micGainHelp"), key: "voice.micGain"),
+            ] + (settings.voiceMicGain && gainSupported
                  // ⚠️ СТРОКА УРОВНЯ ПОЯВЛЯЕТСЯ, А НЕ ГАСНЕТ (автор 08.08). У выключенной функции
                  // уровень не значит ничего, и серая строка с числом только занимает место и
                  // приглашает её потрогать. Тот же приём, что у «Сколько молчать» в быстрых
@@ -4798,6 +4831,7 @@ final class DetailVC: NSViewController {
             )
             ppModelField = modelField
             let keyField = NSSecureTextField()
+            keyField.isEnabled = PostProcessCredential.origin(settings.voicePostProcessBaseURL) != nil
             keyField.stringValue = settings.voicePostProcessAPIKey
             keyField.placeholderString = L10n.t("voice.postprocess.apiKeyPh")
             keyField.controlSize = .small
@@ -5964,19 +5998,24 @@ final class DetailVC: NSViewController {
     /// галочку «сохранять запись голоса», значит соврать ему тумблером: он думает, что записей больше
     /// нет, а на диске остаются часы его речи. Сами тексты истории при этом не трогаем.
     @objc private func toggleSaveAudio(_ sender: NSSwitch) {
+        let enabled = sender.state == .on
+        settings.voiceSaveAudio = enabled
+        settings.voiceAudioPurgePending = !enabled
         let request = UUID()
         audioPreferenceRequest = request
-        settings.voiceSaveAudio = sender.state == .on
-        guard sender.state == .off else { return }
+        guard !enabled else { return }
         VoiceClipPlayerView.stopAll()
-        VoiceHistory.shared.forgetAudio { [weak self, weak sender] result in
-            guard result != .saved else { return }
-            if let self, self.audioPreferenceRequest == request, !self.settings.voiceSaveAudio {
-                self.settings.voiceSaveAudio = true
-                sender?.state = .on
-                if self.currentSection == .voice { self.reshow() }
-            }
-            VoiceHistory.reportFailure(result)
+        retryAudioPurge(request)
+    }
+
+    private func retryAudioPurge(_ request: UUID) {
+        guard audioPreferenceRequest == request, !settings.voiceSaveAudio else { return }
+        VoiceHistory.shared.forgetAudio { [weak self] result in
+            guard let self, self.audioPreferenceRequest == request, !self.settings.voiceSaveAudio, result != .saved else { return }
+            AppBanner.shared.show(title: L10n.t("hist.audioCleanupTitle"), body: L10n.t("hist.audioCleanupPending"),
+                                  actions: [.init(title: L10n.t("call.retry"), coral: true) { [weak self] in
+                                      self?.retryAudioPurge(request)
+                                  }], autoDismiss: 0)
         }
     }
     /// Пароль на историю: включение — задать пароль, выключение — подтвердить текущим.
@@ -6048,8 +6087,7 @@ final class DetailVC: NSViewController {
     }
     @objc private func clearVoiceHistory() { VoiceHistoryWindowController.confirmClear(in: view.window) }
     @objc private func showVoiceHistory() {
-        if historyWC == nil { historyWC = VoiceHistoryWindowController() }
-        historyWC?.show()
+        (NSApp.delegate as? AppDelegate)?.openVoiceHistory()
     }
     // MARK: - G: Mic selector
 
@@ -6076,6 +6114,7 @@ final class DetailVC: NSViewController {
     }
     @objc private func micSelectorChanged(_ s: NSPopUpButton) {
         settings.voiceMicUID = (s.selectedItem?.representedObject as? String) ?? ""
+        reshow()
     }
     /// Ссылка-раскрывашка вместо кнопки. Кнопка читалась как действие («скачать», «применить») и
     /// массивной плашкой перетягивала внимание с двух рекомендованных моделей, хотя всё, что она
@@ -6633,9 +6672,7 @@ final class ChipFieldView: NSView {
 extension DetailVC: NSTextFieldDelegate, NSTextViewDelegate {
     func controlTextDidChange(_ obj: Notification) {
         guard let field = obj.object as? NSTextField else { return }
-        if field === ppBaseURLField {
-            settings.voicePostProcessBaseURL = field.stringValue
-        } else if field === ppModelField {
+        if field === ppModelField {
             settings.voicePostProcessModel = field.stringValue
         } else if field === ppKeyField {
             ppKeyEdited = true
@@ -6643,9 +6680,16 @@ extension DetailVC: NSTextFieldDelegate, NSTextViewDelegate {
     }
 
     func controlTextDidEndEditing(_ obj: Notification) {
+        if let field = obj.object as? NSTextField, field === ppBaseURLField {
+            settings.voicePostProcessBaseURL = field.stringValue
+            ppKeyEdited = false
+            ppKeyField?.stringValue = settings.voicePostProcessAPIKey
+            ppKeyField?.isEnabled = PostProcessCredential.origin(field.stringValue) != nil
+            return
+        }
         guard let field = obj.object as? NSSecureTextField, field === ppKeyField, ppKeyEdited else { return }
         ppKeyEdited = false
-        guard !PostProcessCredential.shared.save(field.stringValue) else { return }
+        guard !PostProcessCredential.shared.save(field.stringValue, for: settings.voicePostProcessBaseURL) else { return }
         field.stringValue = settings.voicePostProcessAPIKey
         let alert = NSAlert()
         alert.messageText = L10n.t("voice.postprocess.err.keychain")

@@ -131,14 +131,16 @@ final class SystemAudioCapture {
     private func handle(_ input: UnsafePointer<AudioBufferList>) {
         let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
         var sources: [[Float]] = []
-        for buf in list {
+        levels.observe(bufferCount: list.count)
+        for (stream, buf) in list.enumerated() {
             guard let data = buf.mData, buf.mDataByteSize > 0 else { continue }
             let count = Int(buf.mDataByteSize) / MemoryLayout<Float>.size
             let ptr = data.assumingMemoryBound(to: Float.self)
             let arr = Array(UnsafeBufferPointer(start: ptr, count: count))
-            sources.append(MonoMixer.monoFromInterleaved(arr, channels: max(1, Int(buf.mNumberChannels))))
+            let mono = MonoMixer.monoFromInterleaved(arr, channels: max(1, Int(buf.mNumberChannels)))
+            if !levels.audible.contains(stream), mono.contains(where: { abs($0) > 0.002 }) { levels.heard(stream: stream) }
+            sources.append(mono)
         }
-        notePerStreamLevels(sources)
         let mono = MonoMixer.mix(sources)
         if !mono.isEmpty { onSamples(mono) }
     }
@@ -156,19 +158,7 @@ final class SystemAudioCapture {
     /// (микрофон), потом тапы. Когда микрофон есть, поток 0 это он, поток 1 это системный звук.
     /// Допущение записано здесь, а не подразумевается: если Apple когда-нибудь переставит порядок,
     /// сломается диагностика, а не запись.
-    private func notePerStreamLevels(_ sources: [[Float]]) {
-        for (i, s) in sources.enumerated() where !s.isEmpty {
-            var peak: Float = 0
-            for v in s { let a = abs(v); if a > peak { peak = a } }
-            if peak > 0.002 { heardStreams.insert(i) }      // −54 dBFS: тише этого и человека не слышно
-        }
-        streamCount = max(streamCount, sources.count)
-    }
-
-    /// Какие потоки хоть раз дали звук за эту запись, и сколько их было. Читает `CallRecorder`,
-    /// чтобы на финале сказать человеку правду, а не «речи не нашлось».
-    private(set) var heardStreams = Set<Int>()
-    private(set) var streamCount = 0
+    private(set) var levels = CallTrackLevels()
 }
 
 // MARK: - Ресемплер в 16 кГц
@@ -263,7 +253,7 @@ final class CallRecorder {
     // Main owns the reference. Each queued callback retains only its originating session.
     private var captureSession: CallCaptureSession?
     /// Статистика системного захвата, снятая при остановке: к финалу `capture` уже nil.
-    private var captureStats: (streams: Int, heard: Set<Int>)?
+    private var captureStats = CallTrackLevels()
     private var resampler: MonoResampler?
     private var chunker = AudioChunker()
     private var planner = SegmentPlanner()
@@ -347,7 +337,7 @@ final class CallRecorder {
         micUID = pinned.isEmpty ? AudioDevices.systemDefaultInputUID() : pinned
         let owner = CallCaptureSession()
         captureSession = owner
-        captureStats = nil
+        captureStats = CallTrackLevels()
         isRecording = true; stopping = false
         MenuBarController.shared?.setCallRecording(true)
         let now = ProcessInfo.processInfo.systemUptime
@@ -436,6 +426,15 @@ final class CallRecorder {
                               }], autoDismiss: 20)
     }
 
+    /// On the control queue, retain observations across watchdog restarts.
+    private func closeCapture() {
+        if #available(macOS 14.2, *), let sys = capture as? SystemAudioCapture {
+            sys.stop()
+            captureStats.merge(sys.levels)
+        }
+        capture = nil
+    }
+
     func stop(_ reason: StopReason) {
         guard isRecording, !stopping else { return }
         stopping = true
@@ -447,16 +446,12 @@ final class CallRecorder {
         if reason == .silence { AppBanner.shared.dismiss() }
         kbLog("звонок: остановка (\(reason))")
         control.async { [self] in
-            if #available(macOS 14.2, *) { (capture as? SystemAudioCapture)?.stop() }
-            if #available(macOS 14.2, *), let sys = capture as? SystemAudioCapture {
-                captureStats = (sys.streamCount, sys.heardStreams)
-            }
-            capture = nil
+            closeCapture()
             processing.async { [self] in
                 finishResampling()
                 closeSegment()
                 for chunk in chunker.flush() { schedule(chunk) }
-                if var s = session { s.state = .stopped; s.recordedSeconds = Double(recordedFrames) / Double(AudioImportPolicy.sampleRate); session = s; save(s) }
+                if var s = session { s.state = .stopped; s.microphoneOnly = micUID != nil && captureStats.microphoneOnly; s.recordedSeconds = Double(recordedFrames) / Double(AudioImportPolicy.sampleRate); session = s; save(s) }
                 transcribing.async { self.finalize(reason) }
             }
         }
@@ -471,19 +466,19 @@ final class CallRecorder {
         isRecording = false; stopping = true
         watchTimer?.invalidate(); watchTimer = nil
         control.sync { [self] in
-            if #available(macOS 14.2, *) { (capture as? SystemAudioCapture)?.stop() }
-            capture = nil
+            closeCapture()
         }
-        // Сегмент закрывается там же, где пишется, но ждём ограниченно: выход приложения не должен
-        // зависнуть из-за очереди.
-        let done = DispatchGroup(); done.enter()
-        processing.async { [self] in
+        // Capture has stopped. Drain pending audio writes and close the segment before the process exits.
+        processing.sync { [self] in
             finishResampling()
             closeSegment()
-            if var s = session { s.state = .stopped; s.recordedSeconds = Double(recordedFrames) / Double(AudioImportPolicy.sampleRate); save(s) }
-            done.leave()
+            if var s = session {
+                s.state = .stopped
+                s.microphoneOnly = micUID != nil && captureStats.microphoneOnly
+                s.recordedSeconds = Double(recordedFrames) / Double(AudioImportPolicy.sampleRate)
+                save(s)
+            }
         }
-        _ = done.wait(timeout: .now() + 2)
         kbLog("звонок: приложение закрывается посреди записи, сессия сохранена для восстановления")
     }
 
@@ -572,7 +567,12 @@ final class CallRecorder {
     }
 
     /// AVAudioFile дописывает заголовок в deinit: закрыть значит отпустить объект.
-    private func closeSegment() { segmentFile = nil }
+    private func closeSegment() { Self.closeSegment(&segmentFile) }
+
+    static func closeSegment(_ file: inout AVAudioFile?) {
+        if #available(macOS 15, *) { file?.close() }
+        file = nil
+    }
 
     // MARK: расшифровка (очередь transcribing)
 
@@ -606,7 +606,7 @@ final class CallRecorder {
         let wantsAudio = AppSettings.shared.voiceSaveAudio
         var clip: VoiceClips.Prepared?
         if !needsReplay, wantsAudio, let dir, let s, s.audioIncomplete != true {
-            if let data = Self.mergeSegments(in: dir, names: s.segments, minimumFrames: Int64(recordedFrames)) { clip = VoiceClips.prepareEncoded(data, wave: wave) }
+            if let data = Self.mergeSegments(in: dir, names: s.segments, minimumFrames: Int64(recordedFrames)) { clip = VoiceClips.prepareEncoded(data, wave: wave, duration: seconds) }
         }
         DispatchQueue.main.async { [self] in
             func finish(removeSession: Bool) {
@@ -615,7 +615,7 @@ final class CallRecorder {
                 VoiceController.shared.importFinished()
             }
             if needsReplay, let dir, let s, s.audioIncomplete == true, !text.isEmpty {
-                let title = String(format: L10n.t("call.partialSource"), s.app)
+                let title = String(format: L10n.t("call.partialSource"), s.sourceName)
                 VoiceHistory.shared.addImported(text, fileName: title, clip: nil, kind: .call,
                                                 sessionID: s.id, recoveredSegments: []) { result in
                     finish(removeSession: false)
@@ -630,32 +630,14 @@ final class CallRecorder {
                 Self.enqueueRecovery(dir)
                 return
             }
-            if text.isEmpty {
-                // ⚠️ ПУСТАЯ ЗАПИСЬ БЫВАЕТ ДВУХ РОДОВ, И ЧЕЛОВЕКУ ВАЖНО ЗНАТЬ, КАКОГО (13.09.2026).
-                // «Речи не нашлось» честно только если звук ШЁЛ, а речи в нём не было. Если же от
-                // системного звука не пришло ни одного ненулевого кадра, а от микрофона пришли, то
-                // почти наверняка не выдано отдельное разрешение на запись системного звука: без
-                // него Core Audio возвращает успех и отдаёт тишину, и узнать это иначе как замером
-                // громкости нельзя (инженер Apple, форум 756783). Отзыв #269: человек трижды получил
-                // «в записи не нашлось речи» и написал «разрешения все выданы» — то, которого не
-                // хватало, у него просто никто не спросил.
-                var tapSilent = false, micHeard = false, streams = 0, heardList = "—"
-                if let st = captureStats {
-                    streams = st.streams
-                    tapSilent = st.streams > 1 && !st.heard.contains(1)
-                    micHeard = st.heard.contains(0)
-                    heardList = st.heard.sorted().map(String.init).joined(separator: ",")
-                }
-                kbLog("звонок: речи не нашлось (\(segmentsCount) сегментов, \(ImportProgressFormat.clock(seconds)), потоков \(streams), звучали \(heardList))")
-                if tapSilent, micHeard {
-                    AppBanner.shared.show(title: L10n.t("call.noSystemAudioTitle"),
-                                          body: L10n.t("call.noSystemAudioBody"),
-                                          actions: [AppBanner.Action(title: L10n.t("call.noPermissionOpen"), coral: true) {
-                                              CallRecorder.openAudioCaptureSettings()
-                                          }], autoDismiss: 30)
-                } else {
-                    VoiceIndicator.shared.showToast(L10n.t("call.empty"))
-                }
+            if s?.microphoneOnly == true {
+                AppBanner.shared.show(title: L10n.t("call.noSystemAudioTitle"), body: L10n.t("call.noSystemAudioBody"),
+                                      actions: [.init(title: L10n.t("call.noPermissionOpen"), coral: true) {
+                                          CallRecorder.openAudioCaptureSettings()
+                                      }], autoDismiss: 30)
+            } else if text.isEmpty {
+                kbLog("звонок: речи не нашлось (\(segmentsCount) сегментов, \(ImportProgressFormat.clock(seconds)))")
+                VoiceIndicator.shared.showToast(L10n.t("call.empty"))
             }
             guard let s, !text.isEmpty || clip != nil else {
                 let retain = s?.audioIncomplete == true || (wantsAudio && segmentsCount > 0)
@@ -663,7 +645,7 @@ final class CallRecorder {
                 if retain, let dir { Self.offerRecovery(dir) }
                 return
             }
-            let title = s.audioIncomplete == true ? String(format: L10n.t("call.partialSource"), s.app) : s.app
+            let title = s.audioIncomplete == true ? String(format: L10n.t("call.partialSource"), s.sourceName) : s.sourceName
             VoiceHistory.shared.addImported(text, fileName: title, clip: clip, kind: .call,
                                             sessionID: s.id, recoveredSegments: s.audioIncomplete == true ? [] : nil) { result in
                 let complete = result == .saved && s.audioIncomplete != true && (!wantsAudio || clip != nil)
@@ -673,7 +655,7 @@ final class CallRecorder {
                     if let dir { Self.offerRecovery(dir, damagedSegments: s.audioIncomplete == true) }
                     return
                 }
-                if !text.isEmpty {
+                if !text.isEmpty, s.microphoneOnly != true {
                     VoiceIndicator.shared.showToast(L10n.t(reason == .stalled ? "call.savedAfterStall" : "call.saved"))
                 }
             }
@@ -778,8 +760,7 @@ final class CallRecorder {
             case .restart(let attempt):
                 kbLog("звонок: звук не приходит, перезапуск захвата №\(attempt)")
                 owner.enqueue(on: control) { [self] in
-                    if #available(macOS 14.2, *) { (capture as? SystemAudioCapture)?.stop() }
-                    capture = nil
+                    closeCapture()
                     if let err = openCapture(owner) { kbLog("звонок: перезапуск не удался (\(err))") }
                 }
             case .giveUp:

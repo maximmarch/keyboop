@@ -77,3 +77,27 @@ precondition(zip(times.dropFirst(), times).allSatisfy { $0 - $1 <= 3.05 })
 precondition(processed < fixedSchedule * 2 / 3)
 print("PASS complete open phrases, exact boundaries, delayed and out-of-order callbacks, bounded backlog and long pauses")
 print("20 s continuous speech: \(times.count) adaptive drafts, \(Double(processed) / Double(rate)) s sent to ASR")
+
+var hud = VoiceHUDRecording()
+let start = Date(timeIntervalSince1970: 100)
+hud.begin(1, now: start)
+hud.text = "first draft"
+hud.begin(2, now: start.addingTimeInterval(3))
+precondition(hud.text.isEmpty && hud.showsClock(inIsland: false))
+hud.text = "second draft"
+hud.begin(2, now: start.addingTimeInterval(5))
+precondition(hud.startedAt == start.addingTimeInterval(3) && hud.text == "second draft")
+precondition(hud.showsClock(inIsland: true) && !hud.showsClock(inIsland: false))
+
+let fullText = String(repeating: "обычная диктовка ", count: 2_000) + "конец фразы"
+var measures = 0
+let visible = VoiceHUDRecording.visibleTail(fullText) { candidate in
+    measures += 1
+    precondition(candidate.count <= 161)
+    return candidate.count <= 17
+}
+precondition(measures <= 9 && visible == "…конец фразы")
+let composed = String(repeating: "👩🏽‍💻", count: 230)
+precondition(VoiceHUDRecording.visibleTail(composed) { $0.count <= 3 } == "…👩🏽‍💻👩🏽‍💻")
+precondition(VoiceHUDRecording.visibleTail("без обрезки") { _ in true } == "без обрезки")
+print("PASS HUD recording ownership, island timer and bounded Unicode tail metrics")

@@ -17,4 +17,7 @@ enum SpotlightWatch {
 enum AXScreenCheck { static func hasSelection() -> Bool? { false } }
 enum OverlayFocusWatch { static let focusIsElsewhere = false }
 enum RivalTapWatch { static let present = false }
-enum DynamicKeymap { static func physicalKeys(for text: String) -> [(keyCode: Int, shift: Bool)] { [] } }
+enum DynamicKeymap {
+    static var remoteKeys: [Character: (keyCode: Int, shift: Bool)] = [:]
+    static func physicalKeys(for text: String) -> [(keyCode: Int, shift: Bool)] { text.compactMap { remoteKeys[$0] } }
+}

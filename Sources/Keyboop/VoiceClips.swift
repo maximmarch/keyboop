@@ -94,6 +94,7 @@ enum VoiceClips {
     struct Prepared {
         let ciphertext: Data
         let wave: [UInt8]
+        let duration: TimeInterval
     }
 
     /// Keep the encrypted attachment in memory until the history queue verifies its owner.
@@ -112,7 +113,7 @@ enum VoiceClips {
         do {
             let sealed = try AES.GCM.seal(raw, using: key)
             guard let combined = sealed.combined else { return nil }
-            return Prepared(ciphertext: combined, wave: envelope(samples: samples))
+            return Prepared(ciphertext: combined, wave: envelope(samples: samples), duration: Double(samples.count) / 16_000)
         } catch {
             kbLog("аудио диктовки: не зашифровать (\(error))")
             return nil
@@ -145,12 +146,12 @@ enum VoiceClips {
 
     /// Сохранить уже закодированный .m4a (импорт файла, задача 229). Байты шифруются так же, как у
     /// диктовки; огибающая приходит снаружи, потому что сэмплов целиком у импорта нет никогда.
-    static func prepareEncoded(_ raw: Data, wave: [UInt8]) -> Prepared? {
+    static func prepareEncoded(_ raw: Data, wave: [UInt8], duration: TimeInterval) -> Prepared? {
         guard AppSettings.shared.voiceSaveAudio, !raw.isEmpty, let key = VoiceHistory.storageKey else { return nil }
         do {
             let sealed = try AES.GCM.seal(raw, using: key)
             guard let combined = sealed.combined else { return nil }
-            return Prepared(ciphertext: combined, wave: wave)
+            return Prepared(ciphertext: combined, wave: wave, duration: duration)
         } catch {
             kbLog("аудио импорта: не зашифровать (\(error))")
             return nil

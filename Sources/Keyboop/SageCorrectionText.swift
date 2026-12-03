@@ -213,23 +213,58 @@ enum SageCorrectionText {
     private static let wordPattern = try! NSRegularExpression(pattern: #"[\p{L}\p{N}]+(?:['’][\p{L}]+)*"#)
     private static let negations: Set<String> = ["не", "ни", "нет", "нельзя", "без", "никогда", "никто", "ничто", "нигде", "no", "not", "never", "without", "cannot"]
 
+    // Keep spelled-out quantities together with their following unit. Punctuation and
+    // capitalization can change freely, including in hyphenated English numerals.
+    private static let numberWords: Set<String> = Set("""
+        zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen
+        sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety
+        hundred hundreds thousand thousands million millions billion billions trillion trillions
+        first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth
+        fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth twentieth thirtieth fortieth
+        fiftieth sixtieth seventieth eightieth ninetieth hundredth thousandth millionth billionth
+        half halves quarter quarters dozen double triple
+        ноль нуль ноля нуля нулю нулём нолём нуле один одна одно одни одну одного одной одному одним
+        одних одними два две двух двум двумя три трёх трём тремя четыре четырёх четырём четырьмя
+        пять шесть семь восемь девять десять сорок сорока сто ста двести двухсот двумстам двумястами
+        двухстах триста трёхсот трёмстам тремястами трёхстах четыреста четырёхсот четырёмстам четырьмястами
+        четырёхстах пол полтора полторы полутора оба обе обоих обеих обоим обеим обоими обеими
+        """.folding(options: .diacriticInsensitive, locale: Locale(identifier: "ru"))
+        .split(whereSeparator: \.isWhitespace).map(String.init))
+
+    private static let inflectedNumber = try! NSRegularExpression(
+        pattern: #"^(?:(?:пят|шест|сем|восем|восьм|девят|десят)(?:и|ью|ю)|(?:одиннадцат|двенадцат|тринадцат|четырнадцат|пятнадцат|шестнадцат|семнадцат|восемнадцат|девятнадцат|двадцат|тридцат)(?:ь|и|ью)|(?:пять|пяти|пятью|шесть|шести|шестью|семь|семи|семью|восемь|восьми|восемью|восьмью|девять|девяти|девятью)(?:десят|десяти|десятью|сот|стам|стами|стах)|девяност[оа]|(?:перв|втор|трет|четверт|пят|шест|седьм|восьм|девят|десят|одиннадцат|двенадцат|тринадцат|четырнадцат|пятнадцат|шестнадцат|семнадцат|восемнадцат|девятнадцат|двадцат|тридцат|сороков|сот)(?:ый|ой|ий|ья|ье|ая|ое|ую|ого|его|ому|ему|ым|им|ом|ем|ые|ие|ых|их|ыми|ими|ьего|ьему|ьей|ьем|ьим|ьих|ьими)|тысяч(?:а|и|у|е|ей|ью|ам|ами|ах)?|(?:миллион|миллиард|триллион)(?:а|у|ом|е|ы|ов|ам|ами|ах)?)$"#)
+
+    private static func spelledQuantities(_ words: [String]) -> [[String]] {
+        words.indices.compactMap { index in
+            let word = words[index].folding(options: .diacriticInsensitive, locale: Locale(identifier: "ru"))
+            guard numberWords.contains(word) ||
+                    inflectedNumber.firstMatch(in: word, range: NSRange(word.startIndex..., in: word)) != nil
+            else { return nil }
+            let sign = index > 0 && ["минус", "плюс", "minus", "plus", "negative"].contains(words[index - 1])
+                ? words[index - 1] : ""
+            return [sign, word, index + 1 < words.count ? words[index + 1] : ""]
+        }
+    }
+
     private static func preservesMeaningMarkers(_ original: String, _ corrected: String) -> Bool {
-        func markers(_ text: String) -> (quantities: [String], negationPositions: [Int: String]) {
+        func markers(_ text: String) -> (quantities: [String], spelled: [[String]], negationPositions: [Int: String]) {
             let source = text as NSString
             let range = NSRange(location: 0, length: source.length)
             let quantities = quantityPattern.matches(in: text, range: range).map {
                 source.substring(with: $0.range).filter { !$0.isWhitespace }
             }
             var positions: [Int: String] = [:]
-            for (index, match) in wordPattern.matches(in: text, range: range).enumerated() {
-                let word = source.substring(with: match.range).lowercased().replacingOccurrences(of: "’", with: "'")
+            let words = wordPattern.matches(in: text, range: range).map {
+                source.substring(with: $0.range).lowercased().replacingOccurrences(of: "’", with: "'")
+            }
+            for (index, word) in words.enumerated() {
                 if negations.contains(word) || word.hasSuffix("n't") { positions[index] = word }
                 else if word.hasPrefix("не") || word.hasPrefix("ни") { positions[index] = String(word.prefix(2)) }
             }
-            return (quantities, positions)
+            return (quantities, spelledQuantities(words), positions)
         }
         let before = markers(original), after = markers(corrected)
-        return before.quantities == after.quantities && before.negationPositions == after.negationPositions
+        return before.quantities == after.quantities && before.spelled == after.spelled && before.negationPositions == after.negationPositions
     }
 
     // Preserve names such as Keyboop and PR, and avoid changing numeric values.

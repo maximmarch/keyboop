@@ -26,7 +26,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
     static let upstreamCatalogURL = URL(string: "https://raw.githubusercontent.com/cjpais/Handy/main/src-tauri/src/catalog/catalog.json")!
     private static let mirrorBase = "https://blob.handy.computer"
 
-    struct Artifact: Decodable, Equatable {
+    struct Artifact: Codable, Equatable {
         let path: String
         let size: Int64
         let sha256: String
@@ -38,8 +38,8 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         }
     }
 
-    struct GigaAMFiles: Decodable, Equatable {
-        struct CoreMLFiles: Decodable, Equatable {
+    struct GigaAMFiles: Codable, Equatable {
+        struct CoreMLFiles: Codable, Equatable {
             let manifest: Artifact
             let weights: Artifact
         }
@@ -53,7 +53,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         }
     }
 
-    struct StreamingFiles: Decodable, Equatable {
+    struct StreamingFiles: Codable, Equatable {
         let frontend: Artifact
         let encoder: Artifact
         let decoder: Artifact
@@ -76,7 +76,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
 
     /// These two exports are produced on the user's Mac from the official checkpoint.
     /// Record actual sizes, since Core ML and ONNX serializers can vary by version.
-    enum PreparedStream: String, Decodable {
+    enum PreparedStream: String, Codable {
         case onnx, coreML
 
         var supported: Bool {
@@ -155,7 +155,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         }
     }
 
-    struct Model: Identifiable, Equatable {
+    struct Model: Identifiable, Codable, Equatable {
         let id: String
         let name: String
         let englishDescription: String
@@ -414,7 +414,12 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
 
     // MARK: - Catalog Loading & Filtering
 
-    private static var cachedCatalog: [Model]?
+    private struct CatalogSnapshot {
+        let visible: [Model]
+        let downloads: [String: Model]
+    }
+
+    private static var cachedCatalog: CatalogSnapshot?
     private static let catalogLock = NSLock()
 
     private static let bundledGigaAM: [Model] = {
@@ -427,11 +432,28 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
     /// Каталог ASR-моделей с поддержкой русского языка.
     /// Сначала берём пользовательски обновлённый `Application Support/Keyboop/models-catalog.json`,
     /// иначе — бандловый `Resources/models-catalog.json`.
-    static var catalog: [Model] {
+    static var catalog: [Model] { catalogSnapshot.visible }
+
+    private static var catalogSnapshot: CatalogSnapshot {
         catalogLock.withLock {
             if let cachedCatalog { return cachedCatalog }
             let bundledIDs = Set(bundledGigaAM.map(\.id))
-            let loaded = sortModels(bundledGigaAM + loadCatalogFromDiskOrBundle().filter { !bundledIDs.contains($0.id) })
+            let available = loadCatalogFromDiskOrBundle()
+            let directory = VoiceController.modelsDir
+            // A cached catalog may already have dropped an installation made by an older app.
+            let installed = inventory(in: directory).filter { $0.installedURL(in: directory) != nil }
+            let receipts = Dictionary(installed.map { ($0.filename, $0) }, uniquingKeysWith: { first, _ in first })
+            let current = available.compactMap { model -> Model? in
+                guard model.installedURL(in: directory) != nil else { return nil }
+                return receipts[model.filename] ?? model
+            }
+            let legacy = bundledASRModels().filter { $0.installedURL(in: directory) != nil }
+            var seen = bundledIDs
+            let visible = sortModels(bundledGigaAM + (current + installed + legacy + available)
+                .filter { seen.insert($0.id).inserted })
+            let downloads = Dictionary((bundledGigaAM + available).map { ($0.id, $0) },
+                                       uniquingKeysWith: { first, _ in first })
+            let loaded = CatalogSnapshot(visible: visible, downloads: downloads)
             cachedCatalog = loaded
             return loaded
         }
@@ -446,12 +468,62 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
            let parsed = decodeRussianASRModels(from: data), !parsed.isEmpty {
             return parsed
         }
-        if let url = Bundle.main.url(forResource: "models-catalog", withExtension: "json"),
-           let data = try? Data(contentsOf: url),
-           let parsed = decodeRussianASRModels(from: data), !parsed.isEmpty {
-            return parsed
+        return bundledASRModels()
+    }
+
+    private static func bundledASRModels() -> [Model] {
+        guard let url = Bundle.main.url(forResource: "models-catalog", withExtension: "json"),
+              let data = try? Data(contentsOf: url), let parsed = decodeRussianASRModels(from: data),
+              !parsed.isEmpty else { return fallbackCatalog }
+        return parsed
+    }
+
+    private static func inventoryDirectory(in directory: URL) -> URL {
+        directory.appendingPathComponent(".asr-inventory", isDirectory: true)
+    }
+
+    // A receipt has no authority outside the same safe single-file namespace as the ASR catalog.
+    private static func receiptName(for model: Model) -> String {
+        SHA256.hash(data: Data(model.filename.utf8)).map { String(format: "%02x", $0) }.joined() + ".json"
+    }
+
+    private static func inventory(in directory: URL) -> [Model] {
+        let root = inventoryDirectory(in: directory)
+        guard (try? root.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false,
+              let files = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        else { return [] }
+        return files.sorted { $0.path < $1.path }.compactMap { file in
+            guard let size = modelFileSize(file), size < 256_000,
+                  let data = try? Data(contentsOf: file), let model = try? JSONDecoder().decode(Model.self, from: data),
+                  !model.hasModelDirectory, validComponent(model.id), validComponent(model.filename),
+                  model.filename.hasSuffix(".gguf"), model.sizeBytes > 0, model.sha256.utf8.count == 64,
+                  model.sha256.allSatisfy({ $0.isASCII && $0.isHexDigit }), file.lastPathComponent == receiptName(for: model),
+                  model.minEngine.map({ compareSemver($0, engineVersion) != .orderedDescending }) ?? true else { return nil }
+            return model
         }
-        return fallbackCatalog
+    }
+
+    private static func remember(_ model: Model, in directory: URL) throws {
+        guard !model.hasModelDirectory else { return }
+        let root = inventoryDirectory(in: directory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        guard try root.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false else {
+            throw CocoaError(.fileWriteFileExists)
+        }
+        let file = root.appendingPathComponent(receiptName(for: model))
+        try JSONEncoder().encode(model).write(to: file, options: .atomic)
+    }
+
+    /// Backfill installations that predate local receipts before publishing a new remote listing.
+    static func publishCatalog(_ encoded: Data) throws {
+        let directory = VoiceController.modelsDir
+        for model in catalog where !model.hasModelDirectory && model.installedURL(in: directory) != nil {
+            try remember(model, in: directory)
+        }
+        let dst = cachedCatalogURL
+        try FileManager.default.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try encoded.write(to: dst, options: .atomic)
+        invalidateCatalogCache()
     }
 
     static func invalidateCatalogCache() {
@@ -668,9 +740,11 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
             let id = canonicalModelID(for: package.id)
             guard seen.insert(id).inserted else { return nil }
             if let family = GigaAMFamily(rawValue: id) { return family.row(selectedID: selectedID, in: directory) }
-            return CatalogRow(id: id, name: package.name,
-                              installed: package.installedURL(in: directory) == nil ? nil : package,
-                              target: package, needsUpdate: false, recommended: recommendedOrder.contains(id),
+            let installed = package.installedURL(in: directory) == nil ? nil : package
+            let target = catalogSnapshot.downloads[id] ?? package
+            return CatalogRow(id: id, name: package.name, installed: installed, target: target,
+                              needsUpdate: installed != nil && target.sha256 != package.sha256,
+                              recommended: recommendedOrder.contains(id),
                               directory: directory)
         }
     }
@@ -859,10 +933,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
             }
             do {
                 let encoded = try JSONSerialization.data(withJSONObject: compact, options: [.prettyPrinted])
-                let dst = Self.cachedCatalogURL
-                try FileManager.default.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try encoded.write(to: dst, options: .atomic)
-                Self.invalidateCatalogCache()
+                try Self.publishCatalog(encoded)
                 let count = Self.catalog.count
                 kbLog("catalog refreshed: \(count) Russian ASR models")
                 DispatchQueue.main.async { completion(.success(count)) }
@@ -972,7 +1043,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
                   done: @escaping (Bool) -> Void) {
         let directory = VoiceController.modelsDir
         let family = GigaAMFamily(rawValue: id)
-        let target = family?.row(selectedID: id, in: directory)?.target ?? Self.model(id: id)
+        let target = family?.row(selectedID: id, in: directory)?.target ?? Self.catalogSnapshot.downloads[id]
         guard let model = target else {
             kbLog("model download unknown id: \(id)")
             DispatchQueue.main.async {
@@ -1084,6 +1155,8 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
             } else {
                 try files.moveItem(at: source, to: dest)
             }
+            try Self.remember(current.model, in: VoiceController.modelsDir)
+            Self.invalidateCatalogCache()
             kbLog("model downloaded+verified: \(current.model.id)")
             finishFamilyInstallation(current)
         } catch {
@@ -1178,7 +1251,9 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
                         return true
                     } catch { return false }
                 }
-                let paths = Self.candidates(for: id)
+                let directory = VoiceController.modelsDir
+                let receipts = Self.inventory(in: directory).filter { $0.id == id }
+                let paths = Self.candidates(for: id) + receipts.compactMap { Self.modelURL($0.filename, in: directory) }
                 guard !paths.isEmpty else { return false }
                 var removed = true
                 for path in Set(paths.map(\.path)) where FileManager.default.fileExists(atPath: path) {
@@ -1192,6 +1267,13 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
                         removed = false
                         kbLog("model delete error \(id): \(error)")
                     }
+                }
+                if removed {
+                    for model in receipts {
+                        try? FileManager.default.removeItem(at: Self.inventoryDirectory(in: directory)
+                            .appendingPathComponent(Self.receiptName(for: model)))
+                    }
+                    Self.invalidateCatalogCache()
                 }
                 return removed
             }

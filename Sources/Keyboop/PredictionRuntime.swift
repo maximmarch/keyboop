@@ -135,6 +135,7 @@ final class PredictionRuntime {
         self.defaults = defaults
         let directory = directory ?? Self.modelDirectory
         self.directory = directory
+        ModelStaging.reap(in: directory, kind: .gguf)
         self.idleSeconds = idleSeconds
         let selectedID = defaults.string(forKey: purpose.modelKey)
         selected = Self.catalog(for: purpose, in: directory).first { $0.id == selectedID } ?? purpose.models[0]
@@ -413,15 +414,14 @@ final class PredictionRuntime {
                 let scoped = source.startAccessingSecurityScopedResource()
                 defer { if scoped { source.stopAccessingSecurityScopedResource() } }
                 let manager = FileManager.default
-                let staging = self.directory.appendingPathComponent(".import-\(id.uuidString)", isDirectory: true)
-                let temporary = staging.appendingPathComponent(source.lastPathComponent)
-                defer { try? manager.removeItem(at: staging) }
                 do {
                     guard try Self.ggufSize(source) != nil else {
                         self.queue.sync { self.completeTransfer(id, error: "invalidGGUF") }
                         return
                     }
-                    try manager.createDirectory(at: staging, withIntermediateDirectories: true)
+                    let owner = try ModelStaging(in: self.directory, kind: .gguf)
+                    defer { withExtendedLifetime(owner) {} }
+                    let temporary = owner.url.appendingPathComponent(source.lastPathComponent)
                     try manager.copyItem(at: source, to: temporary)
                     let current = self.queue.sync {
                         guard self.generation == id else { return false }
@@ -442,17 +442,9 @@ final class PredictionRuntime {
                             model = known
                             try self.installFile(temporary, as: model)
                         } else {
-                            let modelID = Self.customPrefix + hash
-                            let customDirectory = Self.customDirectory(in: self.directory)
-                            let destination = customDirectory.appendingPathComponent(modelID, isDirectory: true)
-                            if let existing = Self.customModel(id: modelID, in: self.directory) {
-                                model = existing
-                            } else {
-                                try manager.createDirectory(at: customDirectory, withIntermediateDirectories: true)
-                                try manager.moveItem(at: staging, to: destination)
-                                model = Self.customModel(id: modelID, file: destination.appendingPathComponent(source.lastPathComponent), bytes: bytes)
-                            }
+                            model = try self.installCustomModel(temporary, bytes: bytes, hash: hash)
                         }
+                        if self.selected.id == model.id { self.stopServer() }
                         self.select(model)
                         self.completeTransfer(id)
                         self.modelFilesChanged(model.id)
@@ -461,6 +453,34 @@ final class PredictionRuntime {
                     self.queue.sync { self.completeTransfer(id, error: "ioError", detail: error.localizedDescription) }
                 }
             }
+        }
+    }
+
+    // Each candidate is a complete, hashed snapshot. Replacing its predecessor also
+    // repairs same-size corruption without hashing gigabytes a second time on the UI queue.
+    private func installCustomModel(_ verified: URL, bytes: Int64, hash: String) throws -> PredictionModel {
+        let manager = FileManager.default
+        let parent = Self.customDirectory(in: directory)
+        try manager.createDirectory(at: parent, withIntermediateDirectories: true)
+        let id = Self.customPrefix + hash
+        return try ModelStaging.withDirectoryLock(parent) {
+            let folder = parent.appendingPathComponent(id, isDirectory: true)
+            try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+            guard try folder.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false else {
+                throw CocoaError(.fileWriteFileExists)
+            }
+            let weights = try manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+                .filter { $0.pathExtension.lowercased() == "gguf" }
+            guard weights.count <= 1 else { throw CocoaError(.fileWriteFileExists) }
+            let destination = weights.first ?? folder.appendingPathComponent(verified.lastPathComponent)
+            if let existing = weights.first {
+                let info = try existing.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard info.isRegularFile == true, info.isSymbolicLink == false else { throw CocoaError(.fileWriteFileExists) }
+            }
+            guard Darwin.rename(verified.path, destination.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            return Self.customModel(id: id, file: destination, bytes: bytes)
         }
     }
 
@@ -569,7 +589,7 @@ final class PredictionRuntime {
     private var isInstalled: Bool { Self.isInstalled(selected, in: directory) }
 
     private func select(_ model: PredictionModel) {
-        guard selected.id != model.id else { return }
+        guard selected.id != model.id else { selected = model; return }
         stopServer()
         selected = model
         defaults.set(model.id, forKey: purpose.modelKey)
@@ -582,8 +602,9 @@ final class PredictionRuntime {
 
     private func refreshLibrary(changedID: String) {
         if selected.id == changedID {
+            stopServer()
+            if let updated = Self.customModel(id: changedID, in: directory) { selected = updated }
             if !isInstalled {
-                stopServer()
                 if !purpose.models.contains(where: { $0.id == selected.id }) { select(purpose.models[0]) }
             }
             reconfigure()

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Confirm dictated text and its final caret position before sending Return. Cancel pending typing corrections on focus or caret changes, preserve Space when a snippet form cannot open, and use physical keys for remote desktop corrections.
+- Keep external proofreading credentials separate by server origin. Protect spelled-out quantities in Russian and English proofreading, preserve unreadable site rules, and isolate Chrome channel context.
+- Keep audio saving off after a failed purge, finalize the open call segment on cooperative termination, and report a silent system track alongside the transcript. Keep the dictation timer and live text with their recording session and resolve historical clip durations in the background.
+- Repair damaged local GGUF weights on reimport, retain installed speech models across catalog updates, and reclaim abandoned model staging directories. Checkpoint personal prediction during continuous typing and share one sync writer per Mac across app variants.
+- Keep a prepared update available after its banner disappears, track successful checks independently of errors, and identify compatible beta releases from the appcast.
+
 - Verify the field and expected suffix before deferred replacements. Keep modified shortcuts available to the target app. Deliver consecutive dictations in recording order and offer the finished text when the field changes.
 - Isolate call capture and conversion by session, recover usable speech after microphone loss, mix media tracks when available, and handle unsupported decoders without terminating the application.
 - Preserve personal files when repairing speech models, recover abandoned downloads, and protect audio attachments and personal history across interrupted writes or unavailable keys.

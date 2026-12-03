@@ -112,3 +112,25 @@ queue.asyncAfter(deadline: .now() + .milliseconds(50)) { saved.signal() }
 precondition(saved.wait(timeout: .now() + .seconds(2)) == .success)
 precondition(!FileManager.default.fileExists(atPath: url.path))
 print("Personal prediction: context, decay, verified input, deduplication, restart, off and reset checks passed")
+
+// Continuous typing must checkpoint before the typist pauses. Normal exit must flush the
+// final edit even when its timer is still pending.
+let busyURL = location.appendingPathComponent("busy.json")
+let busy = PersonalPredictionStore(url: busyURL, queue: queue, saveDelay: .milliseconds(150))
+busy.setEnabled(true)
+queue.sync {}
+let busySession = busy.session!
+let deadline = DispatchTime.now() + .seconds(3)
+repeat {
+    busy.record(heard("макет", after: ["завтра", "пришлю"]), session: busySession)
+    Thread.sleep(forTimeInterval: 0.025)
+} while !FileManager.default.fileExists(atPath: busyURL.path) && DispatchTime.now() < deadline
+precondition(FileManager.default.fileExists(atPath: busyURL.path))
+for _ in 0..<3 { busy.record(heard("смету", after: ["сегодня", "пришлю"]), session: busySession) }
+busy.flush()
+busy.flush()
+let atExit = PersonalPredictionStore(url: busyURL, queue: queue)
+atExit.setEnabled(true)
+queue.sync {}
+precondition(atExit.snapshot()?.nextWord(after: ["сегодня", "пришлю"], at: now) == "смету")
+print("PASS uninterrupted typing checkpoint and immediate clean-exit reload")

@@ -8,3 +8,6 @@ sources=(Sources/Keyboop/{WordCompletionIndex,PredictionReferenceIndex,PersonalP
 swiftc -O -swift-version 5 -module-cache-path "$test_dir/modules" \
   "${sources[@]}" Tests/PersonalPrediction/main.swift -o "$test_dir/tests"
 "$test_dir/tests"
+swiftc -swift-version 5 -module-cache-path "$test_dir/modules" \
+  Sources/Keyboop/FocusLayoutPredictor.swift Tests/PersonalPrediction/FocusLayout/main.swift -o "$test_dir/focus"
+"$test_dir/focus"

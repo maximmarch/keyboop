@@ -43,6 +43,10 @@ final class VoiceHistory {
 
     func resumePendingCleanup() {
         queue.async { [self] in
+            if settings.voiceAudioPurgePending, !settings.voiceSaveAudio {
+                _ = purgeRequestedAudio()
+                return
+            }
             guard FileManager.default.fileExists(atPath: VoiceHistoryArchive.cleanupURL(for: fileURL).path) else { return }
             ensureLoaded()
             _ = commit(archive.entries)
@@ -78,7 +82,7 @@ final class VoiceHistory {
                      kind: HistoryKind = .imported, sessionID: String? = nil, recoveredSegments: [String]? = nil,
                      completion: @escaping (VoiceHistorySaveResult) -> Void) {
         enqueue(Entry(date: Date(), text: text, audio: clip.map { _ in UUID().uuidString }, wave: clip?.wave,
-                      kind: kind, app: fileName, sessionID: sessionID, recoveredSegments: recoveredSegments),
+                      audioDuration: clip?.duration, kind: kind, app: fileName, sessionID: sessionID, recoveredSegments: recoveredSegments),
                 clip: clip, completion: completion)
     }
 
@@ -86,6 +90,7 @@ final class VoiceHistory {
                          completion: @escaping (VoiceHistorySaveResult) -> Void) {
         queue.async { [self] in
             ensureLoaded()
+            if settings.voiceAudioPurgePending, !settings.voiceSaveAudio { _ = purgeRequestedAudio() }
             // A replay may keep an older attachment. Only materialize this one
             // if its own UUID survives merging, retention and current preferences.
             func publish(_ entries: [Entry]) -> VoiceHistorySaveResult {
@@ -107,7 +112,7 @@ final class VoiceHistory {
             } else if settings.voiceHistoryEnabled {
                 var proposed = archive.entries
                 var entry = entry
-                if !settings.voiceSaveAudio { entry.audio = nil; entry.wave = nil }
+                if !settings.voiceSaveAudio { entry.audio = nil; entry.wave = nil; entry.audioDuration = nil }
                 // A verified silent full call needs no empty card. A prior partial card was
                 // reconciled above. Commit still verifies the on-disk snapshot before cleanup.
                 if entry.kind != .call || !entry.text.isEmpty || entry.audio != nil { proposed.append(entry) }
@@ -134,6 +139,7 @@ final class VoiceHistory {
                 guard let index = entries.firstIndex(where: { $0.kind == .dictation && $0.sessionID == id && $0.audio == nil }) else { return }
                 entries[index].audio = id
                 entries[index].wave = clip.wave
+                entries[index].audioDuration = clip.duration
                 let result = commit(entries, newClip: (id: id, write: { try VoiceClips.write(clip, id: id) }))
                 if result != .saved { kbLog("voice history: dictation text saved without its audio attachment") }
             }
@@ -163,22 +169,29 @@ final class VoiceHistory {
             try data.write(to: url, options: .atomic)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }, deleteClip: VoiceClips.removeUnreferenced)
-        if changed && result == .saved { notifyChanged() }
+        if changed && (result == .saved || result == .audioCleanupPending) { notifyChanged() }
         return result
     }
 
     func forgetAudio(completion: @escaping (VoiceHistorySaveResult) -> Void) {
         queue.async { [self] in
-            ensureLoaded()
-            let result = commit(archive.entries.map {
-                guard !$0.isClipboard else { return $0 }
-                var entry = $0
-                entry.audio = nil
-                entry.wave = nil
-                return entry
-            }, discoverLegacyAudio: true)
+            let result = purgeRequestedAudio()
             DispatchQueue.main.async { completion(result) }
         }
+    }
+
+    private func purgeRequestedAudio() -> VoiceHistorySaveResult {
+        ensureLoaded()
+        let result = commit(archive.entries.map {
+            guard !$0.isClipboard else { return $0 }
+            var entry = $0
+            entry.audio = nil
+            entry.wave = nil
+            entry.audioDuration = nil
+            return entry
+        }, discoverLegacyAudio: true)
+        if result == .saved { settings.voiceAudioPurgePending = false }
+        return result
     }
 
     func countOlder(thanMinutes mins: Int) -> Int {

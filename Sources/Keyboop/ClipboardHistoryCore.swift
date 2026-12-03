@@ -24,6 +24,7 @@ struct HistoryEntry: Codable, Equatable {
     var audio: String? = nil
     /// Огибающая для волны, 64 значения 0…15.
     var wave: [UInt8]? = nil
+    var audioDuration: TimeInterval? = nil
     /// nil у записей, сделанных до появления буфера в истории: все они диктовки.
     var kind: HistoryKind? = nil
     /// Источник для подписи и поиска: имя программы у записи буфера, имя файла у импорта.
@@ -50,7 +51,7 @@ struct HistoryEntry: Codable, Equatable {
 }
 
 extension HistoryEntry {
-    private enum CodingKeys: String, CodingKey { case date, text, audio, wave, kind, app, sessionID, recoveredSegments, earlierCallText }
+    private enum CodingKeys: String, CodingKey { case date, text, audio, wave, audioDuration, kind, app, sessionID, recoveredSegments, earlierCallText }
 
     /// Чтение написано руками ради одного: неизвестное значение `kind` из более новой версии
     /// читается как nil (диктовка), а не роняет ВСЮ историю. `VoiceHistory.load()` оборачивает
@@ -62,6 +63,7 @@ extension HistoryEntry {
         text = try c.decode(String.self, forKey: .text)
         audio = try c.decodeIfPresent(String.self, forKey: .audio)
         wave = try c.decodeIfPresent([UInt8].self, forKey: .wave)
+        audioDuration = try c.decodeIfPresent(TimeInterval.self, forKey: .audioDuration)
         kind = (try? c.decodeIfPresent(HistoryKind.self, forKey: .kind)) ?? nil
         app = try c.decodeIfPresent(String.self, forKey: .app)
         sessionID = try c.decodeIfPresent(String.self, forKey: .sessionID)
@@ -170,14 +172,14 @@ enum HistoryPolicy {
             }
             updated[index] = HistoryEntry(date: existing.date, text: text,
                                           audio: allowAudio ? entry.audio : nil, wave: allowAudio ? entry.wave : nil,
-                                          kind: .call, app: entry.app, sessionID: id, recoveredSegments: entry.recoveredSegments,
+                                          audioDuration: allowAudio ? entry.audioDuration : nil, kind: .call, app: entry.app, sessionID: id, recoveredSegments: entry.recoveredSegments,
                                           earlierCallText: entry.recoveredSegments == nil ? nil : earlier)
             return updated
         }
         guard allowAudio, existing.audio == nil, entry.audio != nil else { return entries }
         var updated = entries
         updated[index] = HistoryEntry(date: existing.date, text: entry.text.isEmpty ? existing.text : entry.text, audio: entry.audio, wave: entry.wave,
-                                      kind: .call, app: existing.app, sessionID: id)
+                                      audioDuration: entry.audioDuration, kind: .call, app: existing.app, sessionID: id)
         return updated
     }
 

@@ -160,3 +160,14 @@ precondition(!SageCorrectionText.preservesDictationFacts("do not send", "Do send
 precondition(!SageCorrectionText.preservesDictationFacts("don’t send", "Do send."))
 precondition(SageCorrectionText.preservesDictationFacts("don't send", "Don’t send."))
 precondition(!SageCorrectionText.preservesDictationFacts("поменяй file_ID", "Поменяй другой файл."))
+
+
+let days = "Согласовали два дня на проверку проекта."
+let changedDays = "Согласовали три дня на проверку проекта."
+precondition(SageCorrectionText.validatedDictation(changedDays, for: days) == nil)
+precondition(!SageCorrectionText.preservesDictationFacts(days, changedDays))
+precondition(SageCorrectionText.preservesDictationFacts("согласовали два дня", "Согласовали два дня!"))
+precondition(!SageCorrectionText.preservesDictationFacts("Пять часов и три дня", "Три часа и пять дней"))
+precondition(!SageCorrectionText.preservesDictationFacts("двумя часами", "тремя часами"))
+precondition(!SageCorrectionText.preservesDictationFacts("one week and two days", "one day and two weeks"))
+precondition(SageCorrectionText.preservesDictationFacts("twenty-one days", "Twenty-one days."))

@@ -243,7 +243,6 @@ final class VoiceController {
                 if !job.isCancelled { self?.loadModelIfNeeded(activeId) }
             }
             if abortStart { VoiceGate.set(false); sessionForcePostProcess = false; setState(.idle); return }
-            MicVolume.raiseIfEnabled()
             do {
                 self.recordingSessionToken &+= 1
                 let sessionToken = self.recordingSessionToken
@@ -414,7 +413,7 @@ final class VoiceController {
             if wantProofreading, SageCorrectionText.supports(cleaned),
                await MainActor.run(body: { self.shouldProofread(gen) }) {
                 await MainActor.run {
-                    VoiceIndicator.shared.showProcessing(L10n.t("voice.sage.checking"))
+                    if !self.recorder.isRecording { VoiceIndicator.shared.showProcessing(L10n.t("voice.sage.checking")) }
                 }
                 let sageStart = ProcessInfo.processInfo.systemUptime
                 corrected = await SageRuntime.shared.correctDictation(cleaned) {
@@ -431,7 +430,7 @@ final class VoiceController {
                 }
                 if shouldRunLLM {
                     await MainActor.run {
-                        VoiceIndicator.shared.showProcessing(L10n.t("voice.enhancing"))
+                        if !self.recorder.isRecording { VoiceIndicator.shared.showProcessing(L10n.t("voice.enhancing")) }
                     }
                     switch await VoicePostProcessor.shared.process(
                         finalText,
@@ -698,7 +697,7 @@ final class VoiceController {
         switch s {
         case .recording:
             if settings.voiceDuck { SystemVolume.duck(to: Float(settings.voiceDuckLevel) / 100) }
-            VoiceIndicator.shared.showRecording()
+            VoiceIndicator.shared.showRecording(session: recordingSessionToken)
         case .processing:
             SystemVolume.restore()          // распознавание идёт в фоне, слушать музыку уже можно
             VoiceIndicator.shared.showProcessing()
@@ -1334,7 +1333,7 @@ final class VoiceController {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.recordingSessionToken == sessionToken, self.recorder.isRecording,
                   self.liveLock.withLock({ self.lastLiveHudText == text }) else { return }
-            VoiceIndicator.shared.showLive(text)
+            VoiceIndicator.shared.showLive(text, session: sessionToken)
         }
     }
 }

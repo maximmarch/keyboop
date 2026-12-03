@@ -85,7 +85,7 @@ enum VoicePostProcessError: Error {
 final class VoicePostProcessor {
     static let shared = VoicePostProcessor()
 
-    static let defaultBaseURL = "http://127.0.0.1:11434/v1"
+    static let defaultBaseURL = PostProcessResponsePolicy.defaultBaseURL
     static let defaultLocalModel = "llama3.2"
     private static let managedSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -260,7 +260,7 @@ final class VoicePostProcessor {
             case .local:
                 let url = baseURL ?? s.voicePostProcessBaseURL
                 let mdl = model ?? s.voicePostProcessModel
-                let key = apiKey ?? s.voicePostProcessAPIKey
+                let key = apiKey ?? PostProcessCredential.shared.value(for: url)
                 rawOutput = try await runLocalOpenAI(
                     baseURL: url,
                     model: mdl,

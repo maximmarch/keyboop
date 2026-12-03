@@ -211,13 +211,13 @@ enum TextReplacer {
 
     /// Complete a short edit before returning the physical delimiter from the event tap.
     /// Longer edits are queued after delivering the delimiter. No Accessibility read occurs here.
-    static func replaceBeforeBoundary(suffix: String, with text: String, post: ((CGEvent) -> Void)?) -> Bool {
+    static func replaceBeforeBoundary(suffix: String, with text: String, remote: Bool, post: ((CGEvent) -> Void)?) -> Bool {
         if let applied = replaceInOwnField(suffix: suffix, alternate: nil, with: text, thenReturn: false) {
             return applied
         }
         guard let post, !SpotlightWatch.isOpen,
               suffix.utf16.prefix(65).count <= 64, text.utf16.prefix(257).count <= 256 else { return false }
-        return replaceInline(deleteCount: suffix.count, with: text, post: post)
+        return replaceInline(deleteCount: suffix.count, with: text, remote: remote, post: post)
     }
 
     static func replaceChecked(suffix: String, alternate: String? = nil, with text: String,
@@ -240,12 +240,20 @@ enum TextReplacer {
     private static func performWrite(text: String, suffix: String?, alternate: String?, settle: UInt32, target: Target,
                                      requireCaret: Bool, thenReturn: Bool, returnMods: CGEventFlags) -> Bool {
         let pid: pid_t
+        let selected: Bool
         let source = CGEventSource(stateID: .privateState)
         if let suffix {
             if settle > 0 { usleep(settle) }
             guard let site = target.replacementSite(suffix, alternate: alternate) else { return false }
-            pid = site.pid
-            if site.selected {
+            (pid, selected) = site
+        } else {
+            guard let receiver = target.validatedPID(requireCaret: requireCaret) else { return false }
+            (pid, selected) = (receiver, false)
+        }
+        let remote = (NSRunningApplication(processIdentifier: pid)?.bundleIdentifier).map(isRemoteDesktopBundleID) ?? false
+        guard let input = replacementKeys(deleteCount: 0, text: text, remote: remote) else { return false }
+        if let suffix {
+            if selected {
                 guard target.generationIsCurrent, postKey(forwardDeleteKey, source: source, pid: pid) else { return false }
                 usleep(1800)
             }
@@ -255,15 +263,19 @@ enum TextReplacer {
                 usleep(1800)
             }
             guard target.validatedPID() == pid else { return false }
-        } else {
-            guard let receiver = target.validatedPID(requireCaret: requireCaret) else { return false }
-            pid = receiver
         }
-        guard typeUnicode(text, source: source, pid: pid, target: target) else { return false }
+        for (i, key) in input.enumerated() {
+            guard target.canContinue(at: i, pid: pid) else { return false }
+            if let chunk = key.unicode {
+                guard postUnicodeChunkChecked(chunk, flags: key.flags, source: source, pid: pid) else { return false }
+            } else {
+                guard postKey(key.code, source: source, mods: key.flags, pid: pid) else { return false }
+            }
+            usleep(800)
+        }
         if thenReturn {
-            usleep(1800)
-            guard target.validatedPID() == pid, postKey(returnKey, source: source, mods: returnMods, pid: pid) else {
-                return false
+            return target.submitConfirmedInsertion(text) { receiver in
+                receiver == pid && postKey(returnKey, source: source, mods: returnMods, pid: receiver)
             }
         }
         return true
@@ -308,27 +320,20 @@ enum TextReplacer {
     /// F5: `IsSecureEventInputEnabled()` стоит до ~44мс на холодную — в колбэке его НЕ зовём,
     /// вызывающий проверяет заранее (Engine держит поллер secure input).
     @discardableResult
-    static func replaceInline(deleteCount n: Int, with text: String, post: (CGEvent) -> Void) -> Bool {
-        guard n >= 0, let src = inlineSource else { return false }
+    static func replaceInline(deleteCount n: Int, with text: String, remote: Bool = false, post: (CGEvent) -> Void) -> Bool {
+        guard n >= 0, let src = inlineSource, !SpotlightWatch.isOpen || n == 0,
+              let input = replacementKeys(deleteCount: n, text: text, remote: remote) else { return false }
         var batch: [CGEvent] = []
-        batch.reserveCapacity(n * 2 + 6)
-        // An inline callback cannot verify an autocomplete selection without blocking the tap.
-        guard !SpotlightWatch.isOpen || n == 0 else { return false }
-        for _ in 0..<n {
+        batch.reserveCapacity(input.count * 2)
+        for key in input {
             for down in [true, false] {
-                guard let e = CGEvent(keyboardEventSource: src, virtualKey: backspaceKey, keyDown: down) else { return false }
-                e.flags = []
+                guard let e = CGEvent(keyboardEventSource: src, virtualKey: key.code, keyDown: down) else { return false }
+                e.flags = key.flags
                 e.setIntegerValueField(.eventSourceUserData, value: kbSyntheticMarker)
-                batch.append(e)
-            }
-        }
-        for chunk in TextEventUnits.packets(text) {
-            for down in [true, false] {
-                guard let e = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: down) else { return false }
-                e.flags = []
-                e.setIntegerValueField(.eventSourceUserData, value: kbSyntheticMarker)
-                chunk.withUnsafeBufferPointer {
-                    e.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress)
+                if let chunk = key.unicode {
+                    chunk.withUnsafeBufferPointer {
+                        e.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress)
+                    }
                 }
                 batch.append(e)
             }
@@ -336,6 +341,26 @@ enum TextReplacer {
         guard !batch.isEmpty else { return false }
         for e in batch { post(e) }   // всё построено — отправляем разом
         return true
+    }
+
+    struct TextKey {
+        let code: CGKeyCode
+        let flags: CGEventFlags
+        let unicode: [UInt16]?
+    }
+
+    /// Prepare the complete replacement before allowing even the first Backspace.
+    static func replacementKeys(deleteCount: Int, text: String, remote: Bool) -> [TextKey]? {
+        guard deleteCount >= 0 else { return nil }
+        let replacement: [TextKey]
+        if remote {
+            let keys = DynamicKeymap.physicalKeys(for: text)
+            guard keys.count == text.count else { return nil }
+            replacement = keys.map { TextKey(code: CGKeyCode($0.keyCode), flags: $0.shift ? .maskShift : [], unicode: nil) }
+        } else {
+            replacement = TextEventUnits.packets(text).map { TextKey(code: 0, flags: [], unicode: $0) }
+        }
+        return Array(repeating: TextKey(code: backspaceKey, flags: [], unicode: nil), count: deleteCount) + replacement
     }
 
     /// `mods` — модификаторы для отправки (авто-Enter: разные приложения шлют по разным сочетаниям).
@@ -444,32 +469,6 @@ enum TextReplacer {
         e.flags = []
         e.setIntegerValueField(.eventSourceUserData, value: kbSyntheticMarker)
         e.post(tap: synthPostTap)
-    }
-
-    /// ЗАМЕНИТЬ ТЕКСТ ВЫДЕЛЕННОГО ОБЪЕКТА НА ХОЛСТЕ (Figma, задача 249, 11.09.2026).
-    ///
-    /// Печать строки как Unicode. Лимит ~20 UTF-16 единиц на событие → бьём по 12.
-    private static func typeUnicode(_ string: String, source: CGEventSource?, pid: pid_t, target: Target) -> Bool {
-        if let bid = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier, isRemoteDesktopBundleID(bid) {
-            let keys = DynamicKeymap.physicalKeys(for: string)
-            if keys.count == string.count {
-                for (i, key) in keys.enumerated() {
-                    guard target.canContinue(at: i, pid: pid),
-                          postKey(CGKeyCode(key.keyCode), source: source, mods: key.shift ? .maskShift : [], pid: pid)
-                    else { return false }
-                    usleep(800)
-                }
-                return true
-            }
-        }
-        for (i, chunk) in TextEventUnits.packets(string).enumerated() {
-            guard target.canContinue(at: i, pid: pid),
-                  postUnicodeChunkChecked(chunk, flags: [], source: source, pid: pid) else {
-                return false
-            }
-            usleep(800)
-        }
-        return true
     }
 
     /// Пара keyDown/keyUp с Unicode-строкой; false — событие не создалось (ничего из пары не ушло).

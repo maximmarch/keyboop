@@ -1,6 +1,8 @@
 import Foundation
 
 enum PostProcessResponsePolicy {
+    static let defaultBaseURL = "http://127.0.0.1:11434/v1"
+
     static func makeChatCompletionsURL(from rawBaseURL: String) -> URL? {
         var s = rawBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return nil }

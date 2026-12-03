@@ -155,6 +155,7 @@ final class AudioRecorder: NSObject {
         // сообщения. Пять попыток подряд с RMS=0.0000 и полная тишина в ответ. Счётчик обнуляется
         // там, где ему и место: при живом сигнале (см. ниже, alive → deadStrikes = 0).
         if let s = session, s.isRunning, pinnedUID == AppSettings.shared.voiceMicUID {
+            MicVolume.raiseIfEnabled(onUID: activeDeviceUID)
             setCapturing(true)
             armWatchdog()   // сторож и на тёплом пути: ловит «сессия жива, но буферы умерли»
             kbLog("voice rec: мгновенный старт (тёплая сессия)")
@@ -163,6 +164,11 @@ final class AudioRecorder: NSObject {
         if session != nil { releaseEngine() }   // тёплая, но устаревшая (сменили микрофон) — сносим
         try buildEngine()
         setCapturing(true)
+    }
+
+    static func inputDevice(preferredUID uid: String) -> AVCaptureDevice? {
+        let selected = uid.isEmpty ? AudioDevices.systemDefaultInputUID() : uid
+        return selected.flatMap { AVCaptureDevice(uniqueID: $0) } ?? AVCaptureDevice.default(for: .audio)
     }
 
     /// Собрать СВЕЖУЮ capture-сессию на выбранном устройстве.
@@ -175,26 +181,12 @@ final class AudioRecorder: NSObject {
         // 1. Устройство. НИКАКОГО AudioDevices.inputs() на пути старта (перечисление CoreAudio с
         //    Bluetooth занимает сотни мс — регресс 0.2.53); AVCaptureDevice(uniqueID:) — прямой lookup.
         let uid = forceUID ?? (ignorePin ? "" : AppSettings.shared.voiceMicUID)
-        // Пусто = «системный по умолчанию». Спрашиваем СИСТЕМУ (CoreAudio), а не AVFoundation:
-        // её `default(for: .audio)` не следует за выбором в Настройках → Звук → Вход, из-за чего
-        // AirPods и Continuity не подхватывались (репорт #23). Один быстрый запрос свойства, без
-        // перечисления устройств — то самое, что в 0.2.53 стоило сотни мс на Bluetooth.
-        var picked: AVCaptureDevice? = uid.isEmpty ? nil : AVCaptureDevice(uniqueID: uid)
-        if uid.isEmpty, let sysUID = AudioDevices.systemDefaultInputUID() {
-            picked = AVCaptureDevice(uniqueID: sysUID)
-            // Доказательство вместо веры: если два источника расходятся, это ровно тот случай, ради
-            // которого правка и делалась, и в багрепорте он будет виден. Пишем только при
-            // расхождении — на совпадении строка была бы шумом.
-            if let avDefault = AVCaptureDevice.default(for: .audio), avDefault.uniqueID != sysUID {
-                kbLog("voice rec: система выбрала «\(picked?.localizedName ?? "?")», AVFoundation предлагала «\(avDefault.localizedName)» — берём системный")
-            }
-        }
-        guard let device = picked ?? AVCaptureDevice.default(for: .audio) else {
+        guard let device = Self.inputDevice(preferredUID: uid) else {
             self.session = nil
             kbLog("voice rec: нет ни одного входного устройства")
             throw NSError(domain: "keyboop.voice", code: 1)
         }
-        if !uid.isEmpty, picked == nil {
+        if !uid.isEmpty, device.uniqueID != uid {
             kbLog("voice rec: выбранный микрофон недоступен → системный по умолчанию")
         }
 
@@ -250,6 +242,7 @@ final class AudioRecorder: NSObject {
         // фриза чужого ввода. Что сессия реально поднялась, проверяем в самом задании и, отдельно,
         // сторожем первого буфера (2с) — он уже умеет пересобирать и сдаваться.
         self.session = session
+        MicVolume.raiseIfEnabled(onUID: device.uniqueID)
         sessionQueue.async { [weak self] in
             session.startRunning()
             guard !session.isRunning else { return }

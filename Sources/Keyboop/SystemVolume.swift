@@ -16,6 +16,7 @@ enum SystemVolume {
     private static let ducker = OutputVolumeDucker(outputs: channels, read: read, write: write)
     static func duck(to level: Float) { ducker.duck(to: level) }
     static func restore() { ducker.restore() }
+    static func restoreForTermination() { ducker.restoreImmediately() }
 
     private static func channels() -> [OutputVolumeChannel] {
         guard let device = defaultOutputDevice() else { return [] }
@@ -114,6 +115,11 @@ final class OutputVolumeDucker {
             changes[channel] = change
         }
         fade()
+    }
+
+    func restoreImmediately() {
+        restore()
+        if restoring { advance(to: 1) }
     }
 
     private func fade() {

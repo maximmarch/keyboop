@@ -15,9 +15,8 @@ private struct SnippetContextSnapshot {
     let input: TextReplacer.Target.Snapshot
     let caretRect: NSRect?
 
-    static func captureCurrent() -> SnippetContextSnapshot? {
+    static func captureCurrent(input: TextReplacer.Target.Snapshot) -> SnippetContextSnapshot? {
         guard let front = NSWorkspace.shared.frontmostApplication,
-              let input = TextReplacer.Target.snapshot(readCaret: true),
               input.receiver == front.processIdentifier,
               input.selection?.length == 0 else { return nil }
         let own = front.processIdentifier == ProcessInfo.processInfo.processIdentifier
@@ -41,67 +40,71 @@ final class SnippetInsertionCoordinator {
     static let shared = SnippetInsertionCoordinator()
 
     private let stateLock = NSLock()
-    private var _isFormActive = false
+    private enum FormState { case idle, opening, visible }
+    private var state: FormState = .idle
 
     private var activeForm: SnippetFormController?
     private var activeSnapshot: SnippetContextSnapshot?
-    private var pendingTrigger: String = ""
-    private var pendingWhitespace: String = " "
     private var completionHandler: ((SnippetInsertionOutcome?) -> Void)?
 
     /// Потокобезопасный флаг для CGEventTap: пока открыта форма сниппета, блокируем авто-замены и ре-триггеры.
     var isFormActive: Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return _isFormActive
+        return state == .visible
     }
 
-    private func setFormActive(_ active: Bool) {
+    private func setState(_ newState: FormState) {
         stateLock.lock()
-        _isFormActive = active
+        state = newState
         stateLock.unlock()
     }
 
     func beginInteractiveExpansion(
         snippet: SnippetV2,
-        trigger: String,
-        whitespace: String,
+        boundary: InputEventPolicy.InteractiveSnippetBoundary,
         completion: @escaping (SnippetInsertionOutcome?) -> Void
-    ) {
-        // Ставим флаг немедленно (синхронно до выхода из тапа), чтобы следующие нажатия не ушли мимо.
+    ) -> Bool {
         stateLock.lock()
-        if _isFormActive {
-            stateLock.unlock()
-            completion(nil)
-            return
-        }
-        _isFormActive = true
+        guard state == .idle else { stateLock.unlock(); return false }
+        state = .opening
         stateLock.unlock()
 
         let activation = TextReplacer.Target.capture(readCaret: false)
-        DispatchQueue.main.async { [weak self] in
-            self?.presentOnMain(snippet: snippet, trigger: trigger, whitespace: whitespace, activation: activation, completion: completion)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            // The triggering Space may still be travelling to the editor. The form
+            // must never take keyboard focus before the physical key has landed.
+            var input: TextReplacer.Target.Snapshot?
+            for attempt in 0..<5 {
+                guard activation.generationIsCurrent else { break }
+                if attempt > 0 { Thread.sleep(forTimeInterval: 0.015) }
+                input = activation.replacementSnapshot(boundary.editorSuffix)
+                if input != nil { break }
+            }
+            let captured = input
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard activation.generationIsCurrent, let captured,
+                      let snapshot = SnippetContextSnapshot.captureCurrent(input: captured),
+                      activation.generationIsCurrent else {
+                    self.setState(.idle)
+                    completion(nil)
+                    return
+                }
+                self.presentOnMain(snippet: snippet, boundary: boundary, snapshot: snapshot, completion: completion)
+            }
         }
+        return true
     }
 
     private func presentOnMain(
         snippet: SnippetV2,
-        trigger: String,
-        whitespace: String,
-        activation: TextReplacer.Target,
+        boundary: InputEventPolicy.InteractiveSnippetBoundary,
+        snapshot: SnippetContextSnapshot,
         completion: @escaping (SnippetInsertionOutcome?) -> Void
     ) {
-        guard activation.generationIsCurrent, let snapshot = SnippetContextSnapshot.captureCurrent(),
-              activation.generationIsCurrent else {
-            kbLog("snippet-form: не удалось захватить контекст ввода — отмена")
-            setFormActive(false)
-            completion(nil)
-            return
-        }
-
         if !SecureInputPolicy.canWrite("snippet-form-open") {
-            kbLog("snippet-form: Secure Input активен в \(snapshot.bundleID) — форма не показана")
-            setFormActive(false)
+            setState(.idle)
             AppBanner.shared.show(
                 title: L10n.t("snip.form.abortTitle"),
                 body: L10n.t("snip.form.abortSecure"),
@@ -111,15 +114,14 @@ final class SnippetInsertionCoordinator {
             return
         }
 
+        setState(.visible)
         activeSnapshot = snapshot
-        pendingTrigger = trigger
-        pendingWhitespace = whitespace
         completionHandler = completion
 
         let form = SnippetFormController(
             snippet: snippet,
             onConfirm: { [weak self] renderedText in
-                self?.handleConfirm(renderedText: renderedText)
+                self?.handleConfirm(renderedText: renderedText, boundary: boundary)
             },
             onCancel: { [weak self] in
                 self?.handleCancel()
@@ -129,13 +131,13 @@ final class SnippetInsertionCoordinator {
         form.show(nearCaretRect: snapshot.caretRect)
     }
 
-    private func handleConfirm(renderedText: String) {
+    private func handleConfirm(renderedText: String, boundary: InputEventPolicy.InteractiveSnippetBoundary) {
         guard let snapshot = activeSnapshot else {
             finishSession(with: nil)
             return
         }
-        let trigger = pendingTrigger
-        let ws = pendingWhitespace
+        let trigger = boundary.trigger
+        let ws = boundary.whitespace
         activeForm = nil
 
         guard !renderedText.isEmpty else {
@@ -174,7 +176,7 @@ final class SnippetInsertionCoordinator {
 
             let finalPayload = renderedText + glue
             let target = TextReplacer.Target.capture(matching: snapshot.input)
-            TextReplacer.replaceChecked(suffix: trigger, with: finalPayload, target: target, settle: 55_000) { [weak self] applied in
+            TextReplacer.replaceChecked(suffix: boundary.editorSuffix, with: finalPayload, target: target, settle: 55_000) { [weak self] applied in
                 guard applied else {
                     self?.reportAbort(failure: .fieldChanged, bundleID: snapshot.bundleID, text: renderedText)
                     self?.finishSession(with: nil)
@@ -191,34 +193,16 @@ final class SnippetInsertionCoordinator {
             finishSession(with: nil)
             return
         }
-        let ws = pendingWhitespace
         activeForm = nil
-
-        restoreFocusAndRun(snapshot: snapshot) { [weak self] in
-            guard let self else { return }
-            // Проглоченный пробел восстанавливаем только если остались в том же окне/поле.
-            // Enter и Tab после отмены НЕ пересылаем, чтобы не отправить неготовый триггер в чат.
-            if ws == " ", self.verifyTargetContext(snapshot: snapshot) == nil {
-                let target = TextReplacer.Target.capture(matching: snapshot.input)
-                TextReplacer.insert(" ", target: target) { [weak self] applied in
-                    if applied { kbLog("snippet-form: отмена, пробел восстановлен в \(snapshot.bundleID)") }
-                    self?.finishSession(with: nil)
-                }
-            } else {
-                kbLog("snippet-form: отмена, триггер сохранён в \(snapshot.bundleID)")
-                self.finishSession(with: nil)
-            }
-        }
+        restoreFocusAndRun(snapshot: snapshot) { [weak self] in self?.finishSession(with: nil) }
     }
 
     private func finishSession(with outcome: SnippetInsertionOutcome?) {
         let cb = completionHandler
         activeForm = nil
         activeSnapshot = nil
-        pendingTrigger = ""
-        pendingWhitespace = " "
         completionHandler = nil
-        setFormActive(false)
+        setState(.idle)
         cb?(outcome)
     }
 

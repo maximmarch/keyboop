@@ -80,7 +80,7 @@ final class AudioImporter {
         running = true; cancelRequested = false
         self.completion = completion
         let name = recoveredCall.map {
-            String(format: L10n.t(recoveredSegments == nil ? "call.recoveredSource" : "call.partialSource"), $0.app)
+            String(format: L10n.t(recoveredSegments == nil ? "call.recoveredSource" : "call.partialSource"), $0.sourceName)
         } ?? url.lastPathComponent
         progress = Progress(fileName: name, processed: 0, total: 0, remaining: nil)
         lock.unlock()
@@ -279,7 +279,7 @@ final class AudioImporter {
         var clip: VoiceClips.Prepared?
         if hasCompleteAudio, recoveredCall?.audioIncomplete != true || recoveredSegments != nil, let u = tmp,
            Self.hasCompleteAudio(at: u, frames: capturedFrames), let raw = try? Data(contentsOf: u), let envelope {
-            clip = VoiceClips.prepareEncoded(raw, wave: envelope.finish())
+            clip = VoiceClips.prepareEncoded(raw, wave: envelope.finish(), duration: Double(capturedFrames) / Double(AudioImportPolicy.sampleRate))
         }
         let missingAudio = saveAudio && clip == nil
         if text.isEmpty && missingAudio { finish(.audioNotSaved, tmp: tmp); return }

@@ -166,7 +166,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         GlobeKey.reconcile()    // роль 🌐: забрать при включённом режиме / вернуть после падения
         CapsLED.reconcile()     // лампочка Caps Lock как индикатор языка (если включена в настройках).
                                 // Не зависит от Accessibility: работает и до старта движка.
-        installTerminationSignalHandlers()   // SIGTERM/SIGINT: вернуть системе 🌐 и Caps (см. ниже)
+        termination.installSignalHandlers()
         // ⚠️ ПРЕДОХРАНИТЕЛЬ НЕЧЁТКОГО СОВПАДЕНИЯ В СЛОВАРЕ ДИКТОВКИ (задача 192). Проверяем не
         // только `contains`: при отказе words_ru/words_en в Set всё ещё остаются ExtraWords, и без
         // отдельного ready-бита почти весь язык выглядел бы «неизвестным». Любой неполный комплект
@@ -1240,7 +1240,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if settingsWC == nil { settingsWC = SettingsWindowController() }
         settingsWC?.showAddSiteRule(domain: domain, browser: browser)
     }
-    private func openVoiceHistory() {
+    func openVoiceHistory() {
         if historyWC == nil {
             historyWC = VoiceHistoryWindowController()
             historyWC?.onOpenVoiceSettings = { [weak self] in self?.openSettings(section: .voice) }
@@ -1341,53 +1341,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Перед exit() освобождаем модель Whisper (whisper_free): Swift не зовёт deinit при выходе
-    /// процесса, Metal-буферы «утекали» за exit, и статический деструктор ggml бил ассерт → SIGABRT
-    /// при квите (краш-репорт 20.07, llama.cpp #19137 «not a bug — free your context before exit»).
-    /// Первый слой защиты — GGML_METAL_NO_RESIDENCY=1 в main.swift; этот — второй, канонический.
-    /// Держим источники сигналов живыми (иначе GCD их снимет сразу после выхода из функции).
-    private var signalSources: [DispatchSourceSignal] = []
-
-    /// ВОЗВРАТ СИСТЕМНЫХ НАСТРОЕК ПРИ УБИЙСТВЕ ПРОЦЕССА (28.07).
-    ///
-    /// `applicationWillTerminate` выполняется при штатном выходе, но НЕ при SIGTERM: дефолтное
-    /// действие сигнала убивает процесс, минуя AppKit. А `pkill`, «Завершить» в Мониторинге системы
-    /// и перезагрузка с зависшим приложением шлют именно SIGTERM. Мы при этом можем держать три
-    /// системных состояния: роль клавиши 🌐, ремап Caps и включённый поток SPU-датчика шлепка.
-    /// Каждое надо вернуть до выхода; иначе настройка или лишнее потребление переживут процесс.
-    ///
-    /// `DispatchSourceSignal` вместо `signal(2)`-обработчика намеренно: обработчик сигнала обязан
-    /// быть async-signal-safe, а CFPreferences и запуск hidutil таковыми не являются. Источник же
-    /// выполняет блок на обычной очереди, вне контекста сигнала. `signal(sig, SIG_IGN)` обязателен —
-    /// без него дефолтное действие убьёт процесс раньше, чем очередь проснётся.
-    private func installTerminationSignalHandlers() {
-        for sig in [SIGTERM, SIGINT] {
-            signal(sig, SIG_IGN)
-            let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
-            src.setEventHandler {
-                kbLog("получен сигнал \(sig) — сторож останавливает SPU и возвращает 🌐, выхожу")
-                self.slapDetector?.shutdown()
-                PredictionRuntime.shared.shutdown()
-                PredictionRuntime.dictation.shutdown()
-                SageRuntime.shared.shutdown()
-                CapsRemap.removeIfOurs()
-                CapsLED.shutdown(atExit: true)   // иначе лампочка останется гореть после нас
-                // One authenticated transaction preserves the global order: local HID close →
-                // proved SPU OFF → globe restore. A direct GlobeKey.release here could restore 🌐
-                // while a failed OFF retry still had BMI282 reporting enabled.
-                GlobeGuard.finishNormally()
-                exit(0)
-            }
-            src.resume()
-            signalSources.append(src)
-        }
-    }
+    private lazy var termination = ApplicationTermination { [weak self] in self?.finishTermination() }
 
     /// Мы — вторая копия и сейчас тихо выйдем. Флаг нужен ниже: откатывать СИСТЕМНЫЕ настройки
     /// (Caps-ремап, роль 🌐) вторая копия не имеет права.
     private var isSecondaryInstance = false
 
     func applicationWillTerminate(_ notification: Notification) {
+        termination.finish()
+    }
+
+    private func finishTermination() {
+        guard !isSecondaryInstance else { return }
+        SystemVolume.restoreForTermination()
         ModelDownloader.shared.cancel()
         CallRecorder.shared.stopForTermination()   // сегмент закрывается, расшифровку доберёт следующий запуск
         VoiceController.shared.unloadForTermination()
@@ -1396,11 +1362,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NotificationCenter.default.removeObserver(observer)
             slapSettingsObserver = nil
         }
-        // ⚠️ ВТОРАЯ КОПИЯ НИЧЕГО НЕ ОТКАТЫВАЕТ (ревью 17.08). Флаг `capsRemapApplied` лежит в общих
-        // defaults и выставлен РАБОТАЮЩЕЙ копией, поэтому guard внутри removeIfOurs проходил и у
-        // второй: запуск из DMG обновления при живом старом снимал hidutil-ремап у него под ногами —
-        // Caps молча переставал менять язык, тумблер оставался включённым. То же с ролью 🌐.
-        guard !isSecondaryInstance else { return }
+        PersonalPredictionStore.shared.flush()
         PredictionRuntime.shared.shutdown()
         PredictionRuntime.dictation.shutdown()
         SageRuntime.shared.shutdown()

@@ -92,3 +92,37 @@ final class VoicePreview {
         return true
     }
 }
+
+/// Presentation state belongs to the recording, including when an older transcript finishes.
+struct VoiceHUDRecording {
+    private(set) var session: Int?
+    private(set) var startedAt: Date?
+    var text = ""
+
+    mutating func begin(_ id: Int, now: Date = Date()) {
+        guard session != id else { return }
+        session = id
+        startedAt = now
+        text = ""
+    }
+
+    func showsClock(inIsland: Bool) -> Bool { inIsland || text.isEmpty }
+
+    /// Only a short suffix can be displayed. Bound shaping work before measuring it.
+    static func visibleTail(_ text: String, fits: (String) -> Bool) -> String {
+        let suffix = text.suffix(160)
+        if suffix.startIndex == text.startIndex, fits(String(suffix)) { return String(suffix) }
+        let chars = Array(suffix)
+        var lo = 0, hi = chars.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if fits("…" + String(chars[mid...])) { hi = mid }
+            else { lo = mid + 1 }
+        }
+        if lo > 0, !chars[lo - 1].isWhitespace,
+           let space = chars[lo...].firstIndex(where: { $0.isWhitespace }), space + 1 < chars.count {
+            lo = space + 1
+        }
+        return "…" + String(chars[lo...])
+    }
+}

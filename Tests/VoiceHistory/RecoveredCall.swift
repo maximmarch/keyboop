@@ -23,6 +23,8 @@ func checkRecoveredCallStore(in directory: URL, key: SymmetricKey) throws {
     }
     let id = UUID().uuidString
     precondition(put("[Gap]\n\nAAA", segments: ["A"], audio: id) == .saved)
+    let reloaded = VoiceHistory(fileURL: directory.appendingPathComponent("calls.enc"), readKeys: { [key] }, writeKey: { key })
+    check("call clip duration survives archive reload", reloaded.all().first?.audioDuration == 1)
     let firstID = store.all().first!.audio!
     precondition(FileManager.default.fileExists(atPath: clips.appendingPathComponent(firstID).path))
     check("incomparable coverage reports previous call retained",

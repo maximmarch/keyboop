@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 
@@ -69,6 +70,7 @@ final class WebsiteContextProvider {
     private static let contextStaleTTL: TimeInterval = 95.0
 
     private struct ClientReport: Equatable {
+        let clientID: Int
         var browser: SiteBrowser = .chrome
         var focused: Bool = false
         var windowId: Int?
@@ -82,13 +84,15 @@ final class WebsiteContextProvider {
     private final class SocketClient {
         let id: Int
         let fd: Int32
+        let bundleID: String?
         let source: DispatchSourceRead?
         var buffer = Data()
         var output = Data()
         var writer: DispatchSourceWrite?
         var report: ClientReport?
 
-        init(id: Int, fd: Int32, source: DispatchSourceRead?) {
+        init(id: Int, fd: Int32, bundleID: String?, source: DispatchSourceRead?) {
+            self.bundleID = bundleID
             self.id = id
             self.fd = fd
             self.source = source
@@ -103,19 +107,24 @@ final class WebsiteContextProvider {
     private var staleTimer: DispatchSourceTimer?
     private var nextClientID = 1
     private var clients: [Int: SocketClient] = [:]
-    private var lastFocusedClientID: Int?
     private var boundSocketPath: String?
-
-    /// Последний достоверный сайт из активной вкладки браузера (для кнопок быстрого создания правила).
-    private var latestKnownActive: (domain: String, browser: SiteBrowser, windowId: Int?, tabId: Int?, at: TimeInterval, isIncognito: Bool)?
-    private var lastBroadcastIdentity: String = ""
+    private var lastBrowserBundleID: String?
+    private var recentSites: [String: ClientReport] = [:]
+    private var broadcastIdentities: [String: String] = [:]
 
     /// Вызывается на главном потоке при любом изменении активного веб-контекста.
     var onContextChange: (() -> Void)?
 
     private let rules: SiteRuleStore
 
-    init(rules: SiteRuleStore = .shared) {
+    private let identifyPeer: (Int32) -> String?
+    private let frontmostBundleID: () -> String?
+
+    init(rules: SiteRuleStore = .shared,
+         identifyPeer: @escaping (Int32) -> String? = WebsiteContextProvider.browserForPeer,
+         frontmostBundleID: @escaping () -> String? = { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }) {
+        self.identifyPeer = identifyPeer
+        self.frontmostBundleID = frontmostBundleID
         self.rules = rules
     }
 
@@ -143,7 +152,6 @@ final class WebsiteContextProvider {
                 c.source?.cancel()
             }
             clients.removeAll()
-            lastFocusedClientID = nil
             syncPublishedStateOnQueue()
             if let path = boundSocketPath {
                 unlink(path)
@@ -245,6 +253,25 @@ final class WebsiteContextProvider {
         queue.sync { registerClientOnQueue(fd) }
     }
 
+    // Native Messaging starts the host as a child of the browser. The kernel identifies
+    // the socket peer even when Stable and Beta send identical extension messages.
+    static func browserForPeer(_ fd: Int32) -> String? {
+        var pid: pid_t = 0
+        var length = socklen_t(MemoryLayout.size(ofValue: pid))
+        guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) == 0 else { return nil }
+        for _ in 0..<16 {
+            guard pid > 1 else { break }
+            if let id = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier,
+               SiteBrowser.from(bundleID: id) != nil { return id }
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout.size(ofValue: info))
+            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+                  let parent = pid_t(exactly: info.pbi_ppid), parent > 1, parent != pid else { break }
+            pid = parent
+        }
+        return nil
+    }
+
     private func registerClientOnQueue(_ clientFD: Int32) {
         var suppressPipe: Int32 = 1
         _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &suppressPipe, socklen_t(MemoryLayout<Int32>.size))
@@ -254,7 +281,7 @@ final class WebsiteContextProvider {
         let cid = nextClientID
         nextClientID += 1
         let src = DispatchSource.makeReadSource(fileDescriptor: clientFD, queue: queue)
-        let client = SocketClient(id: cid, fd: clientFD, source: src)
+        let client = SocketClient(id: cid, fd: clientFD, bundleID: identifyPeer(clientFD), source: src)
         src.setEventHandler { [weak self] in
             self?.readFromClientOnQueue(clientID: cid)
         }
@@ -302,9 +329,6 @@ final class WebsiteContextProvider {
         guard let client = clients.removeValue(forKey: clientID) else { return }
         client.writer?.cancel()
         client.source?.cancel()
-        if lastFocusedClientID == clientID {
-            lastFocusedClientID = nil
-        }
         syncPublishedStateOnQueue()
     }
 
@@ -326,9 +350,8 @@ final class WebsiteContextProvider {
             removeClientOnQueue(clientID)
 
         case "context":
-            guard let client = clients[clientID] else { return }
-            let browserID = (obj["browser"] as? String) ?? "chrome"
-            let browser = SiteBrowser.from(id: browserID) ?? .chrome
+            guard let client = clients[clientID], let bundleID = client.bundleID,
+                  let browser = SiteBrowser.from(bundleID: bundleID) else { return }
             let focused = (obj["focused"] as? Bool) ?? true
             let windowId = obj["windowId"] as? Int
             let tabId = obj["tabId"] as? Int
@@ -339,6 +362,7 @@ final class WebsiteContextProvider {
             let normalizedDomain = redact ? nil : SiteRuleStore.normalizeObservedDomain(rawDomain)
 
             let report = ClientReport(
+                clientID: clientID,
                 browser: browser,
                 focused: focused,
                 windowId: windowId,
@@ -350,9 +374,9 @@ final class WebsiteContextProvider {
             )
             client.report = report
             if focused {
-                lastFocusedClientID = clientID
-            } else if lastFocusedClientID == clientID {
-                lastFocusedClientID = nil
+                for other in clients.values where other.id != clientID && other.bundleID == bundleID {
+                    other.report?.focused = false
+                }
             }
             syncPublishedStateOnQueue()
 
@@ -364,10 +388,9 @@ final class WebsiteContextProvider {
     private func evictStaleStateOnQueue() {
         let now = ProcessInfo.processInfo.systemUptime
         var changed = false
-        for (cid, client) in clients {
+        for client in clients.values {
             if let r = client.report, now - r.updatedAt > Self.contextStaleTTL {
                 client.report = nil
-                if lastFocusedClientID == cid { lastFocusedClientID = nil }
                 changed = true
             }
         }
@@ -425,7 +448,8 @@ final class WebsiteContextProvider {
     }
 
     /// Запросить у активных клиентов обновление контекста (например, при возврате Chrome на передний план).
-    func requestFreshContext() {
+    func requestFreshContext(forBundleID bundleID: String) {
+        lock.withLock { lastBrowserBundleID = bundleID }
         queue.async { [weak self] in
             guard let self else { return }
             for (_, client) in self.clients {
@@ -444,50 +468,43 @@ final class WebsiteContextProvider {
     }
 
     private var clientsIsEmptySnapshot = true
-    private var currentReportSnapshot: ClientReport?
+    private var reportsByBundle: [String: ClientReport] = [:]
 
     private func syncPublishedStateOnQueue() {
         let now = ProcessInfo.processInfo.systemUptime
         let hasClients = !clients.isEmpty
-
-        let chosen: ClientReport? = {
-            if let lid = lastFocusedClientID,
-               let r = clients[lid]?.report,
-               now - r.updatedAt <= Self.contextStaleTTL {
-                return r
-            }
-            let candidates = clients.values.compactMap { $0.report }
-                .filter { now - $0.updatedAt <= Self.contextStaleTTL }
-            if let focused = candidates.filter(\.focused).max(by: { $0.updatedAt < $1.updatedAt }) {
-                return focused
-            }
-            return candidates.max(by: { $0.updatedAt < $1.updatedAt })
-        }()
-
         let trackIncognito = rules.trackIncognito
-        let newIdentity: String = {
-            guard hasClients else { return "disconnected" }
-            guard let r = chosen else { return "unknown" }
-            if r.isIncognito && !trackIncognito { return "incognito" }
-            if r.isInternal || r.domain == nil { return "internal" }
-            return "\(r.browser.rawValue):\(r.windowId ?? -1):\(r.tabId ?? -1):\(r.domain ?? "")"
-        }()
+        var reports: [String: ClientReport] = [:]
+        for client in clients.values {
+            guard let id = client.bundleID, let report = client.report,
+                  now - report.updatedAt <= Self.contextStaleTTL else { continue }
+            if let previous = reports[id] {
+                if previous.focused != report.focused {
+                    if previous.focused { continue }
+                } else if previous.updatedAt > report.updatedAt { continue }
+            }
+            reports[id] = report
+        }
 
+        let identities = reports.mapValues { r in
+            "\(r.clientID):\(r.focused):\(r.isIncognito):\(r.isInternal):\(r.windowId ?? -1):\(r.tabId ?? -1):\(r.domain ?? "")"
+        }
         let changed = lock.withLock { () -> Bool in
+            let changed = !clientsIsEmptySnapshot != hasClients || identities != broadcastIdentities
             clientsIsEmptySnapshot = !hasClients
-            currentReportSnapshot = chosen
-            if let r = chosen, r.focused, !r.isInternal, let dom = r.domain,
-               (!r.isIncognito || trackIncognito) {
-                latestKnownActive = (dom, r.browser, r.windowId, r.tabId, r.updatedAt, r.isIncognito)
-            } else if chosen?.focused != false || !hasClients || (!trackIncognito && latestKnownActive?.isIncognito == true) {
-                // Keep the last public site while the user opens Keyboop's own settings.
-                latestKnownActive = nil
+            reportsByBundle = reports
+            broadcastIdentities = identities
+            recentSites = recentSites.filter { id, site in
+                reports[id] != nil && clients[site.clientID] != nil && (trackIncognito || !site.isIncognito)
             }
-            if newIdentity != lastBroadcastIdentity {
-                lastBroadcastIdentity = newIdentity
-                return true
+            for (id, report) in reports where report.focused {
+                if !report.isInternal, report.domain != nil, trackIncognito || !report.isIncognito {
+                    recentSites[id] = report
+                } else {
+                    recentSites.removeValue(forKey: id)
+                }
             }
-            return false
+            return changed
         }
 
         if changed {
@@ -505,7 +522,7 @@ final class WebsiteContextProvider {
             return WebsiteContextSnapshot(status: .notBrowser, receivedAt: now)
         }
 
-        let (noClients, report) = lock.withLock { (clientsIsEmptySnapshot, currentReportSnapshot) }
+        let (noClients, report) = lock.withLock { (clientsIsEmptySnapshot, reportsByBundle[bundleID]) }
 
         if noClients {
             let state = Self.chromeBridgeInstallState()
@@ -540,7 +557,7 @@ final class WebsiteContextProvider {
     func blocksPrivateReplyContext(in bundleID: String) -> Bool {
         guard let browser = SiteBrowser.from(bundleID: bundleID) else { return false }
         return lock.withLock {
-            guard !clientsIsEmptySnapshot, let report = currentReportSnapshot, report.browser == browser, report.focused,
+            guard !clientsIsEmptySnapshot, let report = reportsByBundle[bundleID], report.browser == browser, report.focused,
                   ProcessInfo.processInfo.systemUptime - report.updatedAt <= Self.contextStaleTTL else { return true }
             return report.isIncognito
         }
@@ -550,21 +567,20 @@ final class WebsiteContextProvider {
     func activeSiteForQuickAdd() -> (domain: String, browser: SiteBrowser)? {
         let trackIncognito = rules.trackIncognito
         let now = ProcessInfo.processInfo.systemUptime
+        let foreground = frontmostBundleID().flatMap { SiteBrowser.from(bundleID: $0) == nil ? nil : $0 }
         return lock.withLock {
-            guard !clientsIsEmptySnapshot,
-                  let info = latestKnownActive, !info.isIncognito || trackIncognito,
-                  now - info.at <= Self.contextStaleTTL else {
-                return nil
-            }
-            return (info.domain, info.browser)
+            let id = foreground ?? lastBrowserBundleID ?? (reportsByBundle.count == 1 ? reportsByBundle.keys.first : nil)
+            guard let id, let report = recentSites[id], let domain = report.domain,
+                  !report.isIncognito || trackIncognito, now - report.updatedAt <= Self.contextStaleTTL else { return nil }
+            return (domain, report.browser)
         }
     }
 
     /// Для тестов: имитирует входящее сообщение от моста без реального сокета.
-    func injectTestMessage(_ jsonData: Data, clientID: Int = 1) {
+    func injectTestMessage(_ jsonData: Data, clientID: Int = 1, bundleID: String?) {
         queue.sync {
             if clients[clientID] == nil {
-                let client = SocketClient(id: clientID, fd: -1, source: nil)
+                let client = SocketClient(id: clientID, fd: -1, bundleID: bundleID, source: nil)
                 clients[clientID] = client
             }
             handleMessageLineOnQueue(jsonData, from: clientID)
@@ -578,7 +594,6 @@ final class WebsiteContextProvider {
                 c.source?.cancel()
             }
             clients.removeAll()
-            lastFocusedClientID = nil
             syncPublishedStateOnQueue()
         }
     }
@@ -629,7 +644,7 @@ final class WebsiteContextProvider {
             .appendingPathComponent("\(nativeHostName).json")
 
         var urls = [primary]
-        for variant in ["Google/Chrome Beta", "Google/Chrome Canary"] {
+        for variant in ["Google/Chrome Beta", "Google/Chrome Canary", "Google/Chrome Dev"] {
             let base = appSup.appendingPathComponent(variant, isDirectory: true)
             if fm.fileExists(atPath: base.path) {
                 urls.append(

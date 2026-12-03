@@ -337,7 +337,15 @@ enum AXFocusInspector {
 
         var pid: pid_t = 0
         guard AXUIElementGetPid(focused, &pid) == .success, pid > 0 else { return nil }
-        let running = NSRunningApplication(processIdentifier: pid)
+        var running = NSRunningApplication(processIdentifier: pid)
+        // A browser can own the focused window while its web-content process owns the editor.
+        if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != pid {
+            let app = AXUIElementCreateApplication(front.processIdentifier)
+            AXUIElementSetMessagingTimeout(app, 0.05)
+            if let appFocus = elementAttr(app, kAXFocusedUIElementAttribute), CFEqual(focused, appFocus) {
+                running = front
+            }
+        }
         let bid = running?.bundleIdentifier ?? ""
         guard !bid.isEmpty else { return nil }
 
@@ -472,14 +480,16 @@ enum AXFocusInspector {
         // Фолбэк для контролов без kAXStringForRangeParameterizedAttribute (часть Electron/web-полей).
         if let val = stringAttr(el, kAXValueAttribute), !val.isEmpty {
             let clipped = String(val.prefix(600))
-            if hasRange {
-                let idx = val.index(val.startIndex, offsetBy: min(range.location, val.count))
-                let before = String(val[..<idx].suffix(350))
-                return (before.isEmpty ? nil : before, clipped)
-            }
-            return (nil, clipped)
+            return (hasRange ? textBeforeCaret(in: val, utf16Offset: range.location) : nil, clipped)
         }
         return (nil, nil)
+    }
+
+    static func textBeforeCaret(in value: String, utf16Offset: Int) -> String? {
+        guard utf16Offset > 0,
+              let offset = value.utf16.index(value.utf16.startIndex, offsetBy: utf16Offset, limitedBy: value.utf16.endIndex),
+              let caret = offset.samePosition(in: value) else { return nil }
+        return String(value[..<caret].suffix(350))
     }
 
     private static func collectPaneContext(
@@ -695,7 +705,8 @@ final class FocusLayoutPredictor {
     var currentIsCyrillic: (() -> Bool)?
     var onDidSwitchLayout: (() -> Void)?
 
-    let memory = ContextLayoutMemory()
+    let memory: ContextLayoutMemory
+    private let captureSnapshot: () -> AXFocusSnapshot?
 
     private let probeQueue = DispatchQueue(label: "ru.keyboop.focuspredict", qos: .userInitiated)
     private var scheduledWork: DispatchWorkItem?
@@ -709,7 +720,11 @@ final class FocusLayoutPredictor {
     private var lastAppliedSignature = ""
     private var manualOverrideSignature: String? = nil
 
-    private init() {}
+    init(memory: ContextLayoutMemory = ContextLayoutMemory(),
+         captureSnapshot: @escaping () -> AXFocusSnapshot? = AXFocusInspector.captureSnapshot) {
+        self.memory = memory
+        self.captureSnapshot = captureSnapshot
+    }
 
     /// Сообщить, что пользователь нажал реальную печатную клавишу или Backspace:
     /// отменяет незапущенный прогноз и бракует уже летящий.
@@ -721,28 +736,50 @@ final class FocusLayoutPredictor {
 
     /// Пользователь сам переключил раскладку или вручную сконвертировал слово в текущем контексте.
     func noteManualLayoutChoice(cyrillic: Bool) {
-        guard !activeEffectiveSignature.isEmpty else { return }
-        manualOverrideSignature = activeEffectiveSignature
-        if activeContextSpecific, !activeContextHash.isEmpty {
-            memory.remember(hash: activeContextHash, cyrillic: cyrillic, explicit: true)
-            kbLog("умная раскладка: запомнен выбор для чата/окна → \(cyrillic ? "RU" : "EN")")
+        rememberCurrentChoice(cyrillic: cyrillic, explicit: true)
+    }
+
+    func noteConfirmedTypingLayout(cyrillic: Bool) {
+        rememberCurrentChoice(cyrillic: cyrillic, explicit: false)
+    }
+
+    private func rememberCurrentChoice(cyrillic: Bool, explicit: Bool) {
+        guard AppSettings.shared.predictLayoutEnabled, !Pause.active else { return }
+        scheduledWork?.cancel()
+        probeSeq &+= 1
+        let seq = probeSeq
+        let foreground = Engine.frontmostBundleID()
+        probeQueue.async { [weak self] in
+            guard let self, let snap = self.captureSnapshot() else { return }
+            DispatchQueue.main.async {
+                guard self.probeSeq == seq, AppSettings.shared.predictLayoutEnabled, !Pause.active,
+                      !foreground.isEmpty, snap.bundleID == foreground,
+                      Engine.frontmostBundleID() == foreground, self.updateContext(snap) else { return }
+                if explicit {
+                    self.manualOverrideSignature = self.activeEffectiveSignature
+                } else if self.manualOverrideSignature == self.activeEffectiveSignature {
+                    return
+                }
+                if self.activeContextSpecific {
+                    self.memory.remember(hash: self.activeContextHash, cyrillic: cyrillic, explicit: explicit)
+                }
+            }
         }
     }
 
-    /// Пользователь подтвердил язык набором и конверсией в текущем контексте (не переписывает свежий ручной выбор без необходимости).
-    func noteConfirmedTypingLayout(cyrillic: Bool) {
-        guard activeContextSpecific, !activeContextHash.isEmpty else { return }
-        memory.remember(hash: activeContextHash, cyrillic: cyrillic, explicit: false)
-    }
-
     func clearMemory() {
+        probeSeq &+= 1
         memory.clear()
-        manualOverrideSignature = nil
-        lastAppliedSignature = ""
+        resetActiveContext()
     }
 
     func schedulePredict(reason: TriggerReason, delay: TimeInterval = 0.07) {
-        guard AppSettings.shared.predictLayoutEnabled, !Pause.active else { return }
+        scheduledWork?.cancel()
+        probeSeq &+= 1
+        guard AppSettings.shared.predictLayoutEnabled, !Pause.active else {
+            resetActiveContext()
+            return
+        }
         // На окнах собственного приложения не переключаемся.
         if let own = Bundle.main.bundleIdentifier,
            Engine.frontmostBundleID() == own {
@@ -750,8 +787,6 @@ final class FocusLayoutPredictor {
             return
         }
 
-        scheduledWork?.cancel()
-        probeSeq &+= 1
         let seq = probeSeq
         let triggeredAt = ProcessInfo.processInfo.systemUptime
 
@@ -762,7 +797,7 @@ final class FocusLayoutPredictor {
             guard self.lastRealKeyAt <= triggeredAt else { return }
 
             self.probeQueue.async {
-                guard let snap = AXFocusInspector.captureSnapshot() else { return }
+                guard let snap = self.captureSnapshot() else { return }
                 let enWords = LayoutData.shared.wordsEn
                 let classified = snap.isEditableTextInput
                     ? FocusTextClassifier.classify(beforeCaret: snap.beforeCaret,
@@ -794,40 +829,29 @@ final class FocusLayoutPredictor {
         manualOverrideSignature = nil
     }
 
-    private func applyPrediction(
-        snap: AXFocusSnapshot,
-        classified: (language: FocusLayoutLanguage, source: FocusPredictSource)?,
-        seq: UInt64,
-        triggeredAt: TimeInterval,
-        reason: TriggerReason
-    ) {
-        guard seq == probeSeq else { return }
-        guard AppSettings.shared.predictLayoutEnabled, !Pause.active else { return }
-        // Пользователь уже начал печатать — не меняем раскладку посреди ввода.
-        guard lastRealKeyAt <= triggeredAt else { return }
-
+    private func updateContext(_ snap: AXFocusSnapshot) -> Bool {
         if snap.isSecureField || !snap.isEditableTextInput {
             resetActiveContext()
-            return
+            return false
         }
 
         let bid = snap.bundleID
         if bid == Bundle.main.bundleIdentifier || Self.skippedBundleIDs.contains(bid) {
             resetActiveContext()
-            return
+            return false
         }
         if Engine.appMode(for: bid) == "off" || !ExceptionStore.shared.appLayout(bid).isEmpty {
             resetActiveContext()
-            return
+            return false
         }
         let siteResolved = RuleResolver.resolveCurrent(bundleID: bid)
         if siteResolved.sitePreferredLayoutExplicit || siteResolved.effectiveExceptionMode == "off" {
             resetActiveContext()
-            return
+            return false
         }
         if AppSettings.shared.developerMode && Engine.isDevBundleID(bid) {
             resetActiveContext()
-            return
+            return false
         }
 
         let ctxHash = ContextLayoutMemory.contextHash(bundleID: bid, identity: snap.contextIdentity)
@@ -844,10 +868,28 @@ final class FocusLayoutPredictor {
         activeContextSpecific = snap.hasSpecificIdentity
         activeEffectiveSignature = effectiveSig
 
+        return true
+    }
+
+    private func applyPrediction(
+        snap: AXFocusSnapshot,
+        classified: (language: FocusLayoutLanguage, source: FocusPredictSource)?,
+        seq: UInt64,
+        triggeredAt: TimeInterval,
+        reason: TriggerReason
+    ) {
+        guard seq == probeSeq else { return }
+        guard AppSettings.shared.predictLayoutEnabled, !Pause.active else { return }
+        // Пользователь уже начал печатать — не меняем раскладку посреди ввода.
+        guard lastRealKeyAt <= triggeredAt else { return }
+
+        guard updateContext(snap) else { return }
+        let bid = snap.bundleID
+        let effectiveSig = activeEffectiveSignature
         // Если в ЭТОМ же контексте пользователь уже переключился вручную — никогда с ним не спорим.
         if manualOverrideSignature == effectiveSig { return }
         // Если для этого же входа уже применили (или проверили) прогноз — повторно не дёргаемся.
-        if !contextChanged && lastAppliedSignature == effectiveSig { return }
+        if lastAppliedSignature == effectiveSig { return }
 
         // Определяем целевую раскладку:
         // 1) Непустой текст прямо в поле (пользователь редактирует готовый черновик) — приоритетнее старой памяти.
@@ -856,7 +898,7 @@ final class FocusLayoutPredictor {
         var decision: (cyrillic: Bool, source: FocusPredictSource)?
         if let c = classified, c.source == .fieldText {
             decision = (c.language.isCyrillic, .fieldText)
-        } else if snap.hasSpecificIdentity, let remembered = memory.lookup(hash: ctxHash) {
+        } else if snap.hasSpecificIdentity, let remembered = memory.lookup(hash: activeContextHash) {
             decision = (remembered.cyrillic, .memory)
         } else if let c = classified {
             decision = (c.language.isCyrillic, c.source)

@@ -235,6 +235,21 @@ struct LiveEnvelope {
 }
 
 /// Описание сессии на диске: по нему незавершённая запись добирается при следующем старте.
+struct CallTrackLevels {
+    private(set) var streamCount = 0
+    private(set) var audible = Set<Int>()
+
+    mutating func observe(bufferCount: Int) { streamCount = max(streamCount, bufferCount) }
+    mutating func heard(stream: Int) { audible.insert(stream) }
+
+    mutating func merge(_ capture: CallTrackLevels) {
+        observe(bufferCount: capture.streamCount)
+        audible.formUnion(capture.audible)
+    }
+
+    var microphoneOnly: Bool { streamCount > 1 && audible == [0] }
+}
+
 struct CallSession: Codable, Equatable {
     enum State: String, Codable { case recording, stopped, finalizing, done }
     let id: String
@@ -248,6 +263,11 @@ struct CallSession: Codable, Equatable {
     var recordedSeconds: Double
     /// A capture-side write failed; the surviving segments can only recover part of the audio.
     var audioIncomplete: Bool? = nil
+    var microphoneOnly: Bool? = nil
+
+    var sourceName: String {
+        microphoneOnly == true ? String(format: L10n.t("call.micOnlySource"), app) : app
+    }
 
     /// Older manifests acquire a selection on their first recovery attempt.
     var recognition: AudioRecognitionConfiguration? = nil

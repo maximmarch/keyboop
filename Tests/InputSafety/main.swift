@@ -206,7 +206,7 @@ for (i, event) in [CGEventType.tapDisabledByUserInput, .tapDisabledByUserInput, 
 check(!InputEventPolicy.reachedTimeoutLimit(.tapDisabledByTimeout, at: 66, window: 60, limit: 3,
                                            timestamps: &timeouts), "expired timeouts are forgotten")
 
-print("Input safety: \(assertions) checks passed")
+
 
 // A finished write authorizes one exact selection transition in the original editor.
 do {
@@ -234,3 +234,91 @@ do {
     precondition(c.rebased(through: [ab, add]).validatedPID(requireCaret: true) == nil)
     print("PASS two confirmed dictation transitions, caret movement, and physical edits")
 }
+
+// A read-only editor, a maxlength truncation and a rejected replacement have the
+// same owner as a successful insertion. Only the complete payload authorizes Return.
+do {
+    var editor = "draft"
+    var caret = snapshot(field: first, location: 5)
+    let target = Target(readCaret: true, frontPID: front, frontmost: { front }, readSnapshot: { _ in caret },
+                        initialSnapshot: caret)
+    var sent = 0
+    func submit() -> Bool {
+        target.submitConfirmedInsertion("abc", readText: suffixReader(editor)) { _ in sent += 1; return true }
+    }
+    check(!submit() && sent == 0, "unchanged draft cannot be submitted")
+    editor += "a"
+    caret = snapshot(field: first, location: 6)
+    check(!submit() && sent == 0, "partial insertion cannot be submitted")
+    editor += "zz"
+    caret = snapshot(field: first, location: 8)
+    check(!submit() && sent == 0, "same length with different contents cannot be submitted")
+    editor = "draftabc"
+    caret = snapshot(field: second, location: 8)
+    check(!submit() && sent == 0, "a different editor cannot submit the dictation")
+    caret = snapshot(field: first, location: 8)
+    check(submit() && sent == 1, "the exact accepted insertion submits once")
+}
+
+// The keyboard tap and timer share the focus and edit generations. Navigation
+// preserves optional manual word history while revoking destructive inline edits.
+do {
+    let scheduled = Target.currentGeneration
+    let firstField = "GHBDTN"
+    var secondField = "untouched"
+    let mayEdit = { Target.currentGeneration.permitsInlineEdit(wordFocus: scheduled.focus, scheduled: scheduled) }
+    check(mayEdit(), "pause timer can arm in the original field")
+    Target.invalidateFocus() // mouse-down after the marker was posted
+    if mayEdit() { secondField = String(secondField.dropLast(firstField.count)) + "ПРИВЕТ" }
+    check(!mayEdit() && firstField == "GHBDTN" && secondField == "untouched", "a stale marker leaves both fields intact")
+    let buffer = KeystrokeBuffer()
+    buffer.append("1ю8")
+    let wordStart = Target.currentGeneration
+    buffer.invalidateGroupHistory() // arrowsCancel disabled, keep the single-word candidate
+    Target.invalidateFocus()
+    tv.string = "X1ю8"
+    tv.setSelectedRange(NSRange(location: 3, length: 0)) // Left
+    if let fixed = NumericTypoRule.suggestion(for: buffer.currentWord),
+       Target.currentGeneration.permitsInlineEdit(wordFocus: wordStart.focus) {
+        _ = TextReplacer.applyReplacement(to: tv, deleteCount: buffer.currentWord.count, text: fixed,
+                                          thenReturn: false, stillFocused: { true })
+    }
+    check(tv.string == "X1ю8" && buffer.wordForConversion()?.word == "1ю8",
+          "preserving the manual candidate never authorizes Enter deletion after a move")
+    let sameField = Target.currentGeneration
+    Target.noteUserEdit()
+    check(!Target.currentGeneration.permitsInlineEdit(wordFocus: sameField.focus, scheduled: sameField),
+          "a new physical key cancels an older pause timer even before its marker is posted")
+}
+
+do {
+    DynamicKeymap.remoteKeys = ["а": (3, false), "Б": (43, true)]
+    let keys = TextReplacer.replacementKeys(deleteCount: 2, text: "аБ", remote: true)!
+    check(keys.map(\.code) == [51, 51, 3, 43] && keys.allSatisfy { $0.unicode == nil }
+          && keys[2].flags.isEmpty && keys[3].flags == .maskShift, "RDP receives physical key codes and Shift before native Enter")
+    check(TextReplacer.replacementKeys(deleteCount: 2, text: "а🙂", remote: true) == nil,
+          "unmapped remote characters cancel the whole batch including deletion")
+    check(TextReplacer.replacementKeys(deleteCount: 1, text: "🙂", remote: false)?.last?.unicode == Array("🙂".utf16),
+          "local editors retain Unicode transport")
+}
+
+do {
+    let boundary = InputEventPolicy.InteractiveSnippetBoundary(trigger: "адр", whitespace: " ")
+    let original = "адр"
+    let delivered = boundary.consumesKey ? original : original + boundary.whitespace
+    let activation = replacementTarget(text: delivered)
+    check(!boundary.consumesKey && activation.replacementSnapshot(boundary.editorSuffix, readText: suffixReader(delivered)) != nil,
+          "interactive form opens only after the physical Space is present")
+    Target.noteUserEdit()
+    check(activation.replacementSnapshot(boundary.editorSuffix, readText: suffixReader(delivered + "я")) == nil
+          && delivered + "я" == "адр я", "cancelled form leaves both the original Space and the next key")
+    let noRange = snapshot(field: first, location: nil)
+    let unsupported = Target(readCaret: false, frontPID: front, frontmost: { front }, readSnapshot: { _ in noRange }, initialSnapshot: noRange)
+    check(unsupported.replacementSnapshot(boundary.editorSuffix, readText: suffixReader(delivered)) == nil && delivered == "адр ",
+          "unreadable AX range leaves the trigger and physical Space intact")
+    for key in ["\t", "\n"] {
+        let delimiter = InputEventPolicy.InteractiveSnippetBoundary(trigger: original, whitespace: key)
+        check(delimiter.consumesKey && delimiter.editorSuffix == original, "form navigation keys never submit the editor")
+    }
+}
+print("Input safety: \(assertions) checks passed")

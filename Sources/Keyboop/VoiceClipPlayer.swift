@@ -26,7 +26,7 @@ final class VoiceClipPlayerView: NSView {
     private let track = NSView()
     private let fill = NSView()
     private var waveView: ClipWaveView?
-    private let time = NSTextField(labelWithString: "0:00")
+    private let time = NSTextField(labelWithString: "—")
     /// Фиксированные ступени, как в Telegram: трёх хватает, а плавный ползунок на карточке
     /// шириной в триста точек превратился бы в игру в снайпера.
     ///
@@ -35,12 +35,21 @@ final class VoiceClipPlayerView: NSView {
     /// заметку отдельно. Плеер только читает настройку и умеет подхватить её на лету (`applyRate`).
     static let rates: [Double] = [1.0, 1.5, 2.0]
 
-    init(clipID: String, wave: [UInt8]? = nil) {
+    private static let durations = VoiceClipDurations { id in
+        guard let data = VoiceClips.data(for: id) else { return nil }
+        return try? AVAudioPlayer(data: data).duration
+    }
+
+    init(clipID: String, wave: [UInt8]? = nil, duration: TimeInterval? = nil) {
         self.clipID = clipID
         self.wave = wave ?? []
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         build()
+        Self.durations.resolve(id: clipID, known: duration) { [weak self] seconds in
+            guard let self, self.player == nil else { return }
+            self.time.stringValue = Self.mmss(seconds)
+        }
     }
     required init?(coder: NSCoder) { fatalError("no xib") }
 
@@ -115,20 +124,11 @@ final class VoiceClipPlayerView: NSView {
                 fillWidth
             ])
         }
-        // Длительность показываем ДО первого воспроизведения: пустая дорожка без числа выглядит как
-        // «файла нет». Тянем её из заголовка клипа, звук при этом не декодируется.
-        if let d = duration() { time.stringValue = Self.mmss(d) }
     }
 
     private lazy var fillWidth: NSLayoutConstraint = fill.widthAnchor.constraint(equalToConstant: 0)
 
     // MARK: - Воспроизведение
-
-    private func duration() -> Double? {
-        if let p = player { return p.duration }
-        guard let data = VoiceClips.data(for: clipID), let p = try? AVAudioPlayer(data: data) else { return nil }
-        return p.duration
-    }
 
     @objc private func toggle() {
         if let p = player, p.isPlaying { pause(); return }

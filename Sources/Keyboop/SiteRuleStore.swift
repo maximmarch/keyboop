@@ -185,12 +185,16 @@ extension Notification.Name {
 
 /// Хранилище правил ввода по доменам с нормализацией, валидацией (включая IDNA) и поиском победителя.
 final class SiteRuleStore {
+    enum StoreError: Error { case unreadableArchive }
     static let shared = SiteRuleStore()
 
     private let defaults: UserDefaults
     private let storageKey = "siteRulesSchemaV1"
     private let lock = NSLock()
     private var schema: SiteRuleSchema
+    private var unreadableArchive = false
+
+    var isReadOnly: Bool { lock.withLock { unreadableArchive } }
 
     var onChange: (() -> Void)?
 
@@ -212,12 +216,30 @@ final class SiteRuleStore {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        if let data = defaults.data(forKey: storageKey),
-           let decoded = try? JSONDecoder().decode(SiteRuleSchema.self, from: data) {
+        let archive = defaults.object(forKey: storageKey)
+        if let data = archive as? Data,
+           let decoded = try? JSONDecoder().decode(SiteRuleSchema.self, from: data),
+           decoded.schemaVersion == SiteRuleSchema.currentVersion {
             self.schema = decoded
         } else {
             self.schema = SiteRuleSchema()
+            unreadableArchive = archive != nil
         }
+    }
+
+    /// Called only after the user confirms the reset in Settings.
+    func resetUnreadableArchive() {
+        let changed = lock.withLock {
+            guard unreadableArchive else { return false }
+            if let archive = defaults.object(forKey: storageKey) {
+                defaults.set(archive, forKey: storageKey + ".backup")
+            }
+            schema = SiteRuleSchema()
+            unreadableArchive = false
+            saveLocked()
+            return true
+        }
+        if changed { notifyChanged() }
     }
 
     var allRules: [SiteRule] {
@@ -234,12 +256,13 @@ final class SiteRuleStore {
     var trackIncognito: Bool {
         get { lock.withLock { schema.trackIncognito } }
         set {
-            lock.withLock {
-                guard schema.trackIncognito != newValue else { return }
+            let changed = lock.withLock {
+                guard !unreadableArchive, schema.trackIncognito != newValue else { return false }
                 schema.trackIncognito = newValue
                 saveLocked()
+                return true
             }
-            notifyChanged()
+            if changed { notifyChanged() }
         }
     }
 
@@ -258,7 +281,8 @@ final class SiteRuleStore {
             clean.displayName = nil
         }
 
-        lock.withLock {
+        try lock.withLock {
+            guard !unreadableArchive else { throw StoreError.unreadableArchive }
             if let idx = schema.rules.firstIndex(where: { $0.id == clean.id }) {
                 schema.rules[idx] = clean
             } else {
@@ -271,6 +295,7 @@ final class SiteRuleStore {
 
     func remove(id: UUID) {
         let removed = lock.withLock { () -> Bool in
+            guard !unreadableArchive else { return false }
             let before = schema.rules.count
             schema.rules.removeAll { $0.id == id }
             guard schema.rules.count != before else { return false }
@@ -282,7 +307,7 @@ final class SiteRuleStore {
 
     func setEnabled(id: UUID, enabled: Bool) {
         let changed = lock.withLock { () -> Bool in
-            guard let idx = schema.rules.firstIndex(where: { $0.id == id }),
+            guard !unreadableArchive, let idx = schema.rules.firstIndex(where: { $0.id == id }),
                   schema.rules[idx].enabled != enabled else { return false }
             schema.rules[idx].enabled = enabled
             schema.rules[idx].updatedAt = Date()

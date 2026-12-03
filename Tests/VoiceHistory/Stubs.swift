@@ -6,6 +6,7 @@ final class AppSettings {
     private var generation: UInt64 = 0
     var voiceHistoryEnabled = true { didSet { if !voiceHistoryEnabled { generation += 1 } } }
     var voiceHistoryMinutes = 0
+    var voiceAudioPurgePending = false
     var voiceSaveAudio = true { didSet { if !voiceSaveAudio { generation += 1 } } }
     var dictationAudioPermission: UInt64? { voiceSaveAudio && voiceHistoryEnabled ? generation : nil }
 }
@@ -22,7 +23,7 @@ final class VoiceIndicator {
 
 // The real history store, encrypted archive and journal use fixture audio and an ephemeral key.
 enum VoiceClips {
-    struct Prepared { let wave: [UInt8] }
+    struct Prepared { let wave: [UInt8]; var duration: TimeInterval = 1 }
     static var prepareClip: ([Float]) -> Prepared? = { _ in nil }
     static var root: URL!
     static func prepare(samples: [Float]) -> Prepared? { prepareClip(samples) }

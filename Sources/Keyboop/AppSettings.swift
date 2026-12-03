@@ -639,14 +639,17 @@ final class AppSettings {
     }
     var voicePostProcessBaseURL: String {
         get { d.string(forKey: "voicePostProcessBaseURL") ?? VoicePostProcessor.defaultBaseURL }
-        set { d.set(newValue, forKey: "voicePostProcessBaseURL") }
+        set {
+            _ = PostProcessCredential.shared // Bind the pre-upgrade key before changing its original server.
+            d.set(newValue, forKey: "voicePostProcessBaseURL")
+        }
     }
     var voicePostProcessModel: String {
         get { d.string(forKey: "voicePostProcessModel") ?? VoicePostProcessor.defaultLocalModel }
         set { d.set(newValue, forKey: "voicePostProcessModel") }
     }
     var voicePostProcessAPIKey: String {
-        PostProcessCredential.shared.value()
+        PostProcessCredential.shared.value(for: voicePostProcessBaseURL)
     }
     var voicePostProcessPrompt: String {
         get {
@@ -744,6 +747,11 @@ final class AppSettings {
     /// Сохранять исходную запись диктовки рядом с текстом (задача 101).
     /// ⚠️ ПО УМОЛЧАНИЮ ВЫКЛЮЧЕНО и таким должно остаться: это единственная наша функция, которая
     /// заводит на диске часы человеческого голоса. Подробности — в `VoiceClips`.
+    var voiceAudioPurgePending: Bool {
+        get { d.bool(forKey: "voiceAudioPurgePending") }
+        set { d.set(newValue, forKey: "voiceAudioPurgePending") }
+    }
+
     var voiceSaveAudio: Bool {
         get { d.bool(forKey: "voiceSaveAudio") }
         set { setHistoryPreference(newValue, key: "voiceSaveAudio") }

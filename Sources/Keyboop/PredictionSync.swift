@@ -3,14 +3,20 @@ import CryptoKit
 import Foundation
 
 final class PredictionSync {
-    static let shared = PredictionSync(defaults: .standard, history: .shared, writer: hostWriter())
+    static let shared: PredictionSync = {
+        let ids = hostWriters()
+        return PredictionSync(defaults: .standard, history: .shared, writer: ids.current, priorWriters: ids.prior,
+                              sharingDefaults: UserDefaults(suiteName: "ru.keyboop.prediction-sync.local"))
+    }()
     static let changed = Notification.Name("KeyboopPredictionSyncChanged")
     static let importedSettings = Notification.Name("KeyboopPredictionSyncImportedSettings")
     private static let ledgerSuffix = ".preferences.json"
     private static let historySuffix = ".personal.json"
     private let defaults: UserDefaults
+    private let sharingDefaults: UserDefaults
     private let history: PersonalPredictionStore
     private let writer: UUID
+    private let priorWriters: Set<UUID>
     private let worker = DispatchQueue(label: "ru.keyboop.prediction-sync", qos: .utility)
     private let lock = NSLock()
     private var generation = 0
@@ -52,31 +58,72 @@ final class PredictionSync {
     private(set) var status = "sync.off"
     private(set) var lastSuccess: Date?
 
-    init(defaults: UserDefaults, history: PersonalPredictionStore, writer: UUID) {
+    init(defaults: UserDefaults, history: PersonalPredictionStore, writer: UUID, priorWriters: Set<UUID> = [],
+         sharingDefaults: UserDefaults? = nil) {
         self.defaults = defaults
+        self.sharingDefaults = sharingDefaults ?? defaults
         self.history = history
         self.writer = writer
+        self.priorWriters = priorWriters.subtracting([writer])
     }
 
-    // ByHost preferences keep restored copies of the same account from sharing a writer ID.
-    private static func hostWriter() -> UUID {
+    // Both app variants use one personal history on this Mac. Retain their old writer IDs so
+    // a disconnected folder or a delayed cloud copy can still withdraw its duplicate later.
+    static func hostWriters(releaseDomain: String = "ru.keyboop.app", devDomain: String = "ru.keyboop.app.dev")
+        -> (current: UUID, prior: Set<UUID>) {
         let key = "predictionSyncWriter" as CFString
-        let domain = (Bundle.main.bundleIdentifier ?? "ru.keyboop.app") as CFString
-        if let value = CFPreferencesCopyValue(key, domain, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost) as? String,
-           let id = UUID(uuidString: value) { return id }
-        let id = UUID()
-        CFPreferencesSetValue(key, id.uuidString as CFString, domain, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost)
-        CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost)
-        return id
+        let previousKey = "predictionSyncPriorWriters" as CFString
+        let user = kCFPreferencesCurrentUser, host = kCFPreferencesCurrentHost
+        let release = releaseDomain as CFString
+        func oldID(_ domain: CFString) -> UUID? {
+            (CFPreferencesCopyValue(key, domain, user, host) as? String).flatMap(UUID.init(uuidString:))
+        }
+        let stable = oldID(release)
+        let dev = oldID(devDomain as CFString)
+        let current = stable ?? dev ?? UUID()
+        let previous = CFPreferencesCopyValue(previousKey, release, user, host) as? [String] ?? []
+        var prior = Set(previous.compactMap(UUID.init(uuidString:)))
+        if let dev { prior.insert(dev) }
+        prior.remove(current)
+        let retired = prior.map(\.uuidString).sorted()
+        if stable != current || previous != retired {
+            CFPreferencesSetValue(key, current.uuidString as CFString, release, user, host)
+            CFPreferencesSetValue(previousKey, retired as CFArray, release, user, host)
+            CFPreferencesSynchronize(release, user, host)
+        }
+        return (current, prior)
+    }
+
+    private func withdrawPersonal(in folder: PredictionSyncFolder, writers: Set<UUID>, allowed: () -> Bool) throws {
+        for id in writers { try folder.withdraw(Self.historySuffix, writer: id, allowed: allowed) }
     }
 
     var enabled: Bool { defaults.bool(forKey: "predictionSyncEnabled") }
     var folderPath: String? { defaults.string(forKey: "predictionSyncFolderPath") }
-    var sharesPersonal: Bool { defaults.bool(forKey: "predictionSyncPersonal") }
+    // Consent follows the local history and destination across builds. A later launch of the
+    // other variant must not republish a snapshot that the user just withdrew.
+    private var consentKey: String? {
+        guard let folderPath else { return nil }
+        let root = URL(fileURLWithPath: folderPath, isDirectory: true).standardizedFileURL
+        let directory = root.lastPathComponent == "Keyboop Sync" ? root : root.appendingPathComponent("Keyboop Sync")
+        return "predictionSyncConsent." + PredictionSyncLedger.key(directory.path)
+    }
+    var sharesPersonal: Bool {
+        if let consentKey, let shared = sharingDefaults.object(forKey: consentKey) as? Bool { return shared }
+        return defaults.bool(forKey: "predictionSyncPersonal")
+    }
     private var personalAllowed: Bool { sharesPersonal && defaults.bool(forKey: "personalPredictionEnabled") }
     private var pendingWithdrawals: [Data] {
-        get { defaults.array(forKey: "predictionSyncPendingWithdrawals") as? [Data] ?? [] }
-        set { defaults.set(newValue, forKey: "predictionSyncPendingWithdrawals") }
+        get {
+            let key = "predictionSyncPendingWithdrawals"
+            let existing = sharingDefaults.array(forKey: key) as? [Data] ?? []
+            guard sharingDefaults !== defaults, let old = defaults.array(forKey: key) as? [Data] else { return existing }
+            let merged = existing + old.filter { !existing.contains($0) }
+            sharingDefaults.set(merged, forKey: key)
+            defaults.removeObject(forKey: key)
+            return merged
+        }
+        set { sharingDefaults.set(newValue, forKey: "predictionSyncPendingWithdrawals") }
     }
 
     private func requestWithdrawal() {
@@ -89,6 +136,7 @@ final class PredictionSync {
         let bookmark = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
         if folderPath != url.path {
             requestWithdrawal()
+            if let consentKey { sharingDefaults.set(false, forKey: consentKey) }
             defaults.removeObject(forKey: "predictionSyncCheckpoint")
             defaults.set(false, forKey: "predictionSyncPersonal")
         }
@@ -104,11 +152,16 @@ final class PredictionSync {
 
     func setSharesPersonal(_ value: Bool) {
         if !value { requestWithdrawal() }
+        if let consentKey { sharingDefaults.set(value, forKey: consentKey) }
         defaults.set(value, forKey: "predictionSyncPersonal")
         start()
     }
 
     func start() {
+        if let consentKey, sharingDefaults.object(forKey: consentKey) == nil,
+           defaults.bool(forKey: "predictionSyncPersonal") {
+            sharingDefaults.set(true, forKey: consentKey)
+        }
         lock.withLock { generation += 1 }
         timer?.invalidate()
         timer = nil
@@ -145,7 +198,7 @@ final class PredictionSync {
                     var stale = false
                     let root = try Self.resolve(withdrawal, stale: &stale)
                     let folder = try PredictionSyncFolder(root: root, writer: self.writer)
-                    try folder.withdraw(Self.historySuffix) { self.active(token) }
+                    try self.withdrawPersonal(in: folder, writers: self.priorWriters.union([self.writer])) { self.active(token) }
                     DispatchQueue.main.sync {
                         if self.active(token) { self.pendingWithdrawals.removeAll { $0 == withdrawal } }
                     }
@@ -160,7 +213,11 @@ final class PredictionSync {
                 let root = try Self.resolve(bookmark, stale: &stale)
                 let folder = try PredictionSyncFolder(root: root, writer: self.writer)
                 if !personal && !withdrawals.contains(bookmark) {
-                    do { try folder.withdraw(Self.historySuffix) { self.active(token) && !self.personalAllowed } }
+                    do {
+                        try self.withdrawPersonal(in: folder, writers: self.priorWriters.union([self.writer])) {
+                            self.active(token) && !self.personalAllowed
+                        }
+                    }
                     catch {
                         DispatchQueue.main.sync {
                             if self.active(token) && !self.personalAllowed { self.requestWithdrawal() }
@@ -168,7 +225,11 @@ final class PredictionSync {
                     }
                 }
                 try self.exchangePreferences(folder, token: token)
-                if personal && self.active(token) { try self.exchangePersonal(folder, token: token) }
+                if personal && self.active(token), try self.exchangePersonal(folder, token: token) {
+                    try self.withdrawPersonal(in: folder, writers: self.priorWriters) {
+                        self.active(token) && self.personalAllowed
+                    }
+                }
                 self.finish(token, success: true, root: root, stale: stale)
             } catch { self.finish(token, success: false, root: nil, stale: false) }
         }
@@ -239,24 +300,24 @@ final class PredictionSync {
         lastPreferences = (token, updated, files, now)
     }
 
-    private func exchangePersonal(_ folder: PredictionSyncFolder, token: Int) throws {
+    private func exchangePersonal(_ folder: PredictionSyncFolder, token: Int) throws -> Bool {
         let own = folder.own(Self.historySuffix)
         let allowed = { self.active(token) && self.personalAllowed }
-        guard allowed() else { return }
-        let urls = try folder.files(suffix: Self.historySuffix)
+        guard allowed() else { return false }
+        let urls = try folder.files(suffix: Self.historySuffix, excluding: priorWriters)
         let files = try stamps(urls)
         let now = ProcessInfo.processInfo.systemUptime
         let local = history.versionedLocalSnapshot()
         if let local, let cache = lastPersonal, cache.generation == token,
            cache.version == local.version, files == cache.files, now - cache.checked < 300,
            DispatchQueue.main.sync(execute: { importedDigest != nil && importedSession == history.session }) {
-            return
+            return true
         }
         var source: Data?
         var snapshots: [Data] = []
         var digest = SHA256()
         for url in urls {
-            guard allowed() else { return }
+            guard allowed() else { return false }
             let data = try folder.read(url, limit: 16_000_000)
             if url.lastPathComponent == own.lastPathComponent { source = data }
             else {
@@ -286,7 +347,7 @@ final class PredictionSync {
             if let cache = lastPersonal, cache.generation == token, cache.version == local.version,
                let source, Data(SHA256.hash(data: source)) == cache.publishedDigest {
                 lastPersonal = (token, local.version, files, now, cache.publishedDigest)
-                return
+                return true
             }
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys
@@ -294,7 +355,9 @@ final class PredictionSync {
             guard data.count <= 16_000_000 else { throw CocoaError(.fileWriteOutOfSpace) }
             if data != source { try folder.write(data, to: own, allowed: allowed) }
             lastPersonal = (token, local.version, files, now, Data(SHA256.hash(data: data)))
+            return true
         }
+        return false
     }
 
     private func finish(_ token: Int, success: Bool, root: URL?, stale: Bool) {

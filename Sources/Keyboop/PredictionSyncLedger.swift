@@ -116,14 +116,15 @@ struct PredictionSyncFolder {
         }
     }
 
-    func files(suffix: String) throws -> [URL] {
+    func files(suffix: String, excluding writers: Set<UUID> = []) throws -> [URL] {
         let urls = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         var result: [URL] = []
         for url in urls {
             var name = url.lastPathComponent
             let placeholder = name.hasPrefix(".") && name.hasSuffix(".icloud")
             if placeholder { name = String(name.dropFirst().dropLast(".icloud".count)) }
-            guard name.hasSuffix(suffix), UUID(uuidString: String(name.dropLast(suffix.count))) != nil else { continue }
+            guard name.hasSuffix(suffix), let id = UUID(uuidString: String(name.dropLast(suffix.count))),
+                  !writers.contains(id) else { continue }
             if placeholder {
                 try fm.startDownloadingUbiquitousItem(at: directory.appendingPathComponent(name))
                 throw CocoaError(.fileReadUnknown)
@@ -135,8 +136,8 @@ struct PredictionSyncFolder {
 
     func own(_ suffix: String) -> URL { directory.appendingPathComponent(writer.uuidString + suffix) }
 
-    func withdraw(_ suffix: String, allowed: () -> Bool) throws {
-        let item = own(suffix)
+    func withdraw(_ suffix: String, writer id: UUID? = nil, allowed: () -> Bool) throws {
+        let item = directory.appendingPathComponent((id ?? writer).uuidString + suffix)
         func exists(_ url: URL) throws -> Bool {
             do { _ = try fm.attributesOfItem(atPath: url.path); return true }
             catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {

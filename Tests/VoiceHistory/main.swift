@@ -119,6 +119,15 @@ let pruned = reopened.commit([clipboard, imported], to: archiveURL, key: { key }
 }
 check("cleanup failure follows the committed archive and leaves the clip for retry",
       pruned == .saved && deleted == ["shared"] && fs.fileExists(atPath: clipFile.path))
+let explicitPurge = archiveURL.deletingLastPathComponent().appendingPathComponent("explicit-purge.enc")
+var explicitArchive = VoiceHistoryArchive()
+precondition(explicitArchive.commit([voice], to: explicitPurge, key: { key }, deleteClip: { _ in true }) == .saved)
+let purgeAwaitingUnlink = explicitArchive.commit([], to: explicitPurge, key: { key }, legacyOrphans: { _ in [] },
+                                                  deleteClip: { _ in false })
+check("explicit purge reports remaining files", purgeAwaitingUnlink == .audioCleanupPending &&
+      fs.fileExists(atPath: VoiceHistoryArchive.cleanupURL(for: explicitPurge).path))
+check("explicit purge succeeds after retry", explicitArchive.commit([], to: explicitPurge, key: { key }, legacyOrphans: { _ in [] },
+                                                                     deleteClip: { _ in true }) == .saved)
 // A fresh process must recover a failed deletion using only the persisted archive and journal.
 var restarted = VoiceHistoryArchive()
 _ = restarted.load(from: archiveURL) { [key] }
@@ -312,7 +321,23 @@ check("unlock restores access without restarting or rewriting",
       !retryStore.archiveUnavailable && !recoveredEntries.isEmpty && recoveredEntries.contains(voice))
 let afterUnlock = try Data(contentsOf: lockedURL)
 check("old archive bytes unchanged on unlock", afterUnlock == original)
+// The settings switch stays off when cleanup must wait for a key.
+AppSettings.shared.voiceSaveAudio = false
+AppSettings.shared.voiceAudioPurgePending = true
+VoiceClips.root = directory.appendingPathComponent("unwritten-fixture-clips")
+unlocked = false
+let pendingStore = VoiceHistory(fileURL: lockedURL, readKeys: { unlocked ? [key] : [] }, writeKey: { key })
+pendingStore.resumePendingCleanup()
+check("locked purge keeps the user's capture choice", pendingStore.archiveUnavailable && AppSettings.shared.dictationAudioPermission == nil)
+unlocked = true
+pendingStore.resumePendingCleanup()
+check("reopened archive finishes the pending purge", pendingStore.all().allSatisfy { $0.audio == nil } && !AppSettings.shared.voiceAudioPurgePending)
+pendingStore.add("after cleanup", recording: .init(samples: [0.2], permission: AppSettings.shared.dictationAudioPermission))
+let nextDictation = pendingStore.lastVisible()
+check("dictation after key recovery saves only text", nextDictation?.text == "after cleanup" && nextDictation?.audio == nil)
+AppSettings.shared.voiceSaveAudio = true
 
+checkClipDurationReads()
 try checkDeferredDictation(in: directory, key: key)
 try checkRecoveredCallStore(in: directory, key: key)
 print("\(checks) voice-history checks passed")

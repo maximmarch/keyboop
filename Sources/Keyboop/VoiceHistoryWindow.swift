@@ -482,7 +482,7 @@ final class VoiceHistoryWindowController: NSWindowController, NSWindowDelegate, 
         // бы нажать кнопку, которая ничего не делает.
         if let clip = e.audio, VoiceClips.exists(clip) {
             actions.append(cardIcon("square.and.arrow.down", L10n.t("hist.saveAudio"), #selector(saveAudio(_:)), tag))
-            bodyViews.append(VoiceClipPlayerView(clipID: clip, wave: e.wave))
+            bodyViews.append(VoiceClipPlayerView(clipID: clip, wave: e.wave, duration: e.audioDuration))
         }
         actions.append(del)
         guard bodyViews.count > 1 else { return HoverCard(date: date, kind: kind, body: text, actions: actions) }

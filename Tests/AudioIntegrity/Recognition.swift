@@ -35,6 +35,20 @@ enum RecognitionSelectionTests {
         let recovered = await MediaTests.load(input, call: restored)
         guard case .done = recovered else { fatalError("Pinned call failed: \(recovered)") }
         precondition(VoiceHistory.shared.added.last?.text == "multilingual/ru-en multilingual/ru-en")
+        var levels = CallTrackLevels()
+        levels.observe(bufferCount: 2)
+        precondition(!levels.microphoneOnly)
+        levels.heard(stream: 0)
+        precondition(levels.microphoneOnly)
+        var micCall = restored
+        micCall.microphoneOnly = levels.microphoneOnly
+        let micSaved = await MediaTests.load(input, call: micCall)
+        guard case .done = micSaved, let row = VoiceHistory.shared.added.last else { fatalError("microphone-only recovery failed") }
+        precondition(!row.text.isEmpty && row.title.contains("microphone only"))
+        var restarted = CallTrackLevels()
+        restarted.heard(stream: 1)
+        levels.merge(restarted)
+        precondition(!levels.microphoneOnly)
         controller.unavailableModels.insert(first.modelID)
         let rows = VoiceHistory.shared.added.count
         let missing = await MediaTests.load(input, call: restored)

@@ -77,7 +77,7 @@ func checkDeferredDictation(in directory: URL, key: SymmetricKey) throws {
         let card = entries.first { $0.sessionID == original.sessionID }
         if action == "attach" {
             check("same text/date recordings attach to their own IDs",
-                  entries.count == 2 && card?.wave == [1] && Set(entries.compactMap(\.audio)).count == 2)
+                  entries.count == 2 && card?.wave == [1] && card?.audioDuration == 1 && Set(entries.compactMap(\.audio)).count == 2)
         } else {
             check("stale or failed encoder leaves no clip (\(action))",
                   card?.audio == nil && !fs.fileExists(atPath: clips.appendingPathComponent(original.sessionID!).path))

@@ -40,32 +40,13 @@ enum MicVolume {
         }.filter { var a = $0; return AudioObjectHasProperty(dev, &a) }
     }
 
-    /// Устройство ВВОДА по умолчанию.
-    ///
-    /// ⚠️ Берём именно системное умолчание, а НЕ резолвим выбранный в настройках UID. Резолв по UID
-    /// на пути старта записи запрещён комментарием в `AudioRecorder`: на Bluetooth он стоил сотни
-    /// миллисекунд. Практическое следствие: если человек выбрал в наших настройках не системный
-    /// микрофон, уровень мы ему не тронем. Это честнее, чем задерживать старт записи.
-    private static func defaultInputDevice() -> AudioDeviceID? {
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain)
-        var dev = AudioDeviceID(0)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev) == noErr,
-              dev != kAudioObjectUnknown else { return nil }
-        return dev
-    }
-
     /// Текущий уровень входа, 0…1. nil — устройство уровня не отдаёт.
     ///
     /// ⚠️ СТАТУС ПРОВЕРЯЕМ ОБЯЗАТЕЛЬНО. Неудачный `AudioObjectGetPropertyData` ЗАТИРАЕТ переданный
     /// буфер нулём (воспроизведено в разборе 07.08). Код, игнорирующий возврат, решил бы, что
     /// громкость входа равна нулю, и бодро «поднял» бы её на устройстве, которое регулировки не
     /// имеет вовсе.
-    static func current() -> Float? {
-        guard let dev = defaultInputDevice() else { return nil }
+    private static func current(on dev: AudioDeviceID) -> Float? {
         for var addr in addresses(dev) {
             var v = Float32(0)
             var size = UInt32(MemoryLayout<Float32>.size)
@@ -77,8 +58,8 @@ enum MicVolume {
     /// Умеет ли текущее устройство отдавать управление уровнем входа.
     /// У «iPhone Microphone», RØDE Wireless GO II и ZOOM H2essential такого свойства нет вовсе —
     /// строка настройки на них обязана честно гаснуть, а не предлагать неработающее.
-    static func supported() -> Bool {
-        guard let dev = defaultInputDevice() else { return false }
+    static func supported(onUID uid: String?) -> Bool {
+        guard let uid, let dev = AudioDevices.deviceID(forUID: uid) else { return false }
         for var addr in addresses(dev) {
             var settable = DarwinBoolean(false)
             if AudioObjectIsPropertySettable(dev, &addr, &settable) == noErr, settable.boolValue { return true }
@@ -93,10 +74,8 @@ enum MicVolume {
     /// совпадения не будет никогда. Допуск 0.03 покрывает шаг (1/24 ≈ 0.042 — берём чуть меньше,
     /// чтобы не проглядеть настоящий промах на устройстве с мелкой шкалой).
     @discardableResult
-    static func apply(_ target: Float) -> Bool {
-        guard let dev = defaultInputDevice() else { return false }
+    private static func apply(_ target: Float, on dev: AudioDeviceID, before: Float) -> Bool {
         let want = Float32(max(0, min(1, target)))
-        let before = current()
         var wrote = false
         for var addr in addresses(dev) {
             var settable = DarwinBoolean(false)
@@ -107,7 +86,7 @@ enum MicVolume {
                 if addr.mElement == kAudioObjectPropertyElementMain { break }   // главный перекрывает каналы
             }
         }
-        guard wrote, let now = current() else {
+        guard wrote, let now = current(on: dev) else {
             kbLog("микрофон: устройство не даёт менять уровень входа — оставляю как есть")
             return false
         }
@@ -115,20 +94,22 @@ enum MicVolume {
         // Форма строки такая же, как у приглушения выхода («громкость: 45% → 30% …»), чтобы в
         // диагностике отзывов обе читались одинаково.
         kbLog(String(format: "микрофон: %.0f%% → %.0f%% перед диктовкой%@",
-                     (before ?? 0) * 100, now * 100, ok ? "" : " (система не приняла значение)"))
+                     before * 100, now * 100, ok ? "" : " (система не приняла значение)"))
         return ok
     }
 
     /// Поднять уровень перед записью, если человек включил это в настройках.
     /// Зовётся ПЕРЕД стартом записи: после старта поздно, кусок речи уже уйдёт с прежним уровнем.
-    static func raiseIfEnabled() {
+    static func raiseIfEnabled(onUID uid: String) {
         let s = AppSettings.shared
         guard s.voiceMicGain else { return }
         let target = Float(s.voiceMicGainLevel) / 100
-        guard let now = current() else { return }
-        // Уже не ниже нужного — не трогаем: лишняя запись свойства это лишний повод для чужой
-        // программы «ответить» своей.
-        guard now < target - 0.03 else { return }
-        apply(target)
+        raise(onUID: uid, to: target, resolve: AudioDevices.deviceID(forUID:), read: current(on:), write: apply(_:on:before:))
+    }
+
+    static func raise(onUID uid: String, to target: Float, resolve: (String) -> AudioDeviceID?,
+                      read: (AudioDeviceID) -> Float?, write: (Float, AudioDeviceID, Float) -> Bool) {
+        guard let device = resolve(uid), let before = read(device), before < target - 0.03 else { return }
+        _ = write(target, device, before)
     }
 }

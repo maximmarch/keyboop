@@ -63,7 +63,17 @@ enum AudioDevices {
     /// AudioDeviceID по сохранённому UID (или nil, если устройство пропало).
     static func deviceID(forUID uid: String) -> AudioDeviceID? {
         guard !uid.isEmpty else { return nil }
-        return inputs().first { $0.uid == uid }?.id
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var qualifier = uid as CFString
+        var device = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout.size(ofValue: device))
+        let status = withUnsafePointer(to: &qualifier) {
+            AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address,
+                                       UInt32(MemoryLayout<CFString>.size), $0, &size, &device)
+        }
+        return status == noErr && device != kAudioObjectUnknown ? device : nil
     }
 
     /// Имя ТЕКУЩЕГО системного входа по умолчанию (диагностика «микрофон молчит»: видно,

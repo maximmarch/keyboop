@@ -4,6 +4,14 @@ import ApplicationServices
 extension TextReplacer {
     /// Captured when the user initiates a write. The event tap never waits for an AX reply.
     final class Target {
+        struct InputGeneration: Equatable {
+            let focus: UInt64
+            let edit: UInt64
+
+            func permitsInlineEdit(wordFocus: UInt64?, scheduled: Self? = nil) -> Bool {
+                focus == wordFocus && (scheduled == nil || scheduled == self)
+            }
+        }
         private static let lock = NSLock()
         private static var focusGeneration: UInt64 = 0
         private static var editGeneration: UInt64 = 0
@@ -69,6 +77,10 @@ extension TextReplacer {
 
         static func invalidateFocus() { lock.withLock { focusGeneration &+= 1 } }
 
+        static var currentGeneration: InputGeneration {
+            lock.withLock { InputGeneration(focus: focusGeneration, edit: editGeneration) }
+        }
+
         var generationIsCurrent: Bool {
             Self.lock.withLock { generation == Self.focusGeneration && editGeneration == Self.editGeneration }
         }
@@ -95,6 +107,12 @@ extension TextReplacer {
         /// of that key. Check the actual suffix after the settle interval, on the synthesis queue.
         func replacementSite(_ suffix: String, alternate: String?,
                              readText: (AXUIElement, CFRange) -> String? = Target.readSuffix) -> (pid: pid_t, selected: Bool)? {
+            guard let site = replacementSnapshot(suffix, alternate: alternate, readText: readText) else { return nil }
+            return (site.receiver, (site.selection?.length ?? 0) > 0)
+        }
+
+        func replacementSnapshot(_ suffix: String, alternate: String? = nil,
+                                 readText: (AXUIElement, CFRange) -> String? = Target.readSuffix) -> Snapshot? {
             ready.wait()
             guard generationIsCurrent, let frontPID, frontmost() == frontPID, let initial,
                   let current = readSnapshot(true), initial.matches(current, requireCaret: requiresCaret),
@@ -105,7 +123,7 @@ extension TextReplacer {
             let span = CFRange(location: range.location - count, length: count)
             guard let found = readText(current.field, span),
                   found == suffix || found == alternate, generationIsCurrent else { return nil }
-            return (current.receiver, range.length > 0)
+            return current
         }
 
         private static func readSuffix(field: AXUIElement, range: CFRange) -> String? {
@@ -213,6 +231,22 @@ extension TextReplacer.Target {
                                        readSnapshot: readSnapshot, initialSnapshot: current)
         guard generation == next.generation, editGeneration == next.editGeneration else { return nil }
         return DictationReceipt(before: self, after: next)
+    }
+
+    /// Editors can accept, truncate or reject posted keystrokes. Wait briefly for
+    /// the original editor to expose the exact insertion before submitting it.
+    func submitConfirmedInsertion(_ text: String,
+                                 readText: (AXUIElement, CFRange) -> String? = TextReplacer.Target.readSuffix,
+                                 postReturn: (pid_t) -> Bool) -> Bool {
+        for attempt in 0..<4 {
+            guard generationIsCurrent else { return false }
+            if attempt > 0 { Thread.sleep(forTimeInterval: 0.015) }
+            if let receipt = confirmedInsertion(text, readText: readText),
+               let pid = receipt.after.validatedPID(requireCaret: true) {
+                return postReturn(pid)
+            }
+        }
+        return false
     }
 
 }

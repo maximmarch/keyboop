@@ -366,9 +366,9 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
     /// другую программу за версией системы, вернулся через меню — и текста нет, отменить нельзя
     /// (программная замена .string не пишется в undo). Найдено ревью 28.07.
     private func showForm() {
-        diagnosticSnapshot = nil
         guard let w = window, let form = formContent else { return }
         guard w.contentView !== form else { return }
+        diagnosticSnapshot = nil
         textView.string = ""
         placeholder.isHidden = false
         status.stringValue = ""

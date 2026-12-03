@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 
 enum VoiceHistorySaveResult: Equatable {
-    case saved, disabled, unavailable, encryptionFailed, writeFailed, changed, partialCallRetained
+    case saved, disabled, unavailable, encryptionFailed, writeFailed, changed, partialCallRetained, audioCleanupPending
 
     var messageKey: String {
         switch self {
@@ -11,6 +11,7 @@ enum VoiceHistorySaveResult: Equatable {
         case .unavailable: return "hist.saveUnavailable"
         case .changed: return "hist.clearChanged"
         case .partialCallRetained: return "call.partialKept"
+        case .audioCleanupPending: return "hist.audioCleanupPending"
         case .encryptionFailed, .writeFailed: return "hist.saveFailed"
         case .saved: return "hist.saveDone"
         }
@@ -144,6 +145,7 @@ struct VoiceHistoryArchive {
             // Missing files count as removed. Keeping the full journal after a partial failure
             // makes retries idempotent, including crashes between unlink and journal removal.
             if stillPending.isEmpty { try? FileManager.default.removeItem(at: journal) }
+            else if legacyOrphans != nil { return .audioCleanupPending }
         }
         return .saved
     }

@@ -10,6 +10,7 @@ enum L10n {
         case "hist.importPartialSource": return "%@ (%@/%@)"
         case "call.downloadRecoveryModel": return "Download %@ again to recover the recording."
         case "call.partialSource": return "%@ (partial)"
+        case "call.micOnlySource": return "%@ (microphone only)"
         case "call.recoveredSource": return "%@ (recovered)"
         case "call.salvageMissing": return "[Missing parts: %@.]"
         default: return key
@@ -53,7 +54,7 @@ enum VoiceClips {
     ]
     static var accept = true
     struct Prepared { let wave: [UInt8] }
-    static func prepareEncoded(_ raw: Data, wave: [UInt8]) -> Prepared? {
+    static func prepareEncoded(_ raw: Data, wave: [UInt8], duration: TimeInterval) -> Prepared? {
         accept ? Prepared(wave: wave) : nil
     }
 }

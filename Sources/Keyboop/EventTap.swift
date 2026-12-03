@@ -44,7 +44,6 @@ final class EventTap {
     private var tap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var mouseMonitor: Any?
-    private var localMouseMonitor: Any?
     /// Когда тапу в последний раз принесли событие. Инициализируем «сейчас», а не нулём: иначе
     /// свежезапущенное приложение первые две минуты считалось бы молчащим.
     private var lastEventAt = ProcessInfo.processInfo.systemUptime
@@ -241,7 +240,8 @@ final class EventTap {
         // человек хотел всего лишь прибавить звук. Событие пропускаем насквозь, нам нужен только
         // сам факт «при зажатом модификаторе что-то нажали».
         let sysDefined = CGEventMask(1) << 14
-        let mask = bit(.keyDown) | bit(.flagsChanged) | bit(.keyUp) | sysDefined
+        let mouseDown = bit(.leftMouseDown) | bit(.rightMouseDown) | bit(.otherMouseDown)
+        let mask = bit(.keyDown) | bit(.flagsChanged) | bit(.keyUp) | sysDefined | mouseDown
         guard let newTap = CGEvent.tapCreate(
             tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
             eventsOfInterest: mask, callback: eventTapCallback,
@@ -303,12 +303,6 @@ final class EventTap {
             return CGEvent.tapIsEnabled(tap: t)
         }
         // The global monitor excludes clicks in Keyboop's own windows.
-        if localMouseMonitor == nil {
-            localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { event in
-                TextReplacer.Target.invalidateFocus()
-                return event
-            }
-        }
         // mouseMonitor ставим один раз (переживает пересоздание tap).
         if mouseMonitor == nil {
             mouseMonitor = NSEvent.addGlobalMonitorForEvents(
@@ -338,6 +332,9 @@ final class EventTap {
                 if SnippetPicker.shared.isOpen { onMain { SnippetPicker.shared.hide() } }
                 self.otherKeyBetweenTaps = true
                 self.otherKeyDuringCombo = true
+                if self.tap.map({ !CGEvent.tapIsEnabled(tap: $0) }) ?? true {
+                    TextReplacer.Target.invalidateFocus()
+                }
                 self.handler?.handleContextReset(at: clickAt)
                 if ev.type == .leftMouseDown {
                     (self.handler as? Engine)?.scheduleInfillAfterClick(at: clickAt)
@@ -387,6 +384,12 @@ final class EventTap {
     @inline(__always) private func onMain(_ b: @escaping () -> Void) { DispatchQueue.main.async(execute: b) }
 
     func handle(type: CGEventType, event: CGEvent, proxy: CGEventTapProxy) -> Unmanaged<CGEvent>? {
+        // Invalidate before a following keyboard marker reaches this same tap. The
+        // global AppKit monitor handling UI and buffer updates is asynchronous.
+        if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
+            TextReplacer.Target.invalidateFocus()
+            return Unmanaged.passUnretained(event)
+        }
         // Инструментовка: если колбэк вдруг стал медленным — увидим это ДО того, как система вырубит
         // тап, а не по факту потерянных нажатий.
         // ⚠️ МЕРЯЕМ ВОЗРАСТ СОБЫТИЯ, А НЕ ТЕЛО ОБРАБОТЧИКА (31.07). Прежний замер брал время от входа
@@ -428,7 +431,7 @@ final class EventTap {
         // поэтому глотание не нарушает инвариант парности.
         if type == .keyDown,
            sourceUserData == kbPauseFixMarker {
-            (handler as? Engine)?.handlePauseFixMarker(post: { $0.tapPostEvent(proxy) })
+            (handler as? Engine)?.handlePauseFixMarker(timestamp: event.timestamp, post: { $0.tapPostEvent(proxy) })
             return nil
         }
         if (type == .keyDown || type == .keyUp),

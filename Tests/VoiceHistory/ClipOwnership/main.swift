@@ -17,7 +17,7 @@ func makeFile(_ data: Data) throws -> String {
     try data.write(to: directory.appendingPathComponent(id + ".enc"))
     return id
 }
-let attachment = VoiceClips.prepareEncoded(Data([1, 2, 3]), wave: [1])!
+let attachment = VoiceClips.prepareEncoded(Data([1, 2, 3]), wave: [1], duration: 1)!
 let owned = try makeFile(attachment.ciphertext)
 let referenced = try makeFile(attachment.ciphertext)
 _ = try makeFile(Data("user note".utf8))

@@ -11,23 +11,37 @@ let suite = "ru.keyboop.fixture." + UUID().uuidString
 let defaults = UserDefaults(suiteName: suite)!
 defer { defaults.removePersistentDomain(forName: suite) }
 defaults.set("fixture", forKey: key)
-var saved: String?
+let oldServer = "https://one.example/v1"
+let newServer = "https://two.example/v1"
+defaults.set(oldServer, forKey: "voicePostProcessBaseURL")
+var keys = [String: String]()
 var writable = false
 func makeStore() -> PostProcessCredential {
-    PostProcessCredential(defaults: defaults, read: { (saved == nil ? errSecItemNotFound : errSecSuccess, saved) },
-                          write: { value in
-                              guard writable else { return errSecInteractionNotAllowed }
-                              saved = value.isEmpty ? nil : value
-                              return errSecSuccess
-                          })
+    PostProcessCredential(defaults: defaults, read: { account in
+        (keys[account] == nil ? errSecItemNotFound : errSecSuccess, keys[account])
+    }, write: { account, value in
+        guard writable else { return errSecInteractionNotAllowed }
+        keys[account] = value.isEmpty ? nil : value
+        return errSecSuccess
+    })
 }
-precondition(makeStore().value() == "fixture" && defaults.string(forKey: key) == "fixture")
+precondition(makeStore().value(for: oldServer) == "fixture" && defaults.string(forKey: key) == "fixture")
+defaults.set(newServer, forKey: "voicePostProcessBaseURL")
+precondition(makeStore().value(for: newServer).isEmpty)
+keys["external-server"] = "previous-keychain"
 writable = true
-precondition(makeStore().value() == "fixture" && saved == "fixture" && defaults.object(forKey: key) == nil)
+precondition(makeStore().value(for: oldServer) == "previous-keychain")
+precondition(keys["external-server"] == nil && defaults.object(forKey: key) == nil)
+let sameServer = "https://ONE.example:443/other/path"
+precondition(makeStore().value(for: sameServer) == "previous-keychain")
+precondition(makeStore().value(for: "https://one.example:8443/v1").isEmpty)
+precondition(makeStore().save("second-key", for: newServer))
 writable = false
-precondition(!makeStore().save("replacement") && saved == "fixture")
+precondition(!makeStore().save("replacement", for: oldServer))
 writable = true
-precondition(makeStore().save("") && saved == nil)
+precondition(makeStore().save("", for: sameServer) && makeStore().value(for: oldServer).isEmpty)
+precondition(makeStore().value(for: newServer) == "second-key")
+precondition(!makeStore().save("key", for: "http://insecure.test/v1"))
 
 typealias Policy = PostProcessResponsePolicy
 for address in ["https://example.org/v1", "http://localhost:11434/v1", "http://[::1]:11434/v1"] {
@@ -331,3 +345,36 @@ for familyID in familyIDs {
     })
 }
 print("Model size, fallback, paths, language choices, credential migration, transport and response checks passed.")
+
+
+// A catalog refresh keeps a compatible local installation even if its entry disappears upstream.
+let previous = try Data(contentsOf: catalogURL)
+try ModelDownloader.publishCatalog(previous)
+let removedID = "nemotron-3.5-asr-streaming-0.6b"
+let oldModel = ModelDownloader.model(id: removedID)!
+let oldWeights = directory.appendingPathComponent(oldModel.filename)
+try setSize(oldModel.sizeBytes, at: oldWeights)
+var smaller = try JSONSerialization.jsonObject(with: previous) as! [String: Any]
+// Same filename and size can also represent a replacement revision. The original receipt
+// keeps recognition bound to the installed revision while the download row offers the new one.
+var changed = smaller
+var updatedModels = changed["models"] as! [[String: Any]]
+let rowIndex = updatedModels.firstIndex { $0["id"] as? String == removedID }!
+var filesByQuant = updatedModels[rowIndex]["files"] as! [String: [String: Any]]
+filesByQuant[oldModel.quant]!["sha256"] = String(repeating: "a", count: 64)
+updatedModels[rowIndex]["files"] = filesByQuant
+changed["models"] = updatedModels
+try ModelDownloader.publishCatalog(JSONSerialization.data(withJSONObject: changed))
+let upgrade = ModelDownloader.catalogRows(selectedID: removedID).first { $0.id == removedID }!
+precondition(upgrade.needsUpdate && upgrade.installed?.sha256 == oldModel.sha256 &&
+             upgrade.target.sha256 != oldModel.sha256)
+smaller["models"] = (smaller["models"] as! [[String: Any]]).filter { $0["id"] as? String != removedID }
+try ModelDownloader.publishCatalog(JSONSerialization.data(withJSONObject: smaller))
+precondition(ModelDownloader.resolvedModelPath(for: removedID) == oldWeights.path)
+precondition(ModelDownloader.catalogRows(selectedID: removedID).contains { $0.id == removedID && $0.installed != nil })
+var deletedOldModel: Bool?
+ModelDownloader.shared.delete(removedID) { deletedOldModel = $0 }
+let deadline = Date().addingTimeInterval(4)
+while deletedOldModel == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+precondition(deletedOldModel == true && !FileManager.default.fileExists(atPath: oldWeights.path))
+precondition(!ModelDownloader.catalog.contains { $0.id == removedID })

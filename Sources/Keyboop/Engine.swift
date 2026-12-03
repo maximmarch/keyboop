@@ -7,6 +7,7 @@ import Carbon
 final class Engine: EventTapHandler {
     let layout = LayoutManager()
     private let buffer = KeystrokeBuffer()
+    private var inlineWordFocus: UInt64?
     private let eventTap = EventTap()
     let wordCompletion = WordCompletion()
     private var sageTypingMode: SageTypingMode = .off
@@ -303,8 +304,8 @@ final class Engine: EventTapHandler {
                 TextReplacer.Target.invalidateFocus()
                 self?.pendingSoftReset = true
                 self?.refreshFrontmostAppCache()   // inline-путь читает кеш (в колбэке NSWorkspace нельзя)
-                if SiteBrowser.from(bundleID: self?.frontAppBID ?? "") != nil {
-                    WebsiteContextProvider.shared.requestFreshContext()
+                if let bundleID = self?.frontAppBID, SiteBrowser.from(bundleID: bundleID) != nil {
+                    WebsiteContextProvider.shared.requestFreshContext(forBundleID: bundleID)
                 }
                 FocusLayoutPredictor.shared.schedulePredict(reason: .appActivated)
             }
@@ -448,8 +449,10 @@ final class Engine: EventTapHandler {
                     self?.layout.noteCurrentAsUserChoice()
                     if isSelectedChange {
                         // Через 30мс HIToolbox точно устоялся — запоминаем выбор для открытого чата/окна.
+                        let focus = TextReplacer.Target.currentGeneration.focus
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-                            guard let self, !self.layout.withinOwnSelectGrace else { return }
+                            guard let self, TextReplacer.Target.currentGeneration.focus == focus,
+                                  !self.layout.withinOwnSelectGrace else { return }
                             FocusLayoutPredictor.shared.noteManualLayoutChoice(cyrillic: self.layout.currentIsCyrillic())
                         }
                     }
@@ -582,7 +585,6 @@ final class Engine: EventTapHandler {
     }
 
     func handleContextReset(at eventTime: TimeInterval) {
-        TextReplacer.Target.invalidateFocus()
         wordCompletion.resetInferenceContext()
         SageCorrectionCoordinator.shared.cancelTyping(through: eventTime)
         contextResetAt = eventTime
@@ -733,6 +735,14 @@ final class Engine: EventTapHandler {
             // этого нажатия пропускаем (см. асинхронный блок ниже), иначе слово пропадёт.
             let shortcutSpace = keyCode == 49 && cmdOrCtrl
             let ws = shortcutSpace ? "" : (keyCode == 48 ? "\t" : (keyCode == 36 ? "\n" : " "))
+            if !buffer.currentWord.isEmpty,
+               !TextReplacer.Target.currentGeneration.permitsInlineEdit(wordFocus: inlineWordFocus) {
+                // The last word may still be used by a checked manual conversion.
+                // A delimiter at a different caret cannot trigger a snippet or a correction.
+                buffer.boundary(ws, at: eventTime)
+                TypographyCoordinator.shared.resetContext()
+                return false
+            }
             // Разворот сниппета — только по выбранным в настройках клавишам (пробел/Enter/Tab).
             // Все галочки сняты → автозамена выключена (snippetsDisabled), сниппеты не трогаем.
             let snipKeyOK = InputEventPolicy.allowsSnippetBoundary(flags) && ((keyCode == 49 && settings.snippetExpandSpace)
@@ -779,8 +789,16 @@ final class Engine: EventTapHandler {
                         break
                     }
                     if parsed.hasUserFields {
-                        expandInteractiveTemplate(snippet, trigger: buffer.currentWord, whitespace: ws)
-                        return true
+                        let boundary = InputEventPolicy.InteractiveSnippetBoundary(trigger: buffer.currentWord, whitespace: ws)
+                        guard expandInteractiveTemplate(snippet, boundary: boundary) else { break }
+                        if boundary.consumesKey {
+                            buffer.clear()
+                            TypographyCoordinator.shared.resetContext()
+                        } else {
+                            buffer.boundary(ws, at: eventTime)
+                            TypographyCoordinator.shared.appendBoundary(ws)
+                        }
+                        return boundary.consumesKey
                     } else {
                         guard let swallow = stageSnippetBoundary(ws, post: post) else { break }
                         expandAutoTemplate(snippet, trigger: buffer.currentWord, whitespace: ws, eventTime: eventTime)
@@ -929,6 +947,7 @@ final class Engine: EventTapHandler {
                 return false
             } // это шорткат, не текст
             if let scalar = characters.unicodeScalars.first, isPrintable(scalar) {
+                if buffer.currentWord.isEmpty { inlineWordFocus = TextReplacer.Target.currentGeneration.focus }
                 lastRealKeyAt = ProcessInfo.processInfo.systemUptime
                 FocusLayoutPredictor.shared.noteRealKey(at: eventTime)
                 // INLINE-ПОЧИНКА (25.07): пробуем заменить слово ПРЯМО ЗДЕСЬ, внутри колбэка тапа —
@@ -963,7 +982,8 @@ final class Engine: EventTapHandler {
                 // live-fix стреляет через 150мс ТИШИНЫ: пальцы замерли — синтетике никто не мешает.
                 // На границе слова (пробел/Enter) конверсия как была — без задержки.
                 if settings.liveFixEnabled && resolvedContext.effectiveAutoSwitch && !Pause.active {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.pauseFixTick() }
+                    let generation = TextReplacer.Target.currentGeneration
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.pauseFixTick(generation) }
                 }
             }
         }
@@ -992,7 +1012,10 @@ final class Engine: EventTapHandler {
               canProofreadTyping() else { return }
         SageCorrectionCoordinator.shared.observeTyping(key, in: pid, at: eventTime, mode: sageTypingMode,
             isEligible: { [weak self] in self?.canProofreadTyping() ?? false },
-            didApply: { [weak self] in self?.handleContextReset(at: ProcessInfo.processInfo.systemUptime) })
+            didApply: { [weak self] in
+                TextReplacer.Target.invalidateFocus()
+                self?.handleContextReset(at: ProcessInfo.processInfo.systemUptime)
+            })
     }
 
     private func canProofreadTyping() -> Bool {
@@ -1315,6 +1338,7 @@ final class Engine: EventTapHandler {
     /// взведён навсегда, и паузная правка молча умерла бы до перезапуска. Пустышка летит миллисекунды,
     /// поэтому всё старше полсекунды считаем пропавшим и разрешаем новую.
     private var pauseFixMarkerPostedAt: TimeInterval = 0
+    private var pendingPauseFix: (timestamp: UInt64, generation: TextReplacer.Target.InputGeneration)?
     /// Счётчики доставки пустышки (см. handlePauseFixMarker) — единственный способ отличить
     /// «условия не сошлись» от «событие не дошло».
     private var pauseFixSentCount = 0
@@ -1325,7 +1349,8 @@ final class Engine: EventTapHandler {
 
     /// Таймер паузы (150мс тишины). Дешёвые проверки + AX-фантом (ему не место в колбэке тапа:
     /// AX-IPC до десятков мс — риск таймаута) → постим пустышку.
-    private func pauseFixTick() {
+    private func pauseFixTick(_ generation: TextReplacer.Target.InputGeneration) {
+        guard canApplyPauseFix(generation) else { return }
         // Пауза «Не мешать»: тик мог быть запланирован за миг до её включения — не стреляем.
         guard !Pause.active else { return }
         // ⚠️ ДВЕ РАЗНЫЕ ПРИЧИНЫ, И ОТКАТ У НИХ РАЗНЫЙ (разделено 31.07). Раньше здесь стоял один
@@ -1377,6 +1402,7 @@ final class Engine: EventTapHandler {
         guard let e = CGEvent(keyboardEventSource: nil, virtualKey: 255, keyDown: true) else { return }
         e.flags = []
         e.setIntegerValueField(.eventSourceUserData, value: kbPauseFixMarker)
+        pendingPauseFix = (e.timestamp, generation)
         pauseFixMarkerPostedAt = ProcessInfo.processInfo.systemUptime
         pauseFixSentCount &+= 1
         // ⚠️ ИМЕННО `.cghidEventTap`, и менять нельзя (11.09.2026). Печатающая синтетика уехала на
@@ -1391,8 +1417,16 @@ final class Engine: EventTapHandler {
     /// Пустышка дошла до нашего тапа: атомарный burst из колбэка. Все волатильные условия
     /// перепроверяются — между постингом и приходом мог вклиниться реальный ввод, но благодаря
     /// порядку доставки он УЖЕ обработан, буфер и lastRealKeyAt свежие.
-    func handlePauseFixMarker(post: (CGEvent) -> Void) {
+    private func canApplyPauseFix(_ generation: TextReplacer.Target.InputGeneration) -> Bool {
+        !pendingContextClear && !pendingSoftReset
+            && TextReplacer.Target.currentGeneration.permitsInlineEdit(wordFocus: inlineWordFocus, scheduled: generation)
+    }
+
+    func handlePauseFixMarker(timestamp: UInt64, post: (CGEvent) -> Void) {
+        guard let pending = pendingPauseFix, pending.timestamp == timestamp else { return }
+        pendingPauseFix = nil
         pauseFixMarkerPostedAt = 0
+        guard canApplyPauseFix(pending.generation) else { return }
         pauseFixGotCount &+= 1
         // ДИАГНОСТИКА ДОСТАВКИ. Первая версия пустышки (flagsChanged) не доходила ВООБЩЕ, и понять
         // это удалось только по счётчику в логе: ревью кода двадцатью агентами отказ доставки не
@@ -1473,6 +1507,7 @@ final class Engine: EventTapHandler {
     }
 
     private func tryInlineLiveFix(pendingChar: String, flags: CGEventFlags, post: (CGEvent) -> Void) -> Bool {
+        guard TextReplacer.Target.currentGeneration.permitsInlineEdit(wordFocus: inlineWordFocus) else { return false }
         let ctx = resolvedContext
         guard settings.inlineLiveFix, inlineHealthy, settings.liveFixEnabled, ctx.effectiveAutoSwitch, !Pause.active else { return false }
         guard Warm.isReady, !muted, !wordEdited else { return false }   // F7: асинхронная синтетика в полёте → молчим
@@ -1735,7 +1770,7 @@ final class Engine: EventTapHandler {
         // молчит, вклинившиеся реальные клавиши считает Fence B, а `endSyntheticFlight` сам решает,
         // чистить ли буфер. Без этого длинная диктовка печаталась бы «вслепую» для всех защит.
         // Замер длительности, чтобы сторож застревания (`mutedStuckCheck`, 1.2 с) не сработал
-        // посреди честной вставки: `typeUnicode` шлёт 12 единиц UTF-16 на кусок с паузой 800 мкс,
+        // посреди вставки: TextReplacer шлёт до 12 единиц UTF-16 на кусок с паузой 800 мкс,
         // то есть около 15 000 символов в секунду. Пятиминутная диктовка это 4–5 тысяч символов и
         // треть секунды; в 1.2 с не влезет только текст на 18 тысяч знаков, а такие приходят из
         // импорта файлов, который в «последнюю диктовку» не попадает по построению (lastDictation
@@ -2325,7 +2360,7 @@ final class Engine: EventTapHandler {
 
     /// Correct the word before the physical Return reaches the application.
     private func applyTypoBeforeReturn(word: String, fixed: String, kind: String, post: ((CGEvent) -> Void)?) -> Bool {
-        guard TextReplacer.replaceBeforeBoundary(suffix: word, with: fixed, post: post) else { return false }
+        guard TextReplacer.replaceBeforeBoundary(suffix: word, with: fixed, remote: frontAppIsRemote, post: post) else { return false }
         kbLog("\(kind)(enter-pre): \(word.count) симв. исправлено")
         lastTextFix = nil
         buffer.applyConversion(converted: fixed)
@@ -2337,7 +2372,7 @@ final class Engine: EventTapHandler {
     /// A chat can submit on Return. Post the entire correction ahead of the native Return,
     /// or pass the native Return unchanged if the synchronous edit is unavailable.
     private func convertBeforeReturn(flags: CGEventFlags, post: ((CGEvent) -> Void)?) -> Bool {
-        guard inlineHealthy else { return false }
+        guard inlineHealthy, TextReplacer.Target.currentGeneration.permitsInlineEdit(wordFocus: inlineWordFocus) else { return false }
         let ctx = resolvedContext
         guard Warm.isReady else { return false }   // см. Warm
         guard settings.enterPreConvert, (ctx.effectiveAutoSwitch || ctx.effectiveTypoFix),
@@ -2392,7 +2427,7 @@ final class Engine: EventTapHandler {
         guard antiResonance.allow(word: word, produced: prop.text) else {
             liveFixLast = ""; buffer.clear(); TypographyCoordinator.shared.resetContext(); return false   // резонанс — разрываем цикл, Enter пропускаем
         }
-        guard TextReplacer.replaceBeforeBoundary(suffix: word, with: prop.text, post: post) else { return false }
+        guard TextReplacer.replaceBeforeBoundary(suffix: word, with: prop.text, remote: frontAppIsRemote, post: post) else { return false }
         kbLog("\(prop.rescue ? "mixed-rescue" : "convert-word")(enter-pre): \(word.count) симв. → \(prop.toCyrillic ? "RU" : "EN")")
         noteConvRepeat(word: word, produced: prop.text, path: "enter")
         buffer.applyConversion(converted: prop.text)   // экран после замены = converted
@@ -2658,33 +2693,21 @@ final class Engine: EventTapHandler {
     }
 
     /// Интерактивное раскрытие шаблона с формой заполнения (KB-004).
-    private func expandInteractiveTemplate(_ snippet: SnippetV2, trigger: String, whitespace ws: String) {
+    private func expandInteractiveTemplate(_ snippet: SnippetV2, boundary: InputEventPolicy.InteractiveSnippetBoundary) -> Bool {
         SnippetInsertionCoordinator.shared.beginInteractiveExpansion(
             snippet: snippet,
-            trigger: trigger,
-            whitespace: ws
+            boundary: boundary
         ) { [weak self] outcome in
-            guard let self else { return }
-            if let outcome {
-                if outcome.glue.isEmpty {
-                    self.buffer.clear()
-                    TypographyCoordinator.shared.resetContext()
-                } else {
-                    self.buffer.commitSnippet(expansion: outcome.insertedText, whitespace: outcome.glue)
-                    TypographyCoordinator.shared.replaceTail(oldSuffix: trigger, newSuffix: outcome.insertedText + outcome.glue)
-                }
-                self.buffer.invalidateGroupHistory()
-                self.playSound()
+            guard let self, let outcome else { return }
+            if outcome.glue.isEmpty {
+                self.buffer.clear()
+                TypographyCoordinator.shared.resetContext()
             } else {
-                // При отмене или отказе вставки по проверке контекста: не повторяем триггер на следующем пробеле.
-                if ws == " " {
-                    self.buffer.boundary(" ")
-                    TypographyCoordinator.shared.appendBoundary(" ")
-                } else {
-                    self.buffer.clear()
-                    TypographyCoordinator.shared.resetContext()
-                }
+                self.buffer.commitSnippet(expansion: outcome.insertedText, whitespace: outcome.glue)
+                TypographyCoordinator.shared.replaceTail(oldSuffix: boundary.editorSuffix, newSuffix: outcome.insertedText + outcome.glue)
             }
+            self.buffer.invalidateGroupHistory()
+            self.playSound()
         }
     }
 

@@ -23,6 +23,11 @@ actor StubASR {
 
 @main struct AudioIntegrityTests {
     static func main() async throws {
+        if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "termination-fixture" {
+            try MediaTests.signalRecorder(at: URL(fileURLWithPath: CommandLine.arguments[2]),
+                                         aac: CommandLine.arguments[3] == "aac")
+            return
+        }
         for count in [719_680, 719_999, 720_000, 720_001] {
             let input = [Float](repeating: 0.4, count: count)
             let expected = chunks(input, block: count)

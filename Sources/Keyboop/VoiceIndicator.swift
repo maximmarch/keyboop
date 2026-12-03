@@ -136,11 +136,11 @@ final class VoiceIndicator {
     /// оно занимало половину ширины и сообщало ровно то, что и так видно по живой волне. На его
     /// месте справа идёт время записи, а слева появился наш знак — то есть плашка наконец говорит
     /// три разные вещи вместо одной.
-    private var recStart: Date?
+    private var recording = VoiceHUDRecording()
     private var ticker: Timer?
     /// Живой текст потоковой расшифровки. Пока он есть, справа стоит он, а не таймер: сказанные
     /// слова важнее секунд.
-    private var liveText = ""
+    private var liveText: String { recording.text }
     /// Строка живого текста в острове. Отдельная от `label` намеренно: в острове справа продолжает
     /// тикать таймер, а речь идёт ниже, и две роли в одной метке не уживаются.
     private lazy var liveLabel: NSTextField = {
@@ -156,10 +156,10 @@ final class VoiceIndicator {
         return l
     }()
 
-    func showRecording() {
+    func showRecording(session: Int = -1) {
         DispatchQueue.main.async {
-            self.liveText = ""
-            self.recStart = Date()
+            if self.recording.session == session, self.mode == .recording, self.onScreen { return }
+            self.recording.begin(session)
             self.present("", .recording)
         }
     }
@@ -174,12 +174,12 @@ final class VoiceIndicator {
     ///
     /// Показываем ХВОСТ строки: интересны последние сказанные слова, а не начало фразы, уехавшее за
     /// край. Ширину ограничиваем, иначе плашка растёт на весь экран и перестаёт быть плашкой.
-    func showLive(_ text: String) {
+    func showLive(_ text: String, session: Int = -1) {
         DispatchQueue.main.async {
-            guard self.mode == .recording, self.onScreen else { return }
+            guard self.mode == .recording, self.onScreen, self.recording.session == session else { return }
             let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard t != self.liveText else { return }   // партиал повторился — окно не трогаем
-            self.liveText = t
+            self.recording.text = t
             // Пока сказанного нет, справа тикает таймер: пустое место на его месте выглядело бы
             // сломанной плашкой.
             self.label.stringValue = self.recordingRightText()
@@ -197,19 +197,7 @@ final class VoiceIndicator {
     /// символов: у кириллицы и латиницы разная ширина, и счёт «по буквам» дал бы прыгающую плашку.
     private func tail(_ s: String, max maxW: CGFloat, font: NSFont? = nil) -> String {
         let font = font ?? label.font ?? .systemFont(ofSize: 12, weight: .medium)
-        func w(_ x: String) -> CGFloat { (x as NSString).size(withAttributes: [.font: font]).width }
-        guard w(s) > maxW else { return s }
-        var chars = Array(s)
-        while !chars.isEmpty, w("…" + String(chars)) > maxW { chars.removeFirst() }
-        // ⚠️ РЕЖЕМ ПО СЛОВУ, А НЕ ПО БУКВЕ (13.08.2026, поймано хуком KEYBOOP_LIVESHOT). Посимвольная
-        // обрезка оставляла «…ак это выглядит» вместо «как это выглядит», и обрубок читался как
-        // опечатка распознавания, то есть плашка врала про качество модели. Досдвигаем до ближайшего
-        // пробела, но только если после него что-то остаётся: на одном длинном слове во всю ширину
-        // сдвиг съел бы строку целиком, и лучше показать обрубок, чем пустоту.
-        if let sp = chars.firstIndex(of: " "), sp + 1 < chars.count {
-            chars = Array(chars[(sp + 1)...])
-        }
-        return "…" + String(chars)
+        return VoiceHUDRecording.visibleTail(s) { ($0 as NSString).size(withAttributes: [.font: font]).width <= maxW }
     }
     func showProcessing(_ text: String = L10n.t("voice.recognizing")) { DispatchQueue.main.async { self.present(text, .processing) } }
     func hide() {
@@ -217,7 +205,7 @@ final class VoiceIndicator {
             if self.onScreen { kbLog("hud: спрятал") }
             self.presentGen += 1          // всё отложенное, что целилось в текущий показ, отменяется
             self.stopTimers(); self.wave.stop()
-            self.recStart = nil; self.liveText = ""
+            self.recording = VoiceHUDRecording()
             self.toastAction = nil
             self.label.onClick = nil
             self.panel?.ignoresMouseEvents = true
@@ -563,7 +551,7 @@ final class VoiceIndicator {
     /// «0:07», «1:42», «12:05». Минуты не обрезаем: диктовка на час это странно, но врать про неё
     /// хуже, чем показать «63:20».
     private func elapsedString() -> String {
-        let s = Int(Date().timeIntervalSince(recStart ?? Date()))
+        let s = Int(Date().timeIntervalSince(recording.startedAt ?? Date()))
         return String(format: "%d:%02d", s / 60, s % 60)
     }
 
@@ -572,8 +560,7 @@ final class VoiceIndicator {
     /// сюда, корпус начнёт разъезжаться вширь на каждом партиале — ровно то, чего просили избежать.
     /// У плашки у курсора второй строки нет, там речь по-прежнему занимает правую колонку.
     private func recordingRightText() -> String {
-        if islandOn { return elapsedString() }
-        return liveText.isEmpty ? elapsedString() : tail(liveText, max: maxLiveCaretW)
+        recording.showsClock(inIsland: islandOn) ? elapsedString() : tail(liveText, max: maxLiveCaretW)
     }
 
     /// Обновляем раз в полсекунды, а не раз в секунду: при секундном шаге между началом записи и
@@ -583,7 +570,7 @@ final class VoiceIndicator {
         ticker?.invalidate()
         let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             guard let self, self.mode == .recording, self.onScreen else { return }
-            guard self.liveText.isEmpty else { return }        // справа сейчас речь, таймеру там места нет
+            guard self.recording.showsClock(inIsland: self.islandOn) else { return }
             let s = self.elapsedString()
             guard s != self.label.stringValue else { return }  // секунда не сменилась — не трогаем окно
             self.label.stringValue = s

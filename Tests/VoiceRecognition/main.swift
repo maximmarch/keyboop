@@ -185,3 +185,19 @@ for phrase in ["Редактор субтитров завис.", "Субтит�
     precondition(WhisperGhosts.clean(phrase, modelID: "whisper-small") == phrase)
 }
 print("PASS ordered delivery, retained interrupted audio, model-specific caption filtering")
+
+
+do {
+    var levels: [UInt32: Float] = [1: 0.2, 2: 0.3]
+    for uid in ["pinned", "unavailable"] {
+        MicVolume.raise(onUID: uid, to: 0.8,
+                        resolve: { $0 == "pinned" ? 2 : nil },
+                        read: { levels[$0] }, write: { target, device, before in
+            precondition(levels[device] == before)
+            levels[device] = target
+            return true
+        })
+    }
+    precondition(levels == [1: 0.2, 2: 0.8])
+    print("PASS microphone gain follows the captured device and skips an unavailable UID")
+}

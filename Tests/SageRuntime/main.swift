@@ -28,6 +28,30 @@ struct SageTokenizer {
     }
 }
 
+// Behave like the packaged stream helper. Reuse the test executable so repeated
+// proofreading never has to launch a freshly rewritten shell script under its UI deadline.
+if CommandLine.arguments.count == 4, CommandLine.arguments.last == "--stream" {
+    let model = URL(fileURLWithPath: CommandLine.arguments[1]).deletingLastPathComponent()
+    let counter = try FileHandle(forWritingTo: model.appendingPathComponent("helper-starts"))
+    try counter.seekToEnd()
+    try counter.write(contentsOf: Data("started\n".utf8))
+    try counter.close()
+    let response = try Data(contentsOf: model.appendingPathComponent("response"))
+    while readLine() != nil { try FileHandle.standardOutput.write(contentsOf: response) }
+    exit(0)
+}
+
+// The child holds a real directory lease until its abrupt exit.
+if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--hold-staging" {
+    let root = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
+    let kind = ModelStaging.Kind(rawValue: CommandLine.arguments[3])!
+    let lease = try ModelStaging(in: root, kind: kind)
+    try Data([1]).write(to: lease.url.appendingPathComponent("weight"))
+    try FileHandle.standardOutput.write(contentsOf: Data((lease.url.path + "\n").utf8))
+    withExtendedLifetime(lease) { _ = sleep(15) }
+    exit(0)
+}
+
 let temp = FileManager.default.temporaryDirectory.appendingPathComponent("Keyboop-Sage-Tests-\(UUID().uuidString)")
 try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
 defer { try? FileManager.default.removeItem(at: temp) }
@@ -132,33 +156,57 @@ checkFailure(expired!, .timeout)
 let dictation = "Я хачю узнать как это работает"
 let correctedDictation = "Я хочу узнать, как это работает."
 let tokens = correctedDictation.utf8.map(String.init).joined(separator: " ")
-try helperScript("printf '%s\\n' '\(tokens)'")
-func proofread(_ text: String, isCurrent: Bool = true) -> String {
+// The one-second deadline above exercises expiry. Proofreading uses the app's
+// normal deadline, including the time to close the previous streaming helper.
+let proofreading = SageRuntime(directory: model, helper: URL(fileURLWithPath: CommandLine.arguments[0]), artifacts: artifacts)
+let starts = model.appendingPathComponent("helper-starts")
+try Data().write(to: starts)
+try Data((tokens + "\n").utf8).write(to: model.appendingPathComponent("response"))
+func proofread(_ text: String, isCurrent: Bool = true, engine: SageRuntime = proofreading) -> String {
     var output: String?
     Task { @MainActor in
-        output = await runtime.correctDictation(text) { isCurrent }
+        output = await engine.correctDictation(text) { isCurrent }
     }
     waitFor { output != nil }
     return output!
 }
 precondition(proofread(dictation) == correctedDictation)
 precondition(proofread(dictation + "\r\nReview PR 42.") == correctedDictation + "\r\nReview PR 42.")
-let starts = temp.appendingPathComponent("helper-starts")
-try helperScript("""
-    echo started >> "\(starts.path)"
-    while IFS= read -r line; do
-        printf '%s\\n' '\(tokens)'
-    done
-    """)
+try Data().write(to: starts)
 let repeated = Array(repeating: dictation, count: 6)
 precondition(proofread(repeated.joined(separator: "\n")) == Array(repeating: correctedDictation, count: 6).joined(separator: "\n"))
 precondition(try! String(contentsOf: starts, encoding: .utf8) == "started\n")
 precondition(proofread(dictation, isCurrent: false) == dictation)
 precondition(proofread("Я отправлю форму № 42.") == "Я отправлю форму № 42.")
 try helperScript("exit 3")
-precondition(proofread(dictation) == dictation)
+precondition(proofread(dictation, engine: runtime) == dictation)
 
 runtime.deleteModel()
 waitFor { runtime.state == .missing }
 precondition(!FileManager.default.fileExists(atPath: model.path))
 print("SAGE runtime: model state, process protocol, bounded inputs, timeout, shutdown and deletion passed")
+
+
+for kind in [ModelStaging.Kind.sage, .gguf] {
+    let child = Process()
+    child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+    child.arguments = ["--hold-staging", temp.path, kind.rawValue]
+    let output = Pipe()
+    child.standardOutput = output
+    try child.run()
+    let owned = String(decoding: output.fileHandleForReading.availableData, as: UTF8.self)
+        .trimmingCharacters(in: .newlines)
+    guard !owned.isEmpty, child.isRunning else { fatalError("staging lease child did not start") }
+    ModelStaging.reap(in: temp, kind: kind)
+    guard FileManager.default.fileExists(atPath: owned) else { fatalError("live staging removed") }
+    kill(child.processIdentifier, SIGKILL)
+    child.waitUntilExit()
+    if kind == .sage {
+        let reopened = SageRuntime(directory: model, helper: helper, artifacts: artifacts)
+        precondition(reopened.state == .missing)
+    } else {
+        ModelStaging.reap(in: temp, kind: kind)
+    }
+    guard !FileManager.default.fileExists(atPath: owned) else { fatalError("dead staging remained") }
+}
+print("Model staging preserves a live owner and reclaims interrupted SAGE and GGUF transfers.")

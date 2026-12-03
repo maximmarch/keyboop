@@ -16,6 +16,51 @@ enum MediaTests {
         for _ in 0..<seconds { try audio.write(from: buffer) }
     }
 
+    static func signalRecorder(at url: URL, aac: Bool) throws {
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        var file: AVAudioFile?
+        try autoreleasepool {
+            file = try AVAudioFile(forWriting: url, settings: aac ? VoiceClips.encoderSettings : fmt.settings)
+            let buffer = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 16_000)!
+            buffer.frameLength = 16_000
+            buffer.floatChannelData![0].initialize(repeating: 0, count: 16_000)
+            try file!.write(from: buffer)
+        }
+        let termination = ApplicationTermination {
+            CallRecorder.closeSegment(&file)
+            try! Data().write(to: url.appendingPathExtension("closed"))
+        }
+        termination.installSignalHandlers()
+        try Data().write(to: url.appendingPathExtension("ready"))
+        withExtendedLifetime(termination) { RunLoop.main.run() }
+    }
+
+    static func checkTermination(in root: URL, aac: Bool) async throws {
+        var cleanups = 0
+        let termination = ApplicationTermination { cleanups += 1 }
+        termination.finish()
+        termination.finish()
+        precondition(cleanups == 1)
+
+        for signal in [SIGTERM, SIGINT] {
+            let path = root.appendingPathComponent("termination-\(signal).\(aac ? "m4a" : "wav")")
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+            child.arguments = ["termination-fixture", path.path, aac ? "aac" : "pcm"]
+            try child.run()
+            defer { if child.isRunning { kill(child.processIdentifier, SIGKILL) } }
+            await waitFor { !child.isRunning || FileManager.default.fileExists(atPath: path.appendingPathExtension("ready").path) }
+            precondition(child.isRunning && kill(child.processIdentifier, signal) == 0)
+            await waitFor { !child.isRunning }
+            precondition(child.terminationReason == .exit && child.terminationStatus == 0)
+            precondition(FileManager.default.fileExists(atPath: path.appendingPathExtension("closed").path), "cleanup did not run")
+            let file = try CallPCMFileReader(path)
+            while try file.nextBuffer() != nil {}
+            precondition(file.framesRead >= 16_000, "truncated segment after signal: \(file.framesRead) frames")
+        }
+        print("PASS SIGTERM and SIGINT close readable audio segments; repeated cleanup runs once")
+    }
+
     static func load(_ url: URL, call: CallSession? = nil, importer: AudioImporter = .shared) async -> AudioImporter.Outcome {
         await withCheckedContinuation { continuation in
             let accepted = importer.start(url: url, recoveredCall: call) { continuation.resume(returning: $0) }
@@ -101,6 +146,24 @@ enum MediaTests {
         ducker.restore()
         try await Task.sleep(nanoseconds: 250_000_000)
         precondition(volumes[speakers] == 0.45)
+        volumes[speakers] = 0.8
+        ducker.duck(to: 0.1)
+        await waitFor { volumes[speakers]! < 0.75 }
+        ducker.restoreImmediately()
+        precondition(abs(volumes[speakers]! - 0.8) < 0.001)
+        ducker.duck(to: 0.1)
+        await waitFor { volumes[speakers]! < 0.15 }
+        ducker.restore()
+        await waitFor { volumes[speakers]! > 0.3 }
+        ducker.restoreImmediately()
+        precondition(abs(volumes[speakers]! - 0.8) < 0.001)
+        ducker.duck(to: 0.1)
+        await waitFor { volumes[speakers]! < 0.5 }
+        volumes[speakers] = 0.65
+        ducker.restoreImmediately()
+        ducker.restoreImmediately()
+        precondition(volumes[speakers] == 0.65)
+        print("PASS synchronous volume cleanup during duck and restore, including manual override")
         print("PASS cancelled watchdog restart, isolated resampler tails and device-bound volume restoration")
     }
 
@@ -157,6 +220,7 @@ enum MediaTests {
             VoiceClips.encoderSettings = format.settings
             print("AAC encoder unavailable on this host; exercising attachment transactions with PCM")
         }
+        try await checkTermination(in: root, aac: VoiceClips.encoderSettings[AVFormatIDKey] as? UInt32 == kAudioFormatMPEG4AAC)
         let brokenReader = AudioImporter { url, cancelled in
             let source = try AudioImporter.openMedia(url, isCancelled: cancelled)
             var frames = 0

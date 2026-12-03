@@ -54,13 +54,14 @@ final class SageRuntime {
     }()
 
     private final class Download {
-        let staging: URL
+        let owner: ModelStaging
+        var staging: URL { owner.url }
         var index = 0
         var completedBytes: Int64 = 0
         var task: URLSessionDownloadTask?
         var progress: NSKeyValueObservation?
 
-        init(staging: URL) { self.staging = staging }
+        init(owner: ModelStaging) { self.owner = owner }
     }
 
     /// Stream mode shares one loaded encoder/decoder only for consecutive fragments
@@ -73,11 +74,15 @@ final class SageRuntime {
 
         func close() {
             guard started else { return }
-            try? input.fileHandleForWriting.close()
-            if process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
-            process.waitUntilExit()
-            try? output.fileHandleForReading.close()
             started = false
+            try? input.fileHandleForWriting.close()
+            try? output.fileHandleForReading.close()
+            if process.isRunning {
+                _ = kill(process.processIdentifier, SIGKILL)
+                // Foundation can take longer to report termination than the next
+                // dictation's entire deadline. Reap this child off the inference worker.
+                DispatchQueue.global(qos: .utility).async { [process] in process.waitUntilExit() }
+            }
         }
     }
 
@@ -142,6 +147,7 @@ final class SageRuntime {
         configuration.urlCache = nil
         configuration.httpShouldSetCookies = false
         session = URLSession(configuration: configuration)
+        ModelStaging.reap(in: directory.deletingLastPathComponent(), kind: .sage)
         stateValue = installedState()
     }
 
@@ -152,12 +158,9 @@ final class SageRuntime {
             guard self.downloadJob == nil else { return }
             let state = self.installedState()
             guard state == .missing else { self.update(state); return }
-            let staging = self.directory.deletingLastPathComponent()
-                .appendingPathComponent(".sage-download-\(UUID().uuidString)", isDirectory: true)
             do {
-                try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true,
-                                                        attributes: [.posixPermissions: 0o700])
-                let job = Download(staging: staging)
+                let owner = try ModelStaging(in: self.directory.deletingLastPathComponent(), kind: .sage)
+                let job = Download(owner: owner)
                 self.downloadJob = job
                 self.update(.downloading(0))
                 self.startNextArtifact(job)

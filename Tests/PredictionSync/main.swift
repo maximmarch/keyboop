@@ -245,3 +245,82 @@ let recovered = try JSONDecoder().decode(PredictionSyncLedger.self, from: Data(c
 precondition(recovered == ab)
 fresh.sync.setEnabled(false); fresh.prefs.removePersistentDomain(forName: fresh.domain)
 print("PASS publication retried after a failed write with a committed checkpoint")
+
+// Old dev/release copies shared local evidence but published it under separate ByHost IDs.
+// Reusing either build must preserve the canonical source and retire its duplicate.
+let domains = ["release", "dev"].map { "keyboop.writer.test." + $0 + UUID().uuidString }
+let releaseID = UUID(), devID = UUID()
+func setHostID(_ id: UUID?, domain: String) {
+    CFPreferencesSetValue("predictionSyncWriter" as CFString, id?.uuidString as CFString?,
+                          domain as CFString, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost)
+}
+defer {
+    for domain in domains {
+        setHostID(nil, domain: domain)
+        CFPreferencesSetValue("predictionSyncPriorWriters" as CFString, nil, domain as CFString,
+                              kCFPreferencesCurrentUser, kCFPreferencesCurrentHost)
+        CFPreferencesSynchronize(domain as CFString, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost)
+    }
+}
+setHostID(releaseID, domain: domains[0])
+setHostID(devID, domain: domains[1])
+let migrated = PredictionSync.hostWriters(releaseDomain: domains[0], devDomain: domains[1])
+precondition(migrated.current == releaseID && migrated.prior == [devID])
+setHostID(nil, domain: domains[1])
+let restarted = PredictionSync.hostWriters(releaseDomain: domains[0], devDomain: domains[1])
+precondition(restarted.current == releaseID && restarted.prior == [devID])
+let migratedRoot = root.appendingPathComponent("variants")
+try fm.createDirectory(at: migratedRoot, withIntermediateDirectories: false)
+let owner = Mac(root)
+defer { owner.prefs.removePersistentDomain(forName: owner.domain) }
+owner.prefs.set(true, forKey: "personalPredictionEnabled")
+owner.history.setEnabled(true)
+wait { owner.history.session != nil }
+let once = PersonalPredictionObservation(word: "Кассиопея", context: ["это", "проект"])!
+owner.history.record(once, session: owner.history.session!)
+let ownFolder = try PredictionSyncFolder(root: migratedRoot, writer: releaseID)
+let legacyFolder = try PredictionSyncFolder(root: migratedRoot, writer: devID)
+let stalePersonal = try JSONEncoder().encode(owner.history.localSnapshot()!)
+let oldPublication = legacyFolder.own(".personal.json")
+let newPublication = ownFolder.own(".personal.json")
+let independent = Mac(root)
+defer { independent.prefs.removePersistentDomain(forName: independent.domain) }
+let independentFile = try PredictionSyncFolder(root: migratedRoot, writer: independent.id).own(".personal.json")
+try JSONEncoder().encode(PersonalPredictionHistory()).write(to: independentFile)
+let version = PredictionSync(defaults: owner.prefs, history: owner.history, writer: migrated.current,
+                             priorWriters: migrated.prior)
+try version.choose(migratedRoot)
+wait { version.status == "sync.done" }
+try stalePersonal.write(to: oldPublication)
+version.setSharesPersonal(true)
+wait { version.status == "sync.done" }
+precondition(owner.history.snapshot()?.nextWord(after: ["это", "проект"]) == nil)
+precondition(fm.fileExists(atPath: newPublication.path) && !fm.fileExists(atPath: oldPublication.path))
+try stalePersonal.write(to: oldPublication)
+version.syncNow()
+wait { version.status == "sync.done" }
+precondition(!fm.fileExists(atPath: oldPublication.path))
+version.setEnabled(false)
+try stalePersonal.write(to: oldPublication)
+version.setSharesPersonal(false)
+wait { version.status == "sync.off" }
+precondition(!fm.fileExists(atPath: oldPublication.path) && !fm.fileExists(atPath: newPublication.path))
+precondition(fm.fileExists(atPath: independentFile.path))
+print("PASS dev/release writer migration, late duplicate, single evidence and withdrawal while paused")
+
+// An upgraded build with an old opt-in must respect a subsequent withdrawal made in its sibling.
+let otherConfig = Mac(root)
+defer { otherConfig.prefs.removePersistentDomain(forName: otherConfig.domain) }
+for key in ["predictionSyncFolder", "predictionSyncFolderPath"] {
+    otherConfig.prefs.set(owner.prefs.object(forKey: key), forKey: key)
+}
+for key in ["predictionSyncEnabled", "personalPredictionEnabled", "predictionSyncPersonal"] {
+    otherConfig.prefs.set(true, forKey: key)
+}
+let switched = PredictionSync(defaults: otherConfig.prefs, history: owner.history, writer: restarted.current,
+                              priorWriters: restarted.prior, sharingDefaults: owner.prefs)
+switched.start()
+wait { switched.status == "sync.done" }
+precondition(!switched.sharesPersonal && !fm.fileExists(atPath: newPublication.path))
+switched.setEnabled(false)
+print("PASS withdrawal remains effective when relaunching the other app variant")
