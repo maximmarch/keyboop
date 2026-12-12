@@ -39,6 +39,8 @@ jobs:
         run: ./Tests/VoiceSession/run.sh
       - name: Check updater behavior with Sparkle available
         run: ./Tests/SettingsPolicies/run.sh
+      - name: Exercise settings modes and weekly summary in an isolated AppKit window
+        run: ./Tests/SettingsModes/test-window.sh
       - name: Compile, link and sign the development bundle
         env:
           KEYBOOP_BUILD_APP: build/ci/Keyboop.app

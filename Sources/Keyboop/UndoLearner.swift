@@ -122,6 +122,9 @@ final class UndoLearner {
     /// Общая точка для обоих production-жестов U1/U2: каждый точный откат защищает слово в текущем
     /// контексте, но баннер появляется только после общего порога релевантных откатов.
     private func recordRelevantUndo(_ word: String) {
+        // Both gestures consume the same candidate before reaching this point.
+        // The banner threshold only controls prompting, not the number of returns.
+        WeeklyActivity.shared.record(.reverted(1))
         let w = word.lowercased()
         sessionProtected.insert(w)
         // Пока вопрос висит, новые откаты не должны заранее наполнять следующую серию. Ответ или
@@ -159,6 +162,23 @@ final class UndoLearner {
         candidate = nil
         recordRelevantUndo(cand.original)
         return cand.original
+    }
+
+    /// Call only once the editor has accepted the replacement. An explicit
+    /// text restore can outlive the learner's candidate. Case-only fixes never
+    /// create one. Recognized returns have already been counted by the learner.
+    func didApplyManualConversion(from: String, to: String, restoringTextFix: Bool = false) {
+        if noteManualConvert(from: from, to: to) == nil {
+            WeeklyActivity.shared.record(restoringTextFix ? .reverted(1) : .corrections(1))
+        }
+        protect(to)
+    }
+
+    /// After deleting a separator, the completed word still exists in lastWord
+    /// even though currentWord is empty. Only a deleted word can start retyping.
+    func observeBackspace(in buffer: KeystrokeBuffer) {
+        guard !buffer.currentWord.isEmpty || buffer.lastWord.isEmpty else { return }
+        observe(current: buffer.currentWord)
     }
 
     /// Наблюдение за набором (U2). Зовётся из Engine ПОСЛЕ обновления буфера на каждый печатный

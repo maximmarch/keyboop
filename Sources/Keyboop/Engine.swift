@@ -734,7 +734,7 @@ final class Engine: EventTapHandler {
                 TypographyCoordinator.shared.applyBackspace(eraseAllWord: false)
                 wordEdited = true                    // юзер правит слово внутри → live-fix молчит до границы
                 if caretJumpedSinceClear { backspaceSinceJump = true }   // правка после клика, см. задачу 187
-                UndoLearner.shared.observe(current: buffer.currentWord)   // U2: следим за стиранием нашего вывода
+                UndoLearner.shared.observeBackspace(in: buffer)
             }
         case 49, 48, 36: // Space, Tab, Return — граница слова
             if keyCode == 48 { wordCompletion.resetInferenceContext() }
@@ -1541,6 +1541,7 @@ final class Engine: EventTapHandler {
         }
         if UndoLearner.shared.shouldSuppress(current: word) || UndoLearner.shared.isSessionProtected(word) { return }
         guard TextReplacer.replaceInline(deleteCount: word.count, with: converted, post: post) else { return }
+        WeeklyActivity.shared.record(.corrections(1))
         wordCompletion.invalidate()
         buffer.applyConversion(converted: converted)
         liveFixLast = converted
@@ -1599,6 +1600,7 @@ final class Engine: EventTapHandler {
             || UndoLearner.shared.isSessionProtected(candidate) { return false }
         // Печатаем: удалить то, что НА ЭКРАНЕ (onScreen), впечатать converted (он включает символ клавиши).
         guard TextReplacer.replaceInline(deleteCount: onScreen.count, with: converted, post: post) else { return false }
+        WeeklyActivity.shared.record(.corrections(1))
         // Модель — синхронно (следующая клавиша обязана видеть верный буфер).
         buffer.append(pendingChar)
         buffer.applyConversion(converted: converted)
@@ -1692,6 +1694,7 @@ final class Engine: EventTapHandler {
         }
         muted = true
         replaceTracked(suffix: word, with: converted) { [self] in
+            WeeklyActivity.shared.record(.corrections(1))
             layout.selectLayout(cyrillic: toCyr)
             buffer.applyConversion(converted: converted)
             UndoLearner.shared.noteConversion(original: word, converted: converted)   // кандидат на откат
@@ -1928,6 +1931,7 @@ final class Engine: EventTapHandler {
         muted = true
         kbLog("convert-group(хоткей): \(g.words.count) слов, \(g.deleteCount) симв.")   // без контента
         replaceTracked(suffix: g.words.map { $0.word + $0.tail }.joined(), with: out) { [self] in
+            WeeklyActivity.shared.record(.corrections(convertedN))
             settings.rescuedCount += convertedN            // вся группа разом — по числу починенных слов
             buffer.clear()                                 // состояние слов изменилось — начинаем сессию заново
             layout.selectLayout(cyrillic: lastToCyrillic)  // раскладку — по последнему сконвертированному
@@ -2086,14 +2090,13 @@ final class Engine: EventTapHandler {
             // Обучение на отмене: авто-конверсия → кандидат на откат; ручной ре-флип, отменяющий нашу
             // недавнюю авто-конверсию (U1), — засчитываем как откат.
             if manual {
-                UndoLearner.shared.noteManualConvert(from: word, to: converted)
-                // Любая ручная конверсия → защищаем РЕЗУЛЬТАТ от немедленной повторной авто-конверсии:
-                // юзер сам выбрал раскладку слова, следующий пробел не должен флипнуть его обратно «не туда»
-                // (просьба автора 2026-06-22). Сбрасывается на смене контекста (клик/навигация).
-                UndoLearner.shared.protect(converted)
-            } else if autoProp?.rescue != true {
+                UndoLearner.shared.didApplyManualConversion(from: word, to: converted)
+            } else {
+                WeeklyActivity.shared.record(.corrections(1))
                 // mixed-rescue не учим на отмене (артефакт нашего же флипа, не выбор юзера) — как и раньше.
-                UndoLearner.shared.noteConversion(original: word, converted: converted)
+                if autoProp?.rescue != true {
+                    UndoLearner.shared.noteConversion(original: word, converted: converted)
+                }
             }
             let modelDone = CACurrentMediaTime()
             settings.rescuedCount += 1                      // зверёк расколдовал ещё одно слово
@@ -2181,6 +2184,7 @@ final class Engine: EventTapHandler {
         muted = true
         kbLog("две заглавные: \(item.deleteCount) симв. исправлено")   // без контента (принцип №2)
         replaceTracked(suffix: item.word + item.tail, with: fixed + item.tail) { [self] in
+            WeeklyActivity.shared.record(.corrections(1))
             buffer.applyCompletedConversion(converted: fixed)
             TypographyCoordinator.shared.replaceTail(oldSuffix: word + item.tail, newSuffix: fixed + item.tail)
         }
@@ -2229,6 +2233,7 @@ final class Engine: EventTapHandler {
         muted = true
         kbLog("caps lock: \(item.deleteCount) симв. развёрнуто")   // без контента (принцип №2)
         replaceTracked(suffix: item.word + item.tail, with: fixed + item.tail) { [self] in
+            WeeklyActivity.shared.record(.corrections(1))
             UndoLearner.shared.noteConversion(original: word, converted: fixed)
             lastTextFix = (word, fixed)
             buffer.applyCompletedConversion(converted: fixed)
@@ -2263,8 +2268,7 @@ final class Engine: EventTapHandler {
         muted = true
         kbLog("отмена правки: \(item.deleteCount) симв. возвращено")   // без контента (принцип №2)
         replaceTracked(suffix: item.word + item.tail, with: fix.original + item.tail) { [self] in
-            _ = UndoLearner.shared.noteManualConvert(from: fix.fixed, to: fix.original)
-            UndoLearner.shared.protect(fix.original)
+            UndoLearner.shared.didApplyManualConversion(from: fix.fixed, to: fix.original, restoringTextFix: true)
             lastTextFix = nil
             buffer.applyCompletedConversion(converted: fix.original)
             playSound()
@@ -2280,6 +2284,7 @@ final class Engine: EventTapHandler {
         muted = true
         kbLog("опечатка: \(item.deleteCount) симв. исправлено")   // без контента (принцип №2)
         replaceTracked(suffix: item.word + item.tail, with: fixed + item.tail) { [self] in
+            WeeklyActivity.shared.record(.corrections(1))
             UndoLearner.shared.noteConversion(original: word, converted: fixed)
             lastTextFix = (word, fixed)
             buffer.applyCompletedConversion(converted: fixed)
@@ -2436,6 +2441,7 @@ final class Engine: EventTapHandler {
     private func applyTypoBeforeReturn(word: String, fixed: String, kind: String, post: ((CGEvent) -> Void)?) -> Bool {
         guard TextReplacer.replaceBeforeBoundary(suffix: word, with: fixed, remote: frontAppIsRemote,
                                                  confirmation: returnConfirmation, post: post) else { return false }
+        WeeklyActivity.shared.record(.corrections(1))
         kbLog("\(kind)(enter-pre): \(word.count) симв. исправлено")
         lastTextFix = nil
         buffer.applyConversion(converted: fixed)
@@ -2501,6 +2507,7 @@ final class Engine: EventTapHandler {
         }
         guard TextReplacer.replaceBeforeBoundary(suffix: word, with: prop.text, remote: frontAppIsRemote,
                                                  confirmation: returnConfirmation, post: post) else { return false }
+        WeeklyActivity.shared.record(.corrections(1))
         kbLog("\(prop.rescue ? "mixed-rescue" : "convert-word")(enter-pre): \(word.count) симв. → \(prop.toCyrillic ? "RU" : "EN")")
         noteConvRepeat(word: word, produced: prop.text, path: "enter")
         buffer.applyConversion(converted: prop.text)   // экран после замены = converted

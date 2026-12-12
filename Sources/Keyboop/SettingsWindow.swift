@@ -10,6 +10,8 @@ enum DS {
     static let sidebarWidth: CGFloat = 220
     static let rowHeight: CGFloat = 32
     static let rowGap: CGFloat = 2
+    static let compactRowHeight: CGFloat = 26
+    static let sidebarFooter: CGFloat = 56
     static let pillInsetH: CGFloat = 9      // капсула выделения отступает от краёв sidebar
     static let rowLeadingInset: CGFloat = 12 // иконка от левого края капсулы
     static let iconTextGap: CGFloat = 9
@@ -43,9 +45,6 @@ enum DS {
     static let simpleBottomPad: CGFloat = 22
     /// Минимальная ширина окна = sidebar + поле + блок + правое поле → блок всегда влезает.
     static let minWindowWidth: CGFloat = 220 + 24 + contentWidth + 28   // сайдбар + поле + контент + инсет
-    /// ПРОСТОЙ ЭКРАН УЖЕ, И ЭТО НЕ ЭКОНОМИЯ, А СМЫСЛ (15.08.2026). Он корень, а не раздел: шесть
-    /// строк, никакого бокового меню. Шестисотпиксельная колонка Pro под ним выглядела бы полупустой,
-    /// а окно шириной в 872 пункта ради шести строк читается как «тут что-то не поместилось».
     static let simpleContentWidth: CGFloat = 560
     static let simpleWindowWidth: CGFloat = simpleContentWidth + contentMargin * 2
     static let sectionGap: CGFloat = 18
@@ -58,71 +57,12 @@ enum DS {
     static let graphite = NSColor(srgbRed: 0x1C/255.0, green: 0x1B/255.0, blue: 0x1A/255.0, alpha: 1)
 }
 
-enum SettingsSection: Int, CaseIterable {
-    /// ⚠️ ПОРЯДОК ЭТОГО СПИСКА И ЕСТЬ ПОРЯДОК ЛЕВОГО МЕНЮ (задача 61, план 0.4).
-    /// Сверху вниз читается как история: сначала оба двигателя со своими исключениями, потом мелкие
-    /// функции, потом система, потом «про нас». Голосовой набор стоит третьим, а не пятым: это
-    /// второй двигатель приложения и первая тема по числу отзывов (21 из 73 содержательных).
-    /// `rawValue` нигде не сохраняется, поэтому переставлять здесь безопасно.
-    case switching, predictiveInput, exceptions, sites, ambiguous, voice, models, snippets, typography, general, updates, privacy, about
-
-    /// Что показываем в левом меню. «Спорные слова» — подстраница «Исключений» (кнопка внутри):
-    /// в меню это был бы одиннадцатый пункт ради списка, который открывают раз в жизни.
-    ///
-    /// В простом режиме отсюда уходят ещё и разделы, в которых после фильтра не осталось ничего,
-    /// кроме заголовков. «Приватность» и «О программе» остаются ВСЕГДА: там не настройки, а
-    /// обещание и сведения о программе, и прятать их не от чего.
-    /// ⚠️ ФИЛЬТРА БОЛЬШЕ НЕТ (15.08.2026). Пока простой режим был отбором строк поверх тех же девяти
-    /// разделов, из списка приходилось выбрасывать разделы, где после фильтра оставались одни
-    /// заголовки. Теперь простой режим это ОТДЕЛЬНЫЙ корневой экран без бокового меню, а сайдбар
-    /// существует только в подробном, где показывается всё.
-    static var sidebarCases: [SettingsSection] { allCases.filter { $0 != .ambiguous } }
+extension SettingsSection {
     static var sidebarMinimumWindowHeight: CGFloat {
-        let rows = CGFloat(sidebarCases.count) * (DS.rowHeight + DS.rowGap) - DS.rowGap
-        let footerAndGap: CGFloat = 56
-        return DS.titlebarHeight + DS.brandTopPad + DS.brandIconSize + DS.sidebarListGap + rows + footerAndGap
-    }
-    var l10nKey: String {
-        switch self {
-        case .switching: return "sec.switching"
-        case .predictiveInput: return "sec.predictiveInput"
-        case .exceptions: return "sec.exceptions"
-        case .sites:      return "sec.sites"
-        case .ambiguous:  return "sec.ambiguous"
-        case .snippets:   return "sec.snippets"
-        case .typography: return "sec.typography"
-        case .voice:      return "sec.voice"
-        case .models:     return "sec.models"
-        case .general:    return "sec.general"
-        case .updates:    return "sec.updates"
-        case .privacy:    return "sec.privacy"
-        case .about:      return "sec.about"
-        }
-    }
-    var symbol: String {
-        switch self {
-        case .switching: return "keyboard"
-        case .predictiveInput: return "text.cursor"
-        case .exceptions: return "tag"
-        case .sites:      return "globe"
-        case .ambiguous:  return "arrow.left.arrow.right"
-        case .snippets:   return "wand.and.stars"
-        case .typography: return "textformat.abc"
-        case .voice:      return "mic"
-        case .models:     return "cube.box"
-        case .general:    return "gearshape"
-        case .updates:    return "arrow.triangle.2.circlepath"
-        case .privacy:    return "lock.shield"
-        case .about:      return "info.circle"
-        }
+        let rows = CGFloat(sidebarCases.count) * (DS.compactRowHeight + DS.rowGap) - DS.rowGap
+        return DS.titlebarHeight + DS.brandTopPad + DS.brandIconSize + DS.sidebarListGap + rows + DS.sidebarFooter
     }
 }
-
-/// ПРОСТОЙ РЕЖИМ ОКНА НАСТРОЕК.
-///
-/// У окна два режима: «Основное» показывает только то, что нужно обычному человеку, «Все» —
-/// всё как раньше. Простой режим ПРЯЧЕТ строки и никогда не трогает сами настройки: спрятанная
-/// функция продолжает работать ровно так, как её оставили.
 
 final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let split = NSSplitViewController()
@@ -131,7 +71,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     /// Отдельный контроллер под корневой экран простого режима. Тот же класс, другая ширина колонки:
     /// `contentW` задаётся при создании, а держать два состояния в одном экземпляре значило бы
     /// пересобирать констрейнты на каждом переходе.
-    private lazy var rootVC = DetailVC(width: DS.simpleContentWidth, scroller: false)
+    private let rootVC = DetailVC(basic: true)
     /// Размеры окна Pro, чтобы вернуть их при возврате из простого экрана.
     private var proContentSize = NSSize(width: DS.minWindowWidth + 24, height: 700)
     /// ⚠️ ПОКАЗАТЬ ПОДРОБНЫЕ НА ОДИН РАЗ, НЕ ТРОГАЯ НАСТРОЙКУ (16.08). Ссылка вида «открыть настройки
@@ -305,7 +245,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             // настройки, не трогая настройку человека, то есть ровно «гостевой заход»: без
             // `proVisit` окно открывалось в Pro, а переключатель подсвечивал «Основное».
             proVisit = true
-            sidebar.refreshBackLink(hidden: false)
             refreshModeLink()
         }
 
@@ -326,9 +265,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         window.appearance = AppSettings.shared.appAppearance
 
         sidebar.onSelect = { [weak self] s in self?.detail.show(s) }
-        detail.onSectionRequested = { [weak self] section in self?.show(section: section) }
-        rootVC.onSectionRequested = { [weak self] section in self?.show(section: section) }
+        detail.onSectionRequested = { [weak self] section in self?.navigate(to: section) }
+        rootVC.onSectionRequested = detail.onSectionRequested
+        detail.onModelsInstalled = { [weak self] in self?.rootVC.revalidateBasics() }
         detail.observeCapsRemap()
+        rootVC.observeCapsRemap()
         detail.observeSiteChanges()
         if ReleaseFeatures.slap { detail.observeSlapAvailability() }
         detail.onLanguageChanged = { [weak self] in
@@ -336,6 +277,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             DispatchQueue.main.async {
                 self?.sidebar.refreshTitles()
                 self?.detail.reshow()
+                if let self, self.showingSimple { self.rootVC.reshow() }
                 // Переключатель в заголовке живёт вне тела окна, до него reshow не дотягивается.
                 // Вместе с подписями меняется ширина, поэтому пересобираем и хост: аксессуар следит
                 // за кадром своего вью и подхватит новую ширину сам (заголовок SDK).
@@ -368,10 +310,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             // высоту заголовка ниже кадра, и каждый цикл «Основное → Всё» съедал у Pro-окна 32 pt,
             // а закрытие записывало усушку в proWindowHeight насовсем. Та же болезнь, что чинили
             // утром для пары «закрыл/открыл», но на втором пути. Мерим тем же, чем восстанавливаем.
-            proContentSize = window.contentView?.frame.size ?? window.frame.size
-            brandBlock.layoutSubtreeIfNeeded()
-            rootVC.headerRoom = max(4, DS.brandTopPad + brandBlock.fittingSize.height
-                                       + DS.brandBottomPad - DS.contentMargin)
+            if bodyChild === split { proContentSize = window.contentView?.frame.size ?? window.frame.size }
             rootVC.showRoot()
             setBody(rootVC)
             let w = DS.simpleWindowWidth
@@ -386,7 +325,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             window.maxSize = NSSize(width: w, height: 100_000)
             setContent(NSSize(width: w, height: 400), animate: false)
             rootVC.view.layoutSubtreeIfNeeded()
-            let h = min(rootVC.fittingHeight() + DS.contentMargin + DS.simpleBottomPad + rootVC.chromeInset,
+            let h = min(rootVC.fittingHeight() + DS.simpleBottomPad + rootVC.chromeInset,
                         (NSScreen.main?.visibleFrame.height ?? 900) - 80)
             setContent(NSSize(width: w, height: h), animate: animate)
             lockHeight()
@@ -405,12 +344,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 // втискивал подробные настройки в ширину простого экрана и запирал высоту. Условие
                 // по showingSimple плюс проверка, что в окне действительно простой экран.
                 guard let self, let window = self.window,
-                      self.showingSimple, self.bodyChild === self.rootVC else { return }
+                      self.showingSimple, self.bodyChild === self.rootVC, self.rootVC.basicPage == nil else { return }
                 self.rootVC.view.layoutSubtreeIfNeeded()
-                let exact = min(self.rootVC.fittingHeight() + DS.contentMargin + DS.simpleBottomPad
+                let exact = min(self.rootVC.fittingHeight() + DS.simpleBottomPad
                                     + self.rootVC.chromeInset,
                                 (NSScreen.main?.visibleFrame.height ?? 900) - 80)
-                if abs(exact - window.contentLayoutRect.height) > 1 {
+                if abs(exact - window.frame.height) > 1 {
                     window.maxSize = NSSize(width: w, height: 100_000)   // иначе замок не даст вырасти
                     window.minSize = NSSize(width: w, height: 260)
                     self.setContent(NSSize(width: w, height: exact), animate: false)
@@ -438,7 +377,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             setContent(proContentSize, animate: animate)
             detail.reshow()
         }
-        sidebar.refreshBackLink(hidden: true)      // ссылка в сайдбаре больше не нужна: переключатель в заголовке
         refreshModeLink()
     }
 
@@ -675,18 +613,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         if ProcessInfo.processInfo.environment["KEYBOOP_MODEDEBUG"] == "1" {
             FileHandle.standardError.write("выбран режим: простой=\(simple)\n".data(using: .utf8)!)
         }
+        let target = simple ? nil : rootVC.basicPage?.advanced
         proVisit = false
         AppSettings.shared.simpleMode = simple
         applyMode(animate: true)
+        if let target, let index = SettingsSection.sidebarCases.firstIndex(of: target) {
+            sidebar.select(index, animated: false)
+        }
     }
 
-    /// ⚠️ ПРОСТОЕ ОКНО НЕ ТЯНЕТСЯ ПО ВЫСОТЕ (просьба автора 17.08). Оно подогнано ровно по
-    /// содержимому, полосы прокрутки в нём нет, и любая растяжка даёт либо пустоту снизу, либо
-    /// срезанные строки. Запрет делаем равенством min и max, а не снятием `.resizable`: смена
-    /// `styleMask` на живом окне пересобирает контейнер заголовка вместе с нашим переключателем.
-    /// ⚠️ ИМЕННО `windowDidEndLiveResize`, А НЕ `windowDidResize`. Второй прилетает и на НАШИ
-    /// программные смены размера (их за одну смену режима три штуки), и мы записали бы в «выбор
-    /// человека» собственную подгонку. Этот срабатывает только после того, как отпустили край окна.
+    // Only a manual resize should change the saved advanced window height.
     func windowDidEndLiveResize(_ n: Notification) {
         guard let window, !showingSimple else { return }
         AppSettings.shared.proWindowHeight = Double(window.contentView?.frame.height ?? 0)
@@ -711,29 +647,29 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func show(section: SettingsSection? = nil) {
-        // Явный раздел означает Pro: в простом экране разделов нет вовсе, и открыть их можно только
-        // выйдя из него. Иначе диплинк вида «--settings=voice» открывал бы пустое окно.
-        // ⚠️ ПО СОСТОЯНИЮ, А НЕ ПО НАСТРОЙКЕ — четвёртый пойманный экземпляр одной болезни
-        // (ревью+тест 17.08). Под снимочным хуком настройка «подробный», окно простое, и диплинк
-        // с условием по настройке пропускал гостевой заход целиком: раздел «открывался» в окне,
-        // где нет ни сайдбара, ни деталей.
+        navigate(to: section)
+        DockPresence.acquire(.settings)
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    /// An explicit detail link temporarily opens the advanced pane without changing simpleMode.
+    func navigate(to section: SettingsSection?) {
         if section != nil, showingSimple {
             proVisit = true                     // на один показ, настройка остаётся прежней
             applyMode(animate: false)
         }
         if section == nil, showingSimple {
-            // Ремень к возврату в windowWillClose: если тело всё ещё Pro (например, окно не
-            // закрывали, а просто позвали настройки повторно), возвращаем простой экран здесь.
-            if bodyChild !== rootVC { proVisit = false; applyMode(animate: false) }
+            if bodyChild !== rootVC { applyMode(animate: false) }
             rootVC.showRoot()
-            DockPresence.acquire(.settings)
-            NSApp.activate(ignoringOtherApps: true)
-            window?.makeKeyAndOrderFront(nil)
             return
         }
         detail.reload()
         if section == .ambiguous {
-            detail.show(.ambiguous)                     // подстраница: в меню строки нет, подсветка остаётся на «Исключениях»
+            if let parent = SettingsSection.sidebarCases.firstIndex(of: .exceptions) {
+                sidebar.select(parent, animated: false, showDetail: false)
+            }
+            detail.show(.ambiguous)
         } else if let section {
             // ⚠️ Выбирать по ИНДЕКСУ строки, а не по rawValue: скрытые разделы (ambiguous) сдвигают
             // нумерацию, и rawValue открыл бы соседний раздел (поймано 25.07 — вместо «Голосового
@@ -742,14 +678,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 sidebar.select(idx, animated: false)
             }
         }
-        else { detail.revalidateVoiceIfShown() }   // без явного раздела — пере-проверить файлы моделей на диске
-        // Пока открыты настройки — показываем иконку в Доке. У LSUIElement-агента её нет, а меню-бар у
-        // многих переполнен (наш пункт не умещается и его не видно). Док — надёжный способ вернуться в
-        // приложение. На закрытии снова прячем (windowWillClose) — в простое остаёмся чистым агентом.
-        // С 04.09.2026 причин две (ещё окно истории), поэтому политика собрана в DockPresence.
-        DockPresence.acquire(.settings)
-        NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
+        else { detail.revalidateVoiceIfShown() }
+    }
+
+    func autoSettingChanged() {
+        if showingSimple { rootVC.revalidateBasics() }
+        else { detail.refreshSwitchingIfShown() }
     }
 
     func showAddSiteRule(domain: String, browser: SiteBrowser) {
@@ -800,8 +734,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     /// Фокус вернулся к окну (напр. удалили файл модели в Finder и переключились обратно) — освежаем
     /// статус моделей, если открыт раздел «Голос», чтобы «Установлена/Скачать» отражали реальность на диске.
     func windowDidBecomeKey(_ notification: Notification) {
-        detail.revalidateVoiceIfShown()
-        detail.revalidatePrivacyIfShown()
+        if showingSimple {
+            rootVC.revalidateBasics()
+            rootVC.revalidatePrivacyIfShown()
+        } else {
+            detail.revalidateVoiceIfShown()
+            detail.revalidatePrivacyIfShown()
+        }
     }
     /// Обновить поля (напр. список «Выученные» после обучения на отмене), если окно открыто.
     func reload() { if window?.isVisible == true { detail.reload() } }
@@ -890,6 +829,7 @@ final class SidebarRow: NSButton {
         action = #selector(activateRow)
         setAccessibilityRole(.radioButton)
         setAccessibilityLabel(title)
+        cell?.setAccessibilityLabel(title)
         icon.setAccessibilityElement(false)
         label.setAccessibilityElement(false)
         icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
@@ -941,35 +881,6 @@ final class SidebarVC: NSViewController {
     var onSelect: ((SettingsSection) -> Void)?
     private var rows: [SidebarRow] = []
     private let pill = NSView()
-    private let brandIcon = NSImageView()
-    private let brand = NSTextField(labelWithString: "Keyboop")
-    private let tag = NSTextField(labelWithString: L10n.t("tagline"))
-    /// ПЕРЕКЛЮЧАТЕЛЬ РЕЖИМА, внизу меню (переделан 11.08.2026 по замечанию автора).
-    ///
-    /// Сначала он стоял вверху сегментированным контролом «Основное / Все» во всю ширину. автор
-    /// посмотрел живьём и забраковал по делу: коралловая капсула вверху забирает на себя больше
-    /// внимания, чем заслуживает служебная развилка, и спорит за взгляд с названием программы.
-    ///
-    /// Стало: внизу, над ссылкой «Поддержать проект», строчка «Pro» с обычным системным тумблером
-    /// справа и мелкой подписью «Расширенные настройки» под ней. Ни одного акцентного цвета от нас:
-    /// тумблер красит система, и он тут единственный цветной элемент, когда включён.
-    ///
-    /// Слово «Pro» намеренно одинаково в обоих языках. Русского эквивалента, который был бы короче
-    /// и понятнее, не нашлось: «Расширенный» длинно для строки, «Все» ничего не обещает, а «Pro»
-    /// в утилитах читается всеми одинаково. Смысл поясняет подпись под тумблером.
-    /// ⚠️ ТУМБЛЕР РЕЖИМА УБРАН (15.08.2026). Пока простой режим был ФИЛЬТРОМ поверх тех же девяти
-    /// разделов, «Pro» читался как свойство окна и жил внизу сайдбара. Теперь простой экран это
-    /// КОРЕНЬ, а Pro это «всё остальное», и переход между ними стал навигацией, а не режимом.
-    /// Навигация обязана выглядеть навигацией: вверху простого экрана «Все настройки», вверху Pro
-    /// «‹ Основное». Флаг `simpleMode` при этом остался ОДИН, его пишут обе кнопки.
-    ///
-    /// Ссылка живёт ОТДЕЛЬНОЙ вью, а не строкой в списке разделов: строка внутри списка читалась бы
-    /// как десятый раздел и сдвинула бы индексную арифметику в `select`, `refreshTitles` и
-    /// `firstIndex(of:)`, то есть в трёх местах сразу.
-    private let backLink = NSButton()
-    /// «Поддержать проект ₽» — тихая ссылка внизу левого меню, прямо над версией (просьба автора
-    /// 26.07). Подчёркнутая, некрупная и нежирная: приложение бесплатное, это благодарность,
-    /// а не продажа, и кричать ей незачем.
     private let supportLink = NSButton()
     private let verLabel = NSButton()   // версия внизу сайдбара; клик — пасхалка
     private var selectedIndex = 0
@@ -982,24 +893,6 @@ final class SidebarVC: NSViewController {
         pill.layer?.cornerCurve = .continuous
         pill.layer?.backgroundColor = DS.coral.withAlphaComponent(0.16).cgColor
         root.addSubview(pill)
-
-        // ⚠️ ШАПКА ОДИНАКОВАЯ В ОБОИХ РЕЖИМАХ (автор 15.08: «логотип и подпись сохранять прежними…
-        // в подробном у нас вверху нет логотипа, и всё по-другому написано»). Раньше слева стояло
-        // крупное «Keyboop» и слоган «wrong layout? keyboop.», а в простом экране знак, имя и
-        // версия. Смена режима выглядела как переход в другое приложение. Теперь верхний левый угол
-        // не меняется вовсе, меняется только то, что под ним.
-        // Шапку сайдбар больше не рисует: она общая и лежит в окне (см. SettingsWindowController).
-
-        backLink.isBordered = false
-        backLink.bezelStyle = .inline
-        backLink.contentTintColor = .secondaryLabelColor
-        backLink.font = .systemFont(ofSize: 12)
-        backLink.attributedTitle = NSAttributedString(
-            string: L10n.t("root.back"),
-            attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.secondaryLabelColor])
-        backLink.target = self
-        backLink.action = #selector(backToRoot)
-        root.addSubview(backLink)
 
         addRows(into: root)
         let ver = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "—"
@@ -1017,10 +910,7 @@ final class SidebarVC: NSViewController {
         supportLink.isBordered = false
         supportLink.bezelStyle = .inline
         supportLink.setButtonType(.momentaryChange)
-        supportLink.attributedTitle = NSAttributedString(string: L10n.t("about.support"), attributes: [
-            .foregroundColor: DS.coral,
-            .font: NSFont.systemFont(ofSize: 11, weight: .regular),
-            .underlineStyle: NSUnderlineStyle.single.rawValue])
+        supportLink.attributedTitle = Self.supportTitle()
         supportLink.target = self
         supportLink.action = #selector(openSupport)
         root.addSubview(supportLink)
@@ -1032,8 +922,6 @@ final class SidebarVC: NSViewController {
         view = root
     }
 
-    /// Строки разделов текущего режима. Отдельным методом, потому что при смене режима их
-    /// приходится создавать заново (см. `rebuildRows`).
     private func addRows(into root: NSView) {
         for (i, sec) in SettingsSection.sidebarCases.enumerated() {
             let row = SidebarRow(symbol: sec.symbol, title: L10n.t(sec.l10nKey))
@@ -1048,35 +936,6 @@ final class SidebarVC: NSViewController {
         }
     }
 
-    /// Сменили режим — меню и правая панель перестраиваются сразу.
-    @objc private func backToRoot() {
-        AppSettings.shared.simpleMode = true
-        (view.window?.windowController as? SettingsWindowController)?.applyMode()
-    }
-
-    /// Показывать ли возврат: он нужен только в Pro. В простом режиме сайдбара нет вовсе, но метод
-    /// зовётся из `applyMode` для обоих направлений, поэтому проверка живёт здесь.
-    /// ⚠️ ВИДИМОСТЬ ПО СОСТОЯНИЮ ОКНА, А НЕ ПО СОХРАНЁННОЙ НАСТРОЙКЕ. Окно может стоять в Pro, пока
-    /// настройка ещё говорит «простой» (снимок по `KEYBOOP_PRO`), и ссылка обязана быть там, где
-    /// человек её видит, а не там, где записано в UserDefaults.
-    func refreshBackLink(hidden: Bool) { backLink.isHidden = hidden }
-
-    /// Пересобрать список разделов под текущий режим.
-    ///
-    /// Именно ПЕРЕСОБРАТЬ, а не переименовать: `select(i)` адресует строки по индексу, а в простом
-    /// режиме раздел может из меню исчезнуть — со старыми строками индексы разъехались бы и клик
-    /// открывал бы соседа.
-    private func rebuildRows(keeping section: SettingsSection?) {
-        rows.forEach { $0.removeFromSuperview() }
-        rows.removeAll()
-        addRows(into: view)
-        view.needsLayout = true
-        view.layoutSubtreeIfNeeded()   // кадры строк нужны уже сейчас: по ним встаёт капсула
-        // Раздел мог уйти вместе с режимом — тогда переводим человека на первый видимый, а не
-        // оставляем выделение (и правую панель) на том, чего в меню больше нет.
-        select(section.flatMap { SettingsSection.sidebarCases.firstIndex(of: $0) } ?? 0, animated: false)
-    }
-
     @objc private func versionClicked() { CueSynth.versionTap() }
 
     /// Ссылка ведёт на страницу поддержки. Без параметров: ничего о пользователе наружу не уходит.
@@ -1088,21 +947,12 @@ final class SidebarVC: NSViewController {
         super.viewDidLayout()
         let w = view.bounds.width
         let top = view.safeAreaInsets.top
-        // Числа те же, что у шапки простого экрана: она лежит в колонке с отступом DS.contentMargin
-        // от верхней кромки области, знак 34 пункта, имя и версия справа от него. Совпадать они
-        // обязаны попиксельно, иначе при смене режима шапка «дёргается».
-
-        // Ссылка возврата стоит НАД списком разделов: верх колонки это первое, куда падает взгляд,
-        // и симметрия с «Все настройки» в шапке простого экрана читается сразу. Сайдбар не
-        // прокручивается, значит возврат виден из любого раздела.
-        backLink.isHidden = true          // роль ушла переключателю режимов в шапке окна
-        // ⚠️ СЧИТАЕТСЯ ОТ ШАПКИ, А НЕ ЧИСЛОМ. Здесь стояло 112, отмеренное под старую шапку, в
-        // которой под именем жила ещё и ссылка перехода. Ссылка уехала в строку заголовка, шапка
-        // стала ниже, а число осталось, и меню повисло с провалом под логотипом (автор 17.08).
         let rowsTop = top + DS.brandTopPad + DS.brandIconSize + DS.sidebarListGap
+        let available = (view.bounds.height - rowsTop - DS.sidebarFooter + DS.rowGap) / CGFloat(max(1, rows.count))
+        let pitch = min(DS.rowHeight + DS.rowGap, max(DS.rowGap + 1, floor(available)))
         for (i, row) in rows.enumerated() {
-            row.frame = NSRect(x: DS.pillInsetH, y: rowsTop + CGFloat(i) * (DS.rowHeight + DS.rowGap),
-                               width: w - DS.pillInsetH * 2, height: DS.rowHeight)
+            row.frame = NSRect(x: DS.pillInsetH, y: rowsTop + CGFloat(i) * pitch,
+                               width: w - DS.pillInsetH * 2, height: pitch - DS.rowGap)
         }
         verLabel.frame = NSRect(x: 18, y: view.bounds.height - 26, width: w - 30, height: 15)
         // Ссылка — строкой выше версии, по той же левой границе.
@@ -1110,20 +960,26 @@ final class SidebarVC: NSViewController {
         positionPill(animated: false)
     }
 
-    func select(_ i: Int, animated: Bool = true) {
+    func select(_ i: Int, animated: Bool = true, showDetail: Bool = true) {
         selectedIndex = i
         for (j, row) in rows.enumerated() { row.setSelected(j == i) }
         positionPill(animated: animated)
-        onSelect?(SettingsSection.sidebarCases[i])
+        if showDetail { onSelect?(SettingsSection.sidebarCases[i]) }
+    }
+
+    static func supportTitle() -> NSAttributedString {
+        NSAttributedString(string: L10n.t("about.support"), attributes: [
+            .foregroundColor: NSColor.linkColor,
+            .font: NSFont.systemFont(ofSize: 11, weight: .regular),
+            .underlineStyle: NSUnderlineStyle.single.rawValue])
     }
 
     func refreshTitles() {
-        backLink.attributedTitle = NSAttributedString(
-            string: L10n.t("root.back"),
-            attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.secondaryLabelColor])
+        supportLink.attributedTitle = Self.supportTitle()
         for (i, sec) in SettingsSection.sidebarCases.enumerated() {
             rows[i].label.stringValue = L10n.t(sec.l10nKey)
             rows[i].setAccessibilityLabel(rows[i].label.stringValue)
+            rows[i].cell?.setAccessibilityLabel(rows[i].label.stringValue)
         }
     }
 
@@ -1148,6 +1004,7 @@ final class SidebarVC: NSViewController {
 final class DetailVC: NSViewController {
     var onLanguageChanged: (() -> Void)?
     var onSectionRequested: ((SettingsSection) -> Void)?
+    var onModelsInstalled: (() -> Void)?
     private let settings = AppSettings.shared
     private let exceptions = ExceptionStore.shared
     private let snippets = SnippetStore.shared
@@ -1197,24 +1054,20 @@ final class DetailVC: NSViewController {
     /// отдельный контроллер потребовал бы вынести их наружу, то есть переписать работающий Pro
     /// ради красоты. Разная нужна только ширина.
     private let contentW: CGFloat
-    /// Показан корневой экран, а не раздел. Нужно `reshow()`: пересборка после тумблера обязана
-    /// вернуть то же, что было, иначе щелчок по «Исправление раскладки» выбрасывал бы в Pro-раздел.
-    private var showingRoot = false
+    private let showingRoot: Bool
+    private(set) var basicPage: BasicSettingsPage?
+    // Only the document scrolls. The brand and mode switch belong to the window.
+    private var headerRoom: CGFloat { showingRoot ? DS.brandTopPad + DS.brandIconSize : 0 }
+    private var topMargin: CGFloat { showingRoot ? DS.brandBottomPad + 6 : DS.contentMargin }
 
-    init(width: CGFloat = DS.contentWidth, scroller: Bool = true) {
-        contentW = width
-        showsScroller = scroller
+    init(basic: Bool = false) {
+        showingRoot = basic
+        contentW = basic ? DS.simpleContentWidth : DS.contentWidth
         super.init(nibName: nil, bundle: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(importedPredictionSettings),
                                                 name: PredictionSync.importedSettings, object: nil)
     }
 
-    /// Показывать ли полосу прокрутки. В подробных настройках она видна ВСЕГДА (там есть что
-    /// прокручивать и об этом надо сообщить), на простом экране её нет вовсе: окно там ровно по
-    /// высоте содержимого, и полоса означала бы, что мы промахнулись с высотой.
-    private let showsScroller: Bool
-    /// Полоса прокрутки простого экрана убрана, но КОЛЁСИКО работает: на маленьком мониторе окно
-    /// упирается в высоту экрана, и без прокрутки нижние строки стали бы недостижимы.
     private weak var scrollBox: NSScrollView?
     required init?(coder: NSCoder) { fatalError("init(coder:) не используется") }
 
@@ -1244,7 +1097,7 @@ final class DetailVC: NSViewController {
         let scroll = NSScrollView()
         scrollBox = scroll
         scroll.drawsBackground = false
-        scroll.hasVerticalScroller = showsScroller
+        scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = false   // только вертикальный скролл — контент не уезжает вбок
         // ⚠️ ОДНОГО hasHorizontalScroller=false НЕ ХВАТАЕТ (отзыв пользователей, 02.08.2026).
         // Флаг убирает ПОЛОСУ, но не сам горизонтальный скролл: упругость по умолчанию разрешена,
@@ -1271,7 +1124,7 @@ final class DetailVC: NSViewController {
         // а НЕ «прятать во время прокрутки», так что стиль `.legacy` (полоса занимает своё место и не
         // тает) продолжает работать там, где прокрутка есть.
         scroll.autohidesScrollers = true
-        if showsScroller { scroll.scrollerStyle = .legacy }
+        scroll.scrollerStyle = showingRoot ? .overlay : .legacy
         scroll.translatesAutoresizingMaskIntoConstraints = false
         docView.translatesAutoresizingMaskIntoConstraints = false
         column.translatesAutoresizingMaskIntoConstraints = false
@@ -1308,7 +1161,8 @@ final class DetailVC: NSViewController {
             // сломается наглухо. Лечится именно край, от которого мы считаем.
             scroll.leadingAnchor.constraint(equalTo: bg.safeAreaLayoutGuide.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: bg.safeAreaLayoutGuide.trailingAnchor),
-            scroll.topAnchor.constraint(equalTo: bg.topAnchor),
+            scroll.topAnchor.constraint(equalTo: showingRoot ? bg.safeAreaLayoutGuide.topAnchor : bg.topAnchor,
+                                        constant: headerRoom),
             scroll.bottomAnchor.constraint(equalTo: bg.bottomAnchor),
             // КРИТИЧНО: к contentView (clip-view = истинный viewport), НЕ к scroll.widthAnchor
             // (та включает вертикальный скроллер) — иначе docView шире viewport и контент обрезается.
@@ -1319,8 +1173,8 @@ final class DetailVC: NSViewController {
         // + жертвенный (== max @ high). При узком окне жертвенный ломается → колонка сжимается до
         // viewport−2·margin; при широком — ровно max, центрирована. Без конфликта приоритетов.
         NSLayoutConstraint.activate([
-            column.topAnchor.constraint(equalTo: docView.topAnchor, constant: DS.contentMargin),
-            column.bottomAnchor.constraint(equalTo: docView.bottomAnchor, constant: -DS.contentMargin),
+            column.topAnchor.constraint(equalTo: docView.topAnchor, constant: topMargin),
+            column.bottomAnchor.constraint(equalTo: docView.bottomAnchor, constant: showingRoot ? -DS.simpleBottomPad : -DS.contentMargin),
             // ЛЕВЫЙ КРАЙ + ФИКС ширина (по просьбе автора): блок прижат влево, ширина DS.contentWidth, справа —
             // свободное место. Окно не сужается ниже minWindowWidth → блок гарантированно влезает,
             // обрезки нет. Никакого центрирования и «docView шире вьюпорта».
@@ -1430,6 +1284,8 @@ final class DetailVC: NSViewController {
         case .general:    built = buildGeneral()
         case .updates:    built = buildUpdates()
         case .privacy:    built = buildPrivacy()
+        case .personalization: built = buildPersonalization()
+        case .weekly:     built = buildWeekly()
         case .about:      built = buildAbout()
         }
         return built
@@ -1466,10 +1322,38 @@ final class DetailVC: NSViewController {
     }
 
     func show(_ section: SettingsSection) {
-        showingRoot = false
+        let reset = currentSection != section
         currentSection = section
+        display(buildSection(section), scrollToTop: reset)
+    }
+
+    private var displayedAuto = false
+    private var displayedModel: String?
+
+    func refreshSwitchingIfShown() {
+        if currentSection == .switching, isViewLoaded, view.window != nil { reshow() }
+    }
+
+    func revalidateBasics() {
+        guard showingRoot, isViewLoaded, view.window != nil else { return }
+        if (basicPage == nil || basicPage == .layout) && displayedAuto != settings.autoEnabled {
+            reshow()
+        } else if (basicPage == nil || basicPage == .dictation) && displayedModel != VoiceController.shared.availableModelID {
+            reshow()
+        }
+    }
+
+    func showRoot(_ page: BasicSettingsPage? = nil) {
+        displayedAuto = settings.autoEnabled
+        if page == nil || page == .dictation { displayedModel = VoiceController.shared.availableModelID }
+        let changed = page != basicPage
+        basicPage = page
+        display(page.map(buildBasicPage) ?? buildSimpleRoot(), scrollToTop: changed)
+    }
+
+    private func display(_ content: NSView, scrollToTop: Bool) {
+        guard let stack = content as? NSStackView else { return }
         contentStack?.removeFromSuperview()
-        guard let stack = buildSection(section) as? NSStackView else { return }
         contentStack = stack
         stack.translatesAutoresizingMaskIntoConstraints = false
         column.addSubview(stack)
@@ -1480,13 +1364,21 @@ final class DetailVC: NSViewController {
             stack.widthAnchor.constraint(equalTo: column.widthAnchor)   // явная ширина (stack.w был 0)
         ])
         view.needsLayout = true
+        if scrollToTop {
+            view.layoutSubtreeIfNeeded()
+            docView.scroll(NSPoint(x: 0, y: -(scrollBox?.contentInsets.top ?? 0)))
+            view.window?.recalculateKeyViewLoop()
+        }
     }
 
     @objc private func importedPredictionSettings() {
-        if !showingRoot, currentSection == .predictiveInput, isViewLoaded, view.window != nil { reshow() }
+        guard isViewLoaded, view.window != nil else { return }
+        let needsRefresh = showingRoot ? (basicPage == nil || basicPage == .privacy || basicPage == .suggestions)
+            : (currentSection == .predictiveInput || currentSection == .personalization || currentSection == .privacy)
+        if needsRefresh { reshow() }
     }
 
-    func reshow() { showingRoot ? showRoot() : show(currentSection) }
+    func reshow() { showingRoot ? showRoot(basicPage) : show(currentSection) }
 
     private func scheduleSlapReshow() {
         guard !slapReshowPending else { return }
@@ -1498,21 +1390,8 @@ final class DetailVC: NSViewController {
         }
     }
 
-    /// Высота собранного корневого экрана. Считает сам стек: строк мало, все известны, и гадать
-    /// «на бумаге» тут незачем, в отличие от Pro, где высота берётся по самому длинному разделу.
-    /// Сколько высоты съедает прозрачный заголовок окна. Окно у нас `.fullSizeContentView`, то есть
-    /// содержимое лежит ПОД строкой заголовка, и её высота приходит как `safeAreaInsets.top`. Без
-    /// этого слагаемого окно выходило ровно на высоту заголовка короче, и вылезала полоса прокрутки.
-    var chromeInset: CGFloat { view.safeAreaInsets.top + view.safeAreaInsets.bottom }
+    var chromeInset: CGFloat { view.safeAreaInsets.top + view.safeAreaInsets.bottom + headerRoom }
 
-    /// Пустая строка над первой карточкой: столько, сколько шапка занимает СВЕРХ безопасной зоны.
-    /// Ставит контроллер, потому что шапка принадлежит окну, а не этому экрану.
-    var headerRoom: CGFloat = 0
-
-    /// Диагностика раскладки простого экрана: печатает кадры строк, текстовых колонок и подписей.
-    /// Нужна ровно затем, чтобы не рассуждать о причине по снимку, а видеть числа.
-    /// На сколько содержимое не влезло в окно. Ноль значит «высота подобрана точно»; всё, что
-    /// больше нуля, на простом экране означает обрезанные снизу строки, потому что полосы там нет.
     var overflow: CGFloat {
         guard let scroll = scrollBox, let doc = scroll.documentView else { return 0 }
         return max(0, doc.frame.height - scroll.contentView.bounds.height)
@@ -1526,7 +1405,7 @@ final class DetailVC: NSViewController {
         // на самом деле: окно выходило короче содержимого, и вылезала полоса прокрутки.
         let byFrame = contentStack?.frame.height ?? 0
         let byFitting = contentStack?.fittingSize.height ?? 0
-        return max(byFrame, byFitting)
+        return topMargin + max(byFrame, byFitting)
     }
 
     func dumpRowGeometry() {
@@ -1554,34 +1433,11 @@ final class DetailVC: NSViewController {
         walk(view)
     }
 
-    /// Корневой экран простого режима: шесть управляемых мест и ничего больше.
-    ///
-    /// Собран из тех же кирпичей, что разделы Pro, поэтому строка тут ведёт себя ровно так же:
-    /// та же высота, тот же слот кнопки «i», те же подсказки. Разница только в отборе и в том, что
-    /// бокового меню нет.
-    func showRoot() {
-        showingRoot = true
-        contentStack?.removeFromSuperview()
-        guard let stack = buildSimpleRoot() as? NSStackView else { return }
-        contentStack = stack
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        column.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: column.leadingAnchor),
-            stack.topAnchor.constraint(equalTo: column.topAnchor),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: column.bottomAnchor),
-            stack.widthAnchor.constraint(equalTo: column.widthAnchor)
-        ])
-        view.needsLayout = true
-    }
-
-    /// Пересобрать раздел «Переключение», когда Caps-режим доложил, что не смог включиться.
-    /// Ремап идёт в фоне и заканчивается уже ПОСЛЕ щелчка тумблером, поэтому без этого сигнала
-    /// человек так и остался бы смотреть на бодрое «Работает» рядом с клавишей, которая молчит.
     func observeCapsRemap() {
         NotificationCenter.default.addObserver(forName: .capsRemapStatusChanged,
                                               object: nil, queue: .main) { [weak self] _ in
-            guard let self, self.currentSection == .switching else { return }
+            guard let self, self.isViewLoaded, self.view.window != nil,
+                  self.showingRoot ? self.basicPage == .layout : self.currentSection == .switching else { return }
             self.reshow()
         }
     }
@@ -1644,7 +1500,7 @@ final class DetailVC: NSViewController {
     /// видит инструкцию про уже снятую блокировку или, наоборот, не видит про текущую.
     private var lastSecureShown: Bool?
     func revalidatePrivacyIfShown() {
-        guard currentSection == .privacy else { return }
+        guard showingRoot ? basicPage == .privacy : currentSection == .privacy else { return }
         let now = AppHealth.iconState == .secureInput
         guard now != lastSecureShown else { return }
         lastSecureShown = now
@@ -1725,80 +1581,152 @@ final class DetailVC: NSViewController {
 
     // MARK: builders
 
-    /// КОРНЕВОЙ ЭКРАН ПРОСТОГО РЕЖИМА (решение автора 15.08.2026).
-    ///
-    /// Шесть управляемых мест, сгруппированных по трём двигателям. Отбор шёл по одному правилу:
-    /// остаётся то, у чего НЕТ верного умолчания за человека. Хоткей угадать нельзя, место плашки
-    /// зависит от машины, голос и перевод это «включить или нет». Всё остальное мы решаем сами.
-    ///
-    /// ⚠️ ЧЕГО ЗДЕСЬ НАМЕРЕННО НЕТ. «Запускать при входе»: он включается сам на первом запуске
-    /// (`AppDelegate`), и строка в интерфейсе предлагала бы потрогать то, что уже верно.
-    /// «Сообщить о проблеме»: живёт в меню значка, а окно настроек не место для поддержки.
-    /// Живой черновик диктовки: он только для Parakeet, и объяснять это здесь дороже, чем он стоит.
-    /// Бокового меню нет вовсе: список разделов это обещание, что дальше есть ещё, а в простом
-    /// режиме дальше ничего быть не должно.
-    private func buildSimpleRoot() -> NSView {
-
-        // ⚠️ ОДНА ПАНЕЛЬ, А НЕ ЧЕТЫРЕ ПОДЛОЖКИ (автор 15.08: «не делать отдельную подложку для каждой
-        // опции, чтобы всё смотрелось как одна красивая панель»). В Pro карточки группируют настройки
-        // по смыслу, и их там много. Здесь строк четыре, и группировать нечего: рамка вокруг каждой
-        // делила экран на куски там, где делить не надо.
-        // ⚠️ ТРИ ПОЛЯ ВЫБОРА ХОТКЕЯ ОДНОЙ ШИРИНЫ (автор 21.08.2026: «почему-то начать диктовку
-        // больше»). Каждый из этих контролов задаёт себе ТОЛЬКО минимум в 230 и дальше растёт под
-        // самый длинный пункт своего списка — а списки у них разные, поэтому и ширины выходили
-        // разные. Связываем их равенством: ширину выберет самый широкий, остальные подтянутся.
-        // Ставить общее ЧИСЛО нельзя: длина пунктов зависит от языка интерфейса, и число, верное
-        // для русского, обрежет английский (или наоборот).
-        let manualKey = HotkeyControl()
-        let voiceKey = VoiceHotkeyControl()
-        var rows: [NSView] = [
-            controlRow(L10n.t("root.manual"), manualKey, subtitle: L10n.t("root.manualSub"),
-                       help: L10n.t("switch.manualHelp"), key: "switch.manual", wraps: true),
-            controlRow(L10n.t("root.voiceKey"), voiceKey,
-                       subtitle: L10n.t(settings.voiceHoldMode == "toggle" ? "root.voiceKeySub"
-                                                                          : "root.voiceKeySubHold"),
-                       help: L10n.t("root.voiceKeyHelp"), key: "voice.hotkey", wraps: true)
-        ]
-        // ⚠️ МЕСТО ПОД ШАПКУ СЧИТАЕТСЯ, А НЕ ЗАДАЁТСЯ ЧИСЛОМ. Здесь стояла константа 58, замеренная
-        // по живому окну. Появилась панель инструментов, `safeAreaInsets.top` вырос на её высоту, и
-        // те же 58 превратились в дыру на пол-экрана: содержимое и так уже сдвинуто вниз. Число,
-        // замеренное по окну, живёт ровно до следующей правки окна, поэтому его тут больше нет.
-        var items: [NSView] = [group(headerRoom), card(rows, vPad: 8)]
-        items += [group(6), modelSettingsLink(), group(6), rootFooter()]
-        let root = vstack(items)
-
-        // ⚠️ СВЯЗЫВАЕМ ШИРИНЫ ТОЛЬКО ПОСЛЕ СБОРКИ ДЕРЕВА. Связь между двумя видами требует общего
-        // предка НА МОМЕНТ ВКЛЮЧЕНИЯ: включённая раньше, она роняет приложение исключением
-        // Auto Layout прямо на открытии настроек (поймано сборкой 21.08, приложение не поднималось).
-        voiceKey.widthAnchor.constraint(equalTo: manualKey.widthAnchor).isActive = true
-        return root
+    private func buildSimpleRoot() -> NSStackView {
+        let summary = WeeklySummaryView(ru: L10n.current == .ru) { [weak self] in self?.showRoot(.weekly) }
+        let rows = BasicSettingsPage.rows.map { page in
+            let (detail, status) = basicStatus(page)
+            return SettingsPageButton(page: page, detail: detail, status: status) { [weak self] in self?.showRoot($0) }
+        }
+        let stack = vstack([summary, card(rows, fillsWidth: true), rootFooter()])
+        stack.spacing = 14
+        return stack
     }
 
-    /// Подвал: единственное место, где приложение говорит, что оно для тебя сделало.
-    private func rootFooter() -> NSView {
-        let t = String(format: L10n.t("root.counters"), rescuedDisplay(), dictatedDisplay())
-        let l = NSTextField(labelWithString: t)
-        l.font = .systemFont(ofSize: 11.5)
-        l.textColor = .tertiaryLabelColor
-        l.lineBreakMode = .byTruncatingTail
-        l.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    private func basicStatus(_ page: BasicSettingsPage) -> (String, String) {
+        switch page {
+        case .layout:
+            return (L10n.t(settings.autoEnabled ? "basic.auto" : "basic.manual"), hotkeyDisplayString())
+        case .suggestions:
+            let key: String
+            switch (settings.wordCompletionEnabled, settings.nextWordEnabled) {
+            case (true, true): key = "basic.both"
+            case (true, false): key = "completion.title"
+            case (false, true): key = "completion.nextWord"
+            case (false, false):
+                if !settings.predictionInfillEnabled { return (L10n.t("basic.off"), "") }
+                key = "completion.infill"
+            }
+            return (L10n.t(key), wordCompletionKeyLabel())
+        case .dictation:
+            guard settings.voiceEnabled else { return (L10n.t("basic.off"), "") }
+            let key = settings.voiceHoldMode == "toggle" ? "basic.toggle" : "basic.hold"
+            return (L10n.t(displayedModel != nil ? key : "basic.model"), voiceHotkeyDisplayString())
+        case .snippets:
+            let keys = [(settings.snippetExpandSpace, "key.space"), (settings.snippetExpandEnter, "key.enter"),
+                        (settings.snippetExpandTab, "key.tab")].compactMap { $0.0 ? L10n.t($0.1) : nil }
+            return (L10n.t(keys.isEmpty ? "snip.disabled" : "basic.expand"), keys.joined(separator: " · "))
+        case .privacy: return (L10n.t("basic.privacy"), "")
+        case .weekly: return ("", "")
+        }
+    }
 
-        // Ссылка поддержки той же строкой справа (просьба автора 17.08). В подробных настройках она
-        // живёт внизу бокового меню; на простом экране меню нет, а единственная строка, где ей
-        // место по смыслу, это та же, где приложение отчитывается о сделанном.
+    @objc private func basicBack() { showRoot() }
+    @objc private func openAdvancedPage() {
+        if let page = basicPage { onSectionRequested?(page.advanced) }
+    }
+
+    private func buildBasicPage(_ page: BasicSettingsPage) -> NSStackView {
+        let back = NSButton(title: L10n.t("root.back"), target: self, action: #selector(basicBack))
+        back.image = NSImage(systemSymbolName: "chevron.backward", accessibilityDescription: nil)
+        back.imagePosition = .imageLeading
+        back.identifier = NSUserInterfaceItemIdentifier("basic.back")
+        back.keyEquivalent = "["
+        back.keyEquivalentModifierMask = .command
+        let header = NSStackView(views: [back, blockTitle(page.key), NSView()])
+        header.alignment = .centerY
+        header.spacing = 12
+        var items: [NSView] = [header]
+        switch page {
+        case .layout:
+            items.append(card([
+                switchRow(L10n.t("switch.auto"), L10n.t("switch.autoSub"), settings.autoEnabled,
+                          #selector(toggleAuto), key: "switch.auto", wraps: true),
+                switchRow(L10n.t("switch.live"), L10n.t("switch.liveSub"), settings.autoEnabled && settings.liveFixEnabled,
+                          #selector(toggleLive), enabled: settings.autoEnabled, key: "switch.live", wraps: true),
+                controlRow(L10n.t("root.manual"), HotkeyControl(), subtitle: manualCapsFailure() ?? L10n.t("root.manualSub"),
+                           help: L10n.t("switch.manualHelp"), key: "switch.manual", wraps: true)
+            ], fillsWidth: true))
+        case .suggestions:
+            items += [suggestionControls(), dictionaryControls()]
+        case .dictation:
+            items.append(card([
+                switchRow(L10n.t("voice.on"), nil, settings.voiceEnabled, #selector(toggleVoice), key: "voice.on"),
+                controlRow(L10n.t("root.voiceKey"), VoiceHotkeyControl(), help: L10n.t("root.voiceKeyHelp"),
+                           key: "voice.hotkey", wraps: true),
+                controlRow(L10n.t("voice.mode"), voiceModeControl(),
+                           subtitle: L10n.t(settings.voiceHoldMode == "toggle" ? "root.voiceKeySub" : "root.voiceKeySubHold"),
+                           key: "voice.mode", wraps: true),
+                controlRow(L10n.t("voice.lang"), voiceLangControl(), subtitle: L10n.t("voice.langSub"),
+                           key: "voice.lang", wraps: true)
+            ], fillsWidth: true))
+            if displayedModel == nil { items.append(sub(L10n.t("basic.model"))) }
+        case .snippets:
+            let disabled = sub(L10n.t("snip.disabled"))
+            disabled.isHidden = !settings.snippetsDisabled
+            snipDisabledLabel = disabled
+            items += [sub(L10n.t("snip.sub")), card([
+                controlRow(L10n.t("snip.expandOn"), snippetKeys(), key: "snip.expandOn")
+            ], fillsWidth: true), disabled]
+            if snippets.archiveUnavailable {
+                items.append(sub(L10n.t("snip.archiveUnavailable")))
+            } else {
+                items.append(snippetEditor())
+            }
+        case .privacy:
+            items += [privacyControls(), WeeklyPrivacyView(ru: L10n.current == .ru),
+                      sub(L10n.t("priv.body")), sub(L10n.t("priv.body2")), globeGuardNote(), secureInputNote()]
+        case .weekly:
+            items.append(WeeklyActivityView(ru: L10n.current == .ru))
+        }
+        if page != .weekly && page != .privacy {
+            let more = NSButton(title: L10n.t(page == .snippets ? "basic.edit" : "basic.more"),
+                                target: self, action: #selector(openAdvancedPage))
+            more.identifier = NSUserInterfaceItemIdentifier("basic.advanced")
+            var actions: [NSView] = [more]
+            if page == .dictation || page == .suggestions {
+                actions.append(NSButton(title: L10n.t("models.open"), target: self, action: #selector(openModelSettings)))
+            }
+            items.append(leftAlign(stackH(actions)))
+        }
+        let stack = vstack(items)
+        stack.setCustomSpacing(16, after: header)
+        return stack
+    }
+
+    private func buildPersonalization() -> NSView {
+        vstack([
+            blockTitle("sec.personalization"),
+            dictionaryControls(),
+            card([personalPredictionRow(), resetPredictionRow()], fillsWidth: true),
+            sectionTitle(L10n.t("voice.ctx.windowTitle")),
+            card([profileToggle(), makeCtxProfilesBox()], fillsWidth: true)
+        ])
+    }
+
+    private func buildWeekly() -> NSView {
+        vstack([
+            blockTitle("sec.weekly"),
+            WeeklyActivityView(ru: L10n.current == .ru),
+            card([controlRow(L10n.t("weekly.diagnostics"), NSButton(title: L10n.t("voice.log"), target: self,
+                                                                   action: #selector(openLog)))], fillsWidth: true),
+            sectionTitle(L10n.t("weekly.builds")),
+            card([cardContent(PredictionUsageView())], fillsWidth: true)
+        ])
+    }
+
+    private func rootFooter() -> NSView {
+        let models = NSButton(title: L10n.t("models.open"), target: self, action: #selector(openModelSettings))
+        models.identifier = NSUserInterfaceItemIdentifier("basic.models")
         let support = NSButton(title: "", target: self, action: #selector(openSupportRoot))
         support.isBordered = false
         support.bezelStyle = .inline
         support.setButtonType(.momentaryChange)
-        support.attributedTitle = NSAttributedString(string: L10n.t("about.support"), attributes: [
-            .foregroundColor: DS.coral,
-            .font: NSFont.systemFont(ofSize: 11, weight: .regular),
-            .underlineStyle: NSUnderlineStyle.single.rawValue])
+        support.attributedTitle = SidebarVC.supportTitle()
         support.setContentHuggingPriority(.required, for: .horizontal)
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
-        let row = NSStackView(views: [l, spacer, support])
+        let row = NSStackView(views: [models, spacer, support])
         row.orientation = .horizontal; row.alignment = .centerY; row.spacing = 8
         return row
     }
@@ -1891,6 +1819,46 @@ final class DetailVC: NSViewController {
         return vstack(items)
     }
 
+    private func suggestionControls() -> NSView {
+        card([
+            switchRow(L10n.t("completion.title"), L10n.t("completion.subtitle"),
+                      settings.wordCompletionEnabled, #selector(toggleWordCompletion), key: "completion.title"),
+            switchRow(L10n.t("completion.nextWord"), L10n.t("completion.nextWordSubtitle"),
+                      settings.nextWordEnabled, #selector(toggleNextWord), key: "completion.nextWord"),
+            controlRow(L10n.t("completion.shortcut"), wordCompletionShortcut(),
+                       help: L10n.t("completion.shortcutHelp"), key: "completion.shortcut"),
+            controlRow(L10n.t("completion.fullShortcut"), phraseCompletionShortcut(), key: "completion.fullShortcut")
+        ], fillsWidth: true)
+    }
+
+    private func dictionaryControls() -> NSView {
+        card([
+            controlRow(L10n.t("dictionary.title"),
+                       NSButton(title: L10n.t("dictionary.open"), target: self, action: #selector(showDictionary)),
+                       key: "dictionary.title"),
+            controlRow(L10n.t("dictionary.correct"), dictionaryShortcut(), subtitle: L10n.t("dictionary.help"),
+                       key: "dictionary.correct", wraps: true)
+        ], fillsWidth: true)
+    }
+
+    private func personalPredictionRow() -> NSView {
+        switchRow(L10n.t("completion.personal"), L10n.t("completion.personal.detail"),
+                  settings.personalPredictionEnabled, #selector(togglePersonalPrediction),
+                  key: "completion.personal", wraps: true)
+    }
+
+    private func resetPredictionRow() -> NSView {
+        controlRow(L10n.t("completion.personal.history"),
+                   NSButton(title: L10n.t("completion.personal.reset"), target: self,
+                            action: #selector(resetPersonalPrediction)),
+                   key: "completion.personal.history")
+    }
+
+    private func profileToggle() -> NSView {
+        switchRow(L10n.t("voice.ctxProfiles"), L10n.t("voice.ctxProfilesSub"), settings.voiceContextProfilesEnabled,
+                  #selector(toggleVoiceContextProfiles(_:)), help: L10n.t("voice.ctxProfilesHelp"), key: "voice.ctxProfiles")
+    }
+
     private func buildPredictiveInput() -> NSView {
         var contextRows = [
             switchRow(L10n.t("completion.replyContext"), L10n.t("completion.replyContext.detail"),
@@ -1903,23 +1871,9 @@ final class DetailVC: NSViewController {
                                          key: "completion.replyOCR", wraps: true))
         }
         return vstack([
-            card([
-                switchRow(L10n.t("completion.title"), L10n.t("completion.subtitle"),
-                          settings.wordCompletionEnabled, #selector(toggleWordCompletion), key: "completion.title"),
-                switchRow(L10n.t("completion.nextWord"), L10n.t("completion.nextWordSubtitle"),
-                          settings.nextWordEnabled, #selector(toggleNextWord), key: "completion.nextWord"),
-                controlRow(L10n.t("completion.shortcut"), wordCompletionShortcut(),
-                           help: L10n.t("completion.shortcutHelp"), key: "completion.shortcut"),
-                controlRow(L10n.t("completion.fullShortcut"), phraseCompletionShortcut(), key: "completion.fullShortcut")
-            ], fillsWidth: true),
+            suggestionControls(),
             group(6),
-            card([
-                controlRow(L10n.t("dictionary.title"),
-                           NSButton(title: L10n.t("dictionary.open"), target: self, action: #selector(showDictionary)),
-                           key: "dictionary.title"),
-                controlRow(L10n.t("dictionary.correct"), dictionaryShortcut(), subtitle: L10n.t("dictionary.help"),
-                           key: "dictionary.correct", wraps: true)
-            ], fillsWidth: true),
+            dictionaryControls(),
             group(6),
             card([
                 switchRow(L10n.t("completion.fieldWords"), L10n.t("completion.fieldWordsDetail"),
@@ -1930,16 +1884,11 @@ final class DetailVC: NSViewController {
                            NSButton(title: L10n.t("completion.glossary.edit"), target: self,
                                     action: #selector(editPredictionGlossary)),
                            key: "completion.glossary"),
-                switchRow(L10n.t("completion.personal"), L10n.t("completion.personal.detail"),
-                          settings.personalPredictionEnabled, #selector(togglePersonalPrediction),
-                          key: "completion.personal", wraps: true),
+                personalPredictionRow(),
                 switchRow(L10n.t("completion.systemSpelling"), L10n.t("completion.systemSpelling.detail"),
                           settings.predictionSystemSpellingEnabled, #selector(togglePredictionSystemSpelling),
                           key: "completion.systemSpelling", wraps: true),
-                controlRow(L10n.t("completion.personal.history"),
-                           NSButton(title: L10n.t("completion.personal.reset"), target: self,
-                                    action: #selector(resetPersonalPrediction)),
-                           key: "completion.personal.history")
+                resetPredictionRow()
             ], fillsWidth: true),
             group(6),
             card([
@@ -2005,26 +1954,33 @@ final class DetailVC: NSViewController {
         NotificationCenter.default.post(name: PersonalPredictionStore.didReset, object: nil)
     }
 
-    private func wordCompletionShortcut() -> NSButton {
-        let label = HotkeyRecorderPanel.parts(mods: CGEventFlags(rawValue: settings.wordCompletionModifiers),
-                                             keyLabel: KeyLabels.symbol(forKeyCode: settings.wordCompletionKeyCode)).joined()
-        return NSButton(title: label, target: self, action: #selector(recordWordCompletionShortcut))
+    private func wordCompletionKeyLabel() -> String {
+        HotkeyRecorderPanel.parts(mods: CGEventFlags(rawValue: settings.wordCompletionModifiers),
+                                  keyLabel: KeyLabels.symbol(forKeyCode: settings.wordCompletionKeyCode)).joined()
     }
 
-    private func optionalShortcut(code: Int, modifiers: UInt64, record: Selector, reset: Selector) -> NSView {
+    private func wordCompletionShortcut() -> NSButton {
+        NSButton(title: wordCompletionKeyLabel(), target: self, action: #selector(recordWordCompletionShortcut))
+    }
+
+    private func optionalShortcut(_ title: String, code: Int, modifiers: UInt64, record: Selector, reset: Selector) -> NSView {
         let label = code < 0 ? L10n.t("voice.postprocess.hotkeyAssign")
             : HotkeyRecorderPanel.parts(mods: CGEventFlags(rawValue: modifiers),
                                         keyLabel: KeyLabels.symbol(forKeyCode: code)).joined()
         let assign = NSButton(title: label, target: self, action: record)
+        assign.setAccessibilityLabel(title + ", " + label)
+        assign.cell?.setAccessibilityLabel(title + ", " + label)
         guard code >= 0 else { return assign }
         let clear = NSButton(title: L10n.t("voice.postprocess.hotkeyClear"), target: self, action: reset)
+        clear.setAccessibilityLabel(title + ", " + clear.title)
+        clear.cell?.setAccessibilityLabel(title + ", " + clear.title)
         return NSStackView(views: [assign, clear])
     }
 
     @objc private func showDictionary() { PersonalDictionaryCommands.shared.show() }
 
     private func dictionaryShortcut() -> NSView {
-        optionalShortcut(code: settings.dictionaryKeyCode, modifiers: settings.dictionaryModifiers,
+        optionalShortcut(L10n.t("dictionary.correct"), code: settings.dictionaryKeyCode, modifiers: settings.dictionaryModifiers,
                          record: #selector(recordDictionaryShortcut), reset: #selector(clearDictionaryShortcut))
     }
 
@@ -2042,7 +1998,7 @@ final class DetailVC: NSViewController {
     }
 
     private func phraseCompletionShortcut() -> NSView {
-        optionalShortcut(code: settings.phraseCompletionKeyCode, modifiers: settings.phraseCompletionModifiers,
+        optionalShortcut(L10n.t("completion.fullShortcut"), code: settings.phraseCompletionKeyCode, modifiers: settings.phraseCompletionModifiers,
                          record: #selector(recordPhraseCompletionShortcut), reset: #selector(clearPhraseCompletionShortcut))
     }
 
@@ -2627,20 +2583,27 @@ final class DetailVC: NSViewController {
         }
     }
 
-    private func buildSnippets() -> NSView {
+    private func snippetEditor() -> SnippetsEditor {
         let editor = SnippetsEditor(frame: .zero, onEditSnippet: { [weak self] item in
             self?.openSnippetTemplateEditor(editing: item)
         })
         editor.translatesAutoresizingMaskIntoConstraints = false
+        return editor
+    }
 
-        // Мультивыбор клавиш разворота автозамены (пробел/Enter/Tab). Все сняты → автозамена выключена.
+    private func snippetKeys() -> NSStackView {
         let cSpace = check("key.space", settings.snippetExpandSpace, #selector(toggleSnipSpace))
         let cEnter = check("key.enter", settings.snippetExpandEnter, #selector(toggleSnipEnter))
         let cTab   = check("key.tab",   settings.snippetExpandTab,   #selector(toggleSnipTab))
         let keys = NSStackView(views: [cSpace, cEnter, cTab])
         keys.orientation = .horizontal; keys.spacing = 12
         keys.alignment = .centerY
+        return keys
+    }
 
+    private func buildSnippets() -> NSView {
+        let editor = snippetEditor()
+        let keys = snippetKeys()
         let disabled = hint(L10n.t("snip.disabled"))
         disabled.isHidden = !settings.snippetsDisabled
         snipDisabledLabel = disabled
@@ -2894,9 +2857,19 @@ final class DetailVC: NSViewController {
     }
 
     /// Приватность — чистая страница доверия (только манифест, без посторонних контролов).
+    private func privacyControls() -> NSView {
+        card([
+            switchRow(L10n.t("basic.history"), L10n.t("voice.historySub"), settings.voiceHistoryEnabled,
+                      #selector(toggleVoiceHistory), key: "voice.history", wraps: true),
+            personalPredictionRow()
+        ], fillsWidth: true)
+    }
+
     private func buildPrivacy() -> NSView {
         return vstack([
             blockTitle("priv.title"),
+            privacyControls(),
+            WeeklyPrivacyView(ru: L10n.current == .ru),
             sub(L10n.t("priv.body")),
             group(2),
             sub(L10n.t("priv.body2")),
@@ -4150,8 +4123,7 @@ final class DetailVC: NSViewController {
                 // обычная строка внутри «Диктовки», а четыре правила выезжают под ней.
                 outputGroupRow(),
                 makeOutputBox(),
-                switchRow(L10n.t("voice.ctxProfiles"), L10n.t("voice.ctxProfilesSub"), settings.voiceContextProfilesEnabled,
-                          #selector(toggleVoiceContextProfiles(_:)), help: L10n.t("voice.ctxProfilesHelp"), key: "voice.ctxProfiles"),
+                profileToggle(),
                 makeCtxProfilesBox(),
                 switchRow(L10n.t("voice.cleanFillers"), L10n.t("voice.cleanFillersSub"), settings.voiceRemoveFillers,
                           #selector(toggleVoiceRemoveFillers(_:)), help: L10n.t("voice.cleanFillersHelp"), key: "voice.cleanFillers"),
@@ -5686,6 +5658,10 @@ final class DetailVC: NSViewController {
         } else { textCol = l }
         textCol.translatesAutoresizingMaskIntoConstraints = false
         trailing.translatesAutoresizingMaskIntoConstraints = false
+        if let toggle = trailing as? NSSwitch {
+            toggle.setAccessibilityLabel(title)
+            toggle.cell?.setAccessibilityLabel(title)
+        }
         let spacer = NSView(); spacer.translatesAutoresizingMaskIntoConstraints = false
         spacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
         spacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
@@ -5786,7 +5762,7 @@ final class DetailVC: NSViewController {
         // .leading даёт им intrinsic-ширину, и multiline-текст не знает ширину для переноса.
         for v in views {
             let wide = v is NSScrollView || v is NSTokenField || v is SnippetsEditor || v is NSStackView
-                || v is CardView   // карточки — во всю ширину колонки
+                || v is CardView || v is WeeklyCard   // карточки — во всю ширину колонки
                 || v is SiteRulesTableView
                 || v is NSSegmentedControl   // переключатель движка — две широкие кнопки на всю ширину
                 || v is NSButton   // чекбоксы: пин к ширине колонки → длинная подпись переносится, не торчит
@@ -5957,10 +5933,18 @@ final class DetailVC: NSViewController {
         NotificationCenter.default.post(name: .keyboopLanguageChanged, object: nil)
     }
     @objc private func toggleVoice(_ s: NSSwitch) {
+        if s.state == .on, !settings.voiceEnabled, let busy = HotkeyGuard.voiceActivationConflict() {
+            s.state = .off
+            HotkeyGuard.busyAlert(busy)
+            return
+        }
         settings.voiceEnabled = (s.state == .on)
         GlobeKey.reconcile()
     }
-    @objc private func voiceModeChanged(_ s: NSSegmentedControl) { settings.voiceHoldMode = s.selectedSegment == 1 ? "toggle" : "hold" }
+    @objc private func voiceModeChanged(_ s: NSSegmentedControl) {
+        settings.voiceHoldMode = s.selectedSegment == 1 ? "toggle" : "hold"
+        if showingRoot { DispatchQueue.main.async { [weak self] in self?.reshow() } }
+    }
     @objc private func toggleVoiceHistory(_ s: NSSwitch) {
         settings.voiceHistoryEnabled = (s.state == .on)
     }
@@ -6262,6 +6246,7 @@ final class DetailVC: NSViewController {
             } else {
                 self.reshow()
             }
+            if ok { self.onModelsInstalled?() }
         }
         ModelDownloader.shared.download(m.id, progress: onProgress, onFailure: { [weak self] reason in
             guard let self, self.downloadRequest == request, self.modelDownloadIntent == selection,

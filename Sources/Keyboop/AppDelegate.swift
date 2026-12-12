@@ -146,6 +146,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !legacyGlobeReady {
             kbLog("globe migration: ordinary startup продолжает без глобальных мутаций до recovery")
         }
+        WeeklyActivity.shared.expireOldDays()
+        for name in [Notification.Name.NSCalendarDayChanged, .NSSystemTimeZoneDidChange, .NSSystemClockDidChange] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { _ in
+                WeeklyActivity.shared.expireOldDays()
+            }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: nil
+        ) { _ in WeeklyActivity.shared.expireOldDays() }
         PredictionRuntime.shared.setEnabled(AppSettings.shared.predictiveLocalModelEnabled)
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
@@ -216,7 +225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuBar.onQuit = { NSApp.terminate(nil) }
         menuBar.onToggleCallRecording = { CallRecorder.shared.toggle() }   // скрытая запись звонка (230)
         menuBar.openMenuForShot()   // KEYBOOP_MENUSHOT=1: сам открывает меню под снимок, иначе молчит
-        menuBar.onToggleAuto = { _ in }
+        menuBar.onToggleAuto = { [weak self] _ in self?.settingsWC?.autoSettingChanged() }
         // Через main: колбэк зовётся СИНХРОННО из обработчика события (Enter-pre конверсия), а
         // menuBar.refresh() трогает NSStatusItem.button (NSView) — AppKit не для колбэка тапа.
         // Соседние колбэки ниже уже так делают; этот был единственным без хопа.

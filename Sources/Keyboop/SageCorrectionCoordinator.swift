@@ -79,6 +79,7 @@ final class SageCorrectionCoordinator {
                 self.cancelTyping()
                 guard isEligible(), AppSettings.shared.sageTypingMode == mode,
                       target.replace(edit) else { return }
+                Self.recordReplacements(from: target.text, to: corrected)
                 didApply()
             }
             switch mode {
@@ -182,6 +183,11 @@ final class SageCorrectionCoordinator {
         panel.show(nearCaretRect: caret)
     }
 
+    private static func recordReplacements(from before: String, to after: String) {
+        let words = SageCorrectionText.changedWordCount(from: before, to: after)
+        if words > 0 { WeeklyActivity.shared.record(.corrections(words)) }
+    }
+
     private func apply(_ corrected: String, to selection: SelectionText.CorrectionTarget,
                        until deadline: DispatchTime, didApply: @escaping () -> Void) {
         guard AppSettings.shared.sageEnabled else { checking = false; return }
@@ -193,6 +199,7 @@ final class SageCorrectionCoordinator {
                 return
             }
             if selection.replace(with: corrected) {
+                Self.recordReplacements(from: selection.text, to: corrected)
                 didApply()
             } else {
                 show("sage.selection.writeFailed")

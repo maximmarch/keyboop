@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Open layout correction, suggestions, dictation, snippets and privacy from Basic settings. Advanced settings now group profiles and the personal dictionary. Opening a detailed section from a shortcut preserves your preferred mode.
+- Review seven days of corrections, keystrokes saved, dictated words and detected reverts. Privacy settings let you pause or clear these local counts independently of history and learning.
+- Distinguish deleting a trailing space from deleting and retyping a corrected word when detecting reverts.
 - Add a local personal dictionary for dictation, typing suggestions and protection from automatic corrections. Limit entries by app or active project. Use Correct and Remember on a selection to save the spelling and replace the original text.
 - Stop the microphone and cancel pending starts when dictation is turned off. If the post-processing provider or server changes before a request, skip that request for the current dictation.
 - Let the checkmark finish dictation in the original field. Detect partial insertions even with automatic Return off and offer the full text through history or a copy button.

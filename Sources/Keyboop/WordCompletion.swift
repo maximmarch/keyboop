@@ -130,7 +130,8 @@ final class WordCompletion {
         let rightLimit: Int
         let language: PredictionUsage.Language
         let saved: Int
-        let acceptedAt: TimeInterval
+        let acceptedUptime: TimeInterval
+        let acceptedAt = Date()
     }
     private var pendingUndo: UndoObservation?
     private var undoAtKeyDown: UndoObservation?
@@ -420,7 +421,10 @@ final class WordCompletion {
         PredictionUsageStore.shared.record(.accepted(saved: saved), language: language)
         let observation = UndoObservation(original: candidate.field,
             rightLimit: candidate.trigger.isInfill ? PredictionPhrase.InfillContext.rightLimit : 12,
-            language: language, saved: saved, acceptedAt: ProcessInfo.processInfo.systemUptime)
+            language: language, saved: saved, acceptedUptime: ProcessInfo.processInfo.systemUptime)
+        // Uptime bounds undo detection. Keep the wall-clock instant for the
+        // original local day even if the next keystroke lands after midnight.
+        WeeklyActivity.shared.record(.saved(saved), at: observation.acceptedAt)
         pendingUndo = observation
         let id = observation.id
         DispatchQueue.main.asyncAfter(deadline: .now() + PredictionUsage.undoWindow) { [weak self] in
@@ -432,7 +436,7 @@ final class WordCompletion {
     func observeUsageKey(keyCode: Int64, characters: String, flags: CGEventFlags, at time: TimeInterval) {
         lastUsageKeyTime = time
         guard let observation = undoAtKeyDown,
-              (0...PredictionUsage.undoWindow).contains(time - observation.acceptedAt) else { return }
+              (0...PredictionUsage.undoWindow).contains(time - observation.acceptedUptime) else { return }
         let modifiers = flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift])
         let undo = modifiers == .maskCommand && (keyCode == 6 || characters.lowercased() == "z")
         let delete = keyCode == 51 && !modifiers.contains(.maskControl)
@@ -452,6 +456,7 @@ final class WordCompletion {
                     self.pendingUndo = nil
                     self.undoRead = nil
                     PredictionUsageStore.shared.record(.undone(saved: observation.saved), language: observation.language)
+                    WeeklyActivity.shared.record(.undoSavings(observation.saved, acceptedAt: observation.acceptedAt))
                 }
                 return
             }

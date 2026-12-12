@@ -197,7 +197,8 @@ final class VoiceController {
         return ModelDownloader.runtimeModel(for: fallback)?.id ?? fallback
     }
     var modelInstalled: Bool { ModelDownloader.shared.isInstalled(settings.voiceModel) }
-    var hasUsableModel: Bool { installedModelID(preferring: settings.voiceModel) != nil }
+    var availableModelID: String? { installedModelID(preferring: settings.voiceModel) }
+    var hasUsableModel: Bool { availableModelID != nil }
     /// Зовётся, когда диктовку нажали, а модели нет — UI предложит скачать.
     var onNeedModel: (() -> Void)?
 
@@ -900,6 +901,12 @@ final class VoiceController {
         let insertT0 = ProcessInfo.processInfo.systemUptime
         let complete: (Bool) -> Void = { inserted in
             if inserted {
+                // Plain delivery and auto-Enter have both been acknowledged here.
+                // Count the formatted result once, excluding standalone punctuation.
+                let words = formatted.split(whereSeparator: \.isWhitespace).lazy.filter { token in
+                    token.contains { $0.isLetter || $0.isNumber }
+                }.count
+                if words > 0 { WeeklyActivity.shared.record(.words(words)) }
                 kbLog("voice: ожидание от конца записи до вставки \(Int((CFAbsoluteTimeGetCurrent() - stopStamp) * 1000))мс")
                 NotificationCenter.default.post(name: .keyboopVoiceInserted, object: nil,
                                                 userInfo: ["startedAt": insertT0])
@@ -974,9 +981,8 @@ final class VoiceController {
         })
     }
 
-    /// Копим статистику «надиктовано» для счётчика в «О программе». Считаем ТОЛЬКО длину и число слов —
-    /// сам текст не сохраняем (принцип №2). Зовётся один раз на удачную вставку: из deliver() (батч)
-    /// и с финала стриминга (партиалы не считаем, иначе одна фраза учлась бы многократно).
+    /// Старый счётчик «О программе» учитывает и распознанный текст, оставшийся только в истории.
+    /// Итоги недели обновляются отдельно, после подтверждения вставки.
     private func noteVoiceStats(_ clean: String) {
         settings.voiceChars += clean.count
         settings.voiceWords += clean.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" }).count

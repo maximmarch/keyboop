@@ -29,6 +29,17 @@ let insertion = SageCorrectionText.typingEdit(from: "Я думаю что да."
 precondition(insertion.range == NSRange(location: 7, length: 0) && insertion.replacement == ",")
 precondition(SageCorrectionText.typingEdit(from: "Увидимся послезавтра!", to: "Больше никогда не встречаемся.") == nil)
 precondition(SageCorrectionText.typingEdit(from: "Один и тот же текст", to: "Один и тот же текст") == nil)
+for (before, after, count) in [
+    ("Я думаю что это опичатка.", "Я думаю, что это опечатка.", 1),
+    ("я пичатаю текст", "Я печатаю текст", 2),
+    ("Я думаю что да.", "Я думаю, что да.", 0),
+    ("Есть 3 слова", "Есть 3 новых слова", 0),
+    ("Раз два", "Раз-два", 0),
+    ("Раз раз два", "Раз два три", 1),
+    ("Утром дома", "дома Утром", 0)
+] {
+    precondition(SageCorrectionText.changedWordCount(from: before, to: after) == count, "Changed words in a typing correction")
+}
 print("SAGE typing: sentence boundaries and minimal guarded edits passed")
 
 final class TypingEditor: SageTypingEditor {

@@ -65,6 +65,8 @@ enum Changelog {
     static let releases: [Release] = [
         Release(version: nil,
             ru: [
+                "В базовых настройках доступны раскладка, подсказки, диктовка, сниппеты и приватность. В расширенных появился раздел «Профили и словарь». Выбранный режим сохраняется.",
+                "В «Итогах недели» видны исправления, сэкономленные нажатия, надиктованные слова и отмены по дням. Сбор можно выключить, а итоги очистить в «Приватности».",
                 "В персональном словаре можно задать написание для диктовки и подсказок, защитить слово от автоисправлений и выбрать приложение или проект. Команда «Исправить и запомнить» добавляет правило из выделенного текста.",
                 "При отключении диктовки микрофон выключается. Если во время диктовки сменить сервер постобработки, текущий текст на новый адрес не отправится.",
                 "После нажатия ✓ диктовка вставляется в исходное поле, если оно не изменилось. Если редактор принял только часть фразы, полный текст можно найти в истории, а при выключенной истории — скопировать с индикатора.",
@@ -81,6 +83,8 @@ enum Changelog {
                 "Потоковые пакеты обеих GigaAM обрабатывают речь порциями по 640 мс и дописывают последние слова при отпускании клавиши. Для смешанной диктовки у Multilingual v2 есть режим «Русский + английский»."
             ],
             en: [
+                "Basic settings cover layout correction, suggestions, dictation, snippets and privacy. Advanced settings now include Profiles & Dictionary. Keyboop remembers your choice.",
+                "Weekly summary shows corrections, keystrokes saved, words dictated and detected reverts by day. Pause tracking or clear these local counts in Privacy.",
                 "The personal dictionary lets you choose spellings for dictation and typing, protect words from automatic corrections and set rules by app or project. Use Correct and Remember to add a rule from selected text.",
                 "Turning dictation off stops the microphone. If you switch post-processing servers during dictation, the current text won’t go to the new server.",
                 "Clicking ✓ inserts the dictation in the original field if it hasn’t changed. If the editor accepts only part of a phrase, you can get the full text from history or copy it from the indicator when history is off.",

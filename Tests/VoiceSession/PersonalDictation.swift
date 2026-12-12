@@ -50,6 +50,7 @@ func checkPersonalDictation(in store: PersonalDictionary) throws {
     try store.selectProject("Alpha")
     try dictate("local spelling wins, other words still use legacy rules", "тайм прогресс и кейбуп.", "TimeProgress и Keyboop.",
                 noCapital: true, sage: "тайм прогрес и кейбуп.", ai: "Чужой ответ.")
+    check(WeeklyActivity.shared.counts == [3], "weekly word count uses final spelling, once")
     try dictate("canonical spelling and sentence case", "Сначала. timeprogress и кейбуп.", "сначала. TimeProgress и Keyboop.",
                 noCapital: true, ai: "Чужой ответ.", explicitAI: true)
     try dictate("local proofreading can add punctuation around a dictation term", "Открой тайм прогресс", "Открой TimeProgress!",
@@ -111,5 +112,6 @@ func checkPersonalDictation(in store: PersonalDictionary) throws {
     try store.upsert(PersonalTerm(heard: "бета", spelling: "Альфа–Бета"))
     settings.voiceNoEmDash = true
     try dictate("keep dash inside name only", "бета — проект.", "Альфа–Бета - проект.")
+    check(WeeklyActivity.shared.counts == [2], "standalone punctuation is not a dictated word")
     settings.voiceNoEmDash = false
 }

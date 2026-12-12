@@ -75,6 +75,23 @@ enum SageCorrectionText {
         }
     }
 
+    /// Count word replacements in a confirmed correction. Ignore punctuation,
+    /// reordered words and extra insertions. No input text leaves this call.
+    static func changedWordCount(from original: String, to corrected: String) -> Int {
+        func words(_ text: String) -> [Substring] {
+            text.split { !$0.isLetter && !$0.isNumber }
+        }
+        let before = words(original), after = words(corrected)
+        var remaining: [Substring: Int] = [:]
+        for word in before { remaining[word, default: 0] += 1 }
+        var changed = min(before.count, after.count)
+        for word in after where remaining[word, default: 0] > 0 {
+            remaining[word, default: 0] -= 1
+            changed -= 1
+        }
+        return changed
+    }
+
     static func typingEdit(from original: String, to answer: String) -> TypingEdit? {
         guard answer.utf16.count <= typingWindowLength,
               let corrected = validated(answer, for: original),

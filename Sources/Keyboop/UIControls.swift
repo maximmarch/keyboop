@@ -81,17 +81,7 @@ func hotkeyDisplayString() -> String {
         if mods.contains(.maskAlternate) { return "2× ⌥" }
         return L10n.t("hk.dblMod")
     }
-    if s.hotkeyMode == "modkey" {
-        switch s.hotkeyKeyCode {
-        case 61: return L10n.t("hk.rOpt")
-        case 58: return L10n.t("hk.lOpt")
-        case 54: return L10n.t("hk.rCmd")
-        case 55: return L10n.t("hk.lCmd")
-        case 60: return L10n.t("hk.rShift")
-        case 62: return L10n.t("hk.rCtrl")
-        default: return L10n.t("hk.key")
-        }
-    }
+    if s.hotkeyMode == "modkey" { return modifierKeyLabel(s.hotkeyKeyCode) }
     let mods = CGEventFlags(rawValue: s.hotkeyModifiers)
     var out = ""
     if mods.contains(.maskControl) { out += "⌃" }
@@ -110,16 +100,24 @@ func hotkeyDisplayString() -> String {
 /// а не абстрактное «нажми хоткей» — так пользователю проще их запомнить (просьба автора 21.07).
 func voiceHotkeyDisplayString() -> String {
     let s = AppSettings.shared
-    if s.voiceHotkeyMode == "modkey" {
-        switch s.voiceHotkeyKeyCode {
-        case 61: return L10n.t("hk.rOpt"); case 58: return L10n.t("hk.lOpt")
-        case 54: return L10n.t("hk.rCmd"); case 55: return L10n.t("hk.lCmd")
-        case 60: return L10n.t("hk.rShift"); case 56: return L10n.t("hk.lShift")
-        case 62: return L10n.t("hk.rCtrl"); case 59: return L10n.t("hk.lCtrl")
-        default: return L10n.t("hk.key")
-        }
-    }
+    if s.voiceHotkeyMode == "modkey" { return modifierKeyLabel(s.voiceHotkeyKeyCode) }
     return modsPlusKey(CGEventFlags(rawValue: s.voiceHotkeyModifiers), s.voiceHotkeyKeyCode)
+}
+
+private func modifierKeyLabel(_ code: Int) -> String {
+    switch code {
+    case 61: return L10n.t("hk.rOpt")
+    case 58: return L10n.t("hk.lOpt")
+    case 54: return L10n.t("hk.rCmd")
+    case 55: return L10n.t("hk.lCmd")
+    case 60: return L10n.t("hk.rShift")
+    case 56: return L10n.t("hk.lShift")
+    case 62: return L10n.t("hk.rCtrl")
+    case 59: return L10n.t("hk.lCtrl")
+    case 57: return "⇪  Caps Lock"
+    case 63: return L10n.t("voice.hkFn")
+    default: return L10n.t("hk.key")
+    }
 }
 
 /// «модификаторы + клавиша» → «⌃⌥T». Подпись клавиши берём по keyCode (стабильно: `` ` `` ≠ ё).
@@ -427,16 +425,16 @@ enum HotkeyGuard {
 
         /// Текущая комбинация слота, либо nil — функция выключена или комбинация не назначена.
         /// Выключенная функция комбинацию НЕ держит: человек вправе отдать её другой.
-        var trigger: (mode: String, keyCode: Int, mods: UInt64)? {
+        func trigger(enablingVoice: Bool = false) -> (mode: String, keyCode: Int, mods: UInt64)? {
             let s = AppSettings.shared
             switch self {
             case .convert:
                 return (s.hotkeyMode, s.hotkeyKeyCode, s.hotkeyModifiers)
             case .voice:
-                guard s.voiceEnabled else { return nil }
+                guard enablingVoice || s.voiceEnabled else { return nil }
                 return (s.voiceHotkeyMode, s.voiceHotkeyKeyCode, s.voiceHotkeyModifiers)
             case .voicePostProcess:
-                guard s.voiceEnabled, s.voicePostProcessHotkeyEnabled else { return nil }
+                guard enablingVoice || s.voiceEnabled, s.voicePostProcessHotkeyEnabled else { return nil }
                 return ("key", s.voicePostProcessHotkeyKeyCode, s.voicePostProcessHotkeyModifiers)
             case .instant:
                 guard s.instantSwitchEnabled else { return nil }
@@ -582,7 +580,7 @@ enum HotkeyGuard {
 
     static func ourBusy(mode: String, keyCode: Int, mods: UInt64, excluding: Slot) -> String? {
         for slot in Slot.allCases where slot != excluding {
-            guard let t = slot.trigger ?? (excluding.isSuggestion ? slot.configuredSuggestionShortcut : nil) else { continue }
+            guard let t = slot.trigger() ?? (excluding.isSuggestion ? slot.configuredSuggestionShortcut : nil) else { continue }
             if sameTrigger(mode, keyCode, mods, as: t,
                            graveAlias: graveIsOneKey(slot, excluding)) { return slot.name }
         }
@@ -599,18 +597,27 @@ enum HotkeyGuard {
     ///  • настройки достались от версии, где проверки ещё не было, и просто пережили обновления.
     /// Снаружи это выглядит не как конфликт, а как «переключение тормозит»: одна клавиша на два
     /// действия заставляет ждать, удержание это или нажатие. Именно так жалобу и прислали.
-    static func activeClashes() -> [(Slot, Slot)] {
+    static func activeClashes(enablingVoice: Bool = false) -> [(Slot, Slot)] {
         var out: [(Slot, Slot)] = []
         let slots = Slot.allCases
         for (i, a) in slots.enumerated() {
-            guard let ta = a.trigger else { continue }
+            guard let ta = a.trigger(enablingVoice: enablingVoice) else { continue }
             for b in slots.dropFirst(i + 1) {
-                guard let tb = b.trigger else { continue }
+                guard let tb = b.trigger(enablingVoice: enablingVoice) else { continue }
                 if sameTrigger(ta.mode, ta.keyCode, ta.mods, as: tb,
                                graveAlias: graveIsOneKey(a, b)) { out.append((a, b)) }
             }
         }
         return out
+    }
+
+    // Turning on dictation can activate both the ordinary and the AI shortcut.
+    static func voiceActivationConflict() -> String? {
+        for (first, second) in activeClashes(enablingVoice: true) {
+            if first == .voice || first == .voicePostProcess { return second.name }
+            if second == .voice || second == .voicePostProcess { return first.name }
+        }
+        return nil
     }
 
     /// nil — комбинация допустима; иначе текст, чем именно она занята. ТОЛЬКО жёсткие запреты.
@@ -1070,27 +1077,7 @@ final class VoiceHotkeyControl: NSView {
     }
 
     /// Человекочитаемое текущее назначение (для пункта «Свой…»).
-    private func display() -> String {
-        if settings.voiceHotkeyMode == "modkey" {
-            switch settings.voiceHotkeyKeyCode {
-            case 61: return L10n.t("hk.rOpt"); case 58: return L10n.t("hk.lOpt")
-            case 54: return L10n.t("hk.rCmd"); case 55: return L10n.t("hk.lCmd")
-            case 60: return L10n.t("hk.rShift"); case 56: return L10n.t("hk.lShift")
-            case 62: return L10n.t("hk.rCtrl"); case 59: return L10n.t("hk.lCtrl")
-            case 63: return L10n.t("voice.hkFn")
-            default: return L10n.t("hk.key")
-            }
-        }
-        let mods = CGEventFlags(rawValue: settings.voiceHotkeyModifiers)
-        var out = ""
-        if mods.contains(.maskControl) { out += "⌃" }
-        if mods.contains(.maskAlternate) { out += "⌥" }
-        if mods.contains(.maskShift) { out += "⇧" }
-        if mods.contains(.maskCommand) { out += "⌘" }
-        let ks = KeyLabels.symbol(forKeyCode: settings.voiceHotkeyKeyCode)   // подпись по keyCode (`` ` `` ≠ ё)
-        out += ks.isEmpty ? "·" : ks
-        return out
-    }
+    private func display() -> String { voiceHotkeyDisplayString() }
 
     private func rebuild() {
         pop.removeAllItems()
@@ -1625,6 +1612,7 @@ final class ModePicker: NSView {
     func setTitles(_ t: [String]) {
         guard t.count == titles.count, t != titles else { return }
         titles = t
+        refreshAccessibility()
         for (i, l) in labels.enumerated() { l.string = t[i] }
         invalidateIntrinsicContentSize()
         frame.size = intrinsicContentSize
@@ -1654,7 +1642,14 @@ final class ModePicker: NSView {
     private let thumb = CALayer()
     private var labels: [CATextLayer] = []
 
-    var selected = 0 { didSet { if selected != oldValue { restyle(animated: true) } } }
+    var selected = 0 {
+        didSet {
+            guard selected != oldValue else { return }
+            refreshAccessibility()
+            restyle(animated: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+            NSAccessibility.post(element: self, notification: .valueChanged)
+        }
+    }
     var onSelect: ((Int) -> Void)?
 
     /// Какая половина под курсором. `KEYBOOP_MODEHOVER=0|1` держит наведение принудительно: иначе
@@ -1667,6 +1662,10 @@ final class ModePicker: NSView {
     init(titles: [String]) {
         self.titles = titles
         super.init(frame: .zero)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        refreshAccessibility()
+        focusRingType = .exterior
         wantsLayer = true
         layer?.masksToBounds = false          // ореол шире капсулы и обязан выходить за её края
         layer?.addSublayer(halo)
@@ -1800,7 +1799,7 @@ final class ModePicker: NSView {
                              width: b.width, height: lineH.rounded(.up))
             // Подпись мешаем с ТЕМ, НА ЧЁМ ОНА ЛЕЖИТ: выбранная на бегунке, остальные на дорожке.
             l.foregroundColor = i == selected ? ink(0.85, over: thumbColor)
-                                              : ink(hover == i ? 0.55 : 0.35, over: trackColor)
+                                              : ink(hover == i ? 0.85 : 0.68, over: trackColor)
         }
         CATransaction.commit()
     }
@@ -1827,10 +1826,42 @@ final class ModePicker: NSView {
 
     private func index(at p: NSPoint) -> Int? { titles.indices.first { box($0).contains(p) } }
 
-    override func mouseDown(with event: NSEvent) {
-        guard let i = index(at: convert(event.locationInWindow, from: nil)), i != selected else { return }
+    private func refreshAccessibility() {
+        setAccessibilityLabel(L10n.t("mode.label"))
+        setAccessibilityValue(titles[selected])
+        setAccessibilityHelp(titles[1 - selected])
+    }
+
+    override var acceptsFirstResponder: Bool { true }
+    override var focusRingMaskBounds: NSRect { bounds }
+    override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: bounds, xRadius: barH / 2, yRadius: barH / 2).fill()
+    }
+
+    private func choose(_ i: Int) {
+        guard i != selected else { return }
         selected = i
         onSelect?(i)
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        choose(1 - selected)
+        return true
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+              !event.isARepeat else { super.keyDown(with: event); return }
+        switch event.keyCode {
+        case 123: choose(0)
+        case 124: choose(1)
+        case 36, 49: choose(1 - selected)
+        default: super.keyDown(with: event)
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if let i = index(at: convert(event.locationInWindow, from: nil)) { choose(i) }
     }
 
     override func updateTrackingAreas() {

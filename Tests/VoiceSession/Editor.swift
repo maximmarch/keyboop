@@ -3,7 +3,8 @@ import ApplicationServices
 
 enum SecureInputPolicy {
     enum Verdict { case ordinary, secure }
-    static func canWrite(_ label: String) -> Bool { true }
+    static var writable = true
+    static func canWrite(_ label: String) -> Bool { writable }
     static func classify(subroleResult: AXError, subrole: String?, roleResult: AXError, role: String?) -> Verdict { .ordinary }
 }
 

@@ -3,6 +3,18 @@ import Foundation
 
 // No user defaults, models, devices, credentials, network, system volume, or keyboard events.
 let scratch = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+
+// Count confirmed deliveries in memory. Never resolve the application's preferences.
+final class WeeklyActivity {
+    static let shared = WeeklyActivity()
+    enum Event { case words(Int) }
+    var counts = [Int]()
+    func record(_ event: Event, at: Date = Date()) {
+        precondition(Thread.isMainThread)
+        if case let .words(count) = event { counts.append(count) }
+    }
+}
+
 func NSHomeDirectory() -> String { scratch.path }
 struct FileManager {
     static let `default` = FileManager()

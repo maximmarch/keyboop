@@ -54,6 +54,7 @@ func start(force: Bool = false) {
 }
 func finished() { waitFor("dictation delivery") { !voice.hasPendingDictationWork } }
 func resetEditor() {
+    WeeklyActivity.shared.counts = []
     TextReplacer.text = ""
     TextReplacer.limit = Int.max
     TextReplacer.caret = nil
@@ -155,12 +156,26 @@ for auto in [false, true] {
     start(); voice.end(); finished()
     check(TextReplacer.text == "tes" && insertions == 0 && AppBanner.recoveries == 1 && TextReplacer.returns == 0,
           "truncation offers recovery, auto-Enter \(auto)")
+    check(WeeklyActivity.shared.counts.isEmpty, "no weekly words for a truncated insertion, auto-Enter \(auto)")
     resetEditor()
     start(); voice.end(); finished()
     check(TextReplacer.text == "testing" && insertions == 1 && AppBanner.recoveries == 0 &&
           TextReplacer.returns == (auto ? 1 : 0), "acknowledged insertion, auto-Enter \(auto)")
+    check(WeeklyActivity.shared.counts == [1], "weekly words once after acknowledgement, auto-Enter \(auto)")
 }
 settings.voiceAutoEnter = false
+resetEditor()
+settings.voiceHistoryEnabled = true
+settings.escSaveToHistory = true
+start(); voice.cancel(); finished()
+check(insertions == 0 && WeeklyActivity.shared.counts.isEmpty, "history-only cancellation adds no weekly words")
+settings.escSaveToHistory = false
+SecureInputPolicy.writable = false
+start(); voice.end(); finished()
+check(insertions == 0 && WeeklyActivity.shared.counts.isEmpty, "blocked insertion adds no weekly words")
+SecureInputPolicy.writable = true
+settings.voiceHistoryEnabled = false
+
 func queueTwoPhrases() {
     AudioRecorder.next.samples[0] = 0.25
     start(); voice.end()
@@ -172,6 +187,7 @@ resetEditor()
 queueTwoPhrases()
 check(insertions == 2 && TextReplacer.text == "firstsecond" && AppBanner.recoveries == 0,
       "two queued dictations share verified receipts")
+check(WeeklyActivity.shared.counts == [1, 1], "one weekly increment per queued phrase")
 resetEditor()
 TextReplacer.limit = 3
 queueTwoPhrases()
@@ -180,6 +196,7 @@ check(insertions == 0 && TextReplacer.text == "fir" && AppBanner.recoveries == 2
       "unconfirmed first write does not advance the next destination")
 AppBanner.recover?()
 check(NSPasteboard.general.contents == "first\nsecond", "explicit recovery returns both full phrases in order")
+check(WeeklyActivity.shared.counts.isEmpty, "undelivered phrases and recovery do not count as dictation")
 
 // A click on the nonactivating indicator invalidates focus in the tap before mouse-up.
 private var timestamp: UInt64 = 1_000_000_000
