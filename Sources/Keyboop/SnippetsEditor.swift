@@ -14,7 +14,7 @@ private final class FlippedClipView: NSClipView { override var isFlipped: Bool {
 /// клик сам, без перехвата выделением таблицы) и сохранение на ЛЮБОЙ уход из поля (delegate).
 ///
 /// Инвариант: всегда ровно одна пустая строка в конце — «куда добавлять». Начал писать в неё → снизу
-/// появляется новая пустая. Сохраняем в SnippetStore на каждое изменение и на конец редактирования.
+/// появляется новая пустая. Триггер автозамены остаётся черновиком до окончания редактирования.
 final class SnippetsEditor: NSView, NSTextFieldDelegate {
     private struct RowEntry {
         var id: UUID?
@@ -208,8 +208,7 @@ final class SnippetsEditor: NSView, NSTextFieldDelegate {
         markDuplicateTriggers()
     }
 
-    /// Красим триггер строки-дубликата: побеждает первая строка, а вторая не сохраняется, и человек
-    /// должен видеть конфликт, а не терять ввод молча.
+    /// Для автозамены конфликтует именно черновик, даже если он выше сохранённой строки.
     private func markDuplicateTriggers() {
         var seen = Set<String>()
         for (i, rowView) in rowsStack.arrangedSubviews.enumerated() where i < rows.count {
@@ -217,7 +216,15 @@ final class SnippetsEditor: NSView, NSTextFieldDelegate {
                   let f = h.arrangedSubviews.compactMap({ $0 as? NSTextField })
                       .first(where: { $0.identifier?.rawValue == "trig" }) else { continue }
             let c = SnippetStore.canonical(rows[i].trigger.trimmingCharacters(in: .whitespaces))
-            let dup = !c.isEmpty && !seen.insert(c).inserted
+            let dup: Bool
+            if let v2Store {
+                let trigger = rows[i].trigger.trimmingCharacters(in: .whitespaces)
+                dup = (trigger.isEmpty && rows[i].id != nil)
+                    || trigger.rangeOfCharacter(from: .whitespacesAndNewlines) != nil
+                    || (rows[i].enabled && v2Store.snippet(forTyped: trigger).map { $0.id != rows[i].id } == true)
+            } else {
+                dup = !c.isEmpty && !seen.insert(c).inserted
+            }
             f.textColor = dup ? NSColor.systemRed : (rows[i].enabled ? nil : NSColor.tertiaryLabelColor)
         }
     }
@@ -518,7 +525,7 @@ final class SnippetsEditor: NSView, NSTextFieldDelegate {
 
     func controlTextDidChange(_ obj: Notification) {
         guard let f = obj.object as? NSTextField, let row = syncField(f) else { return }
-        save()                                        // сохраняем на КАЖДОЕ изменение, не только по Enter
+        if v2Store == nil || f.identifier?.rawValue != "trig" { save() }
         markDuplicateTriggers()
         // Начали писать в последней (пустой) строке → строка стала настоящей: показываем её корзину
         // и ручку, добавляем новую пустую снизу.
@@ -549,9 +556,13 @@ final class SnippetsEditor: NSView, NSTextFieldDelegate {
     }
 
     func controlTextDidEndEditing(_ obj: Notification) {
-        guard let f = obj.object as? NSTextField else { return }
-        syncField(f)
-        save()                                        // уход из поля (Tab/клик/Enter) — тоже сохраняет
+        guard let f = obj.object as? NSTextField, let row = syncField(f) else { return }
+        save()
+        if f.identifier?.rawValue == "trig", let id = rows[row].id, let saved = v2Store?.snippet(id: id) {
+            rows[row].trigger = saved.trigger
+            f.stringValue = saved.trigger
+        }
+        markDuplicateTriggers()
     }
 
     // MARK: - Кнопки
@@ -574,7 +585,8 @@ final class SnippetsEditor: NSView, NSTextFieldDelegate {
               let v2Store, let onEditSnippet else { return }
         save()
         let item = rows[row]
-        if let id = item.id, let stored = v2Store.snippet(id: id) {
+        if let id = item.id {
+            guard let stored = v2Store.snippet(id: id) else { return }
             onEditSnippet(stored)
         } else {
             let draft = SnippetV2(
@@ -589,6 +601,11 @@ final class SnippetsEditor: NSView, NSTextFieldDelegate {
 
     @objc private func deleteRowAction(_ sender: NSButton) {
         guard let row = rowIndex(of: sender), row < rows.count else { return }
+        if let v2Store, let id = rows[row].id {
+            isSavingSelf = true
+            v2Store.remove(id: id)
+            isSavingSelf = false
+        }
         rows.remove(at: row)
         normalizeTrailing()
         rebuild()

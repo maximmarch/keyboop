@@ -36,11 +36,16 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
     private let attachName = NSTextField(labelWithString: "")
     private let attachRemove = NSButton()
     private let retryBtn = NSButton()
-    /// Выбранный файл. Тип и размер фиксируем в момент выбора: заявка серверу должна совпасть с тем,
-    /// что потом польётся в него, байт в байт.
-    private var attachment: (url: URL, type: String, size: Int)?
-    /// Второй шаг, который ещё не удался: текст уже в базе, токен живёт 15 минут, файл можно повторить.
-    private var pendingUpload: (token: String, type: String, url: URL)?
+    private var submission = FeedbackSubmission() {
+        didSet {
+            sendBtn.isEnabled = submission.canEdit
+            attachBtn.isEnabled = submission.canEdit
+            attachRemove.isEnabled = submission.canRemove
+            retryBtn.isHidden = !submission.canRetry
+            attachName.isHidden = submission.file == nil
+            attachRemove.isHidden = submission.file == nil
+        }
+    }
     /// Экран формы и экран «отправлено» — меняем целиком, а не подписью у кнопки (см. showDone).
     private var formContent: NSView?
     private let doneText = NSTextField(wrappingLabelWithString: "")
@@ -263,12 +268,15 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
         retryBtn.target = self
         retryBtn.action = #selector(retryUpload)
         retryBtn.isHidden = true
-        let btnRow = NSStackView(views: [status, NSView(), mailBtn, retryBtn, tgBtn, sendBtn])
+        let btnRow = NSStackView(views: [NSView(), mailBtn, retryBtn, tgBtn, sendBtn])
         btnRow.orientation = .horizontal
         btnRow.spacing = 10
 
         // AppKit-канон: вертикальный stack с alignment .leading + width-pin для wrapping-строк.
-        let stack = NSStackView(views: [intro, textScroll, contact, contactWhy, attachRow, attachHint, diagRow, hint, btnRow])
+        // The retry and mail controls leave too little space for a legible error
+        // beside them. Keep a full line for the status, including while empty.
+        let rows = [intro, textScroll, contact, contactWhy, attachRow, attachHint, diagRow, hint, status, btnRow] as [NSView]
+        let stack = NSStackView(views: rows)
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 12
@@ -285,8 +293,10 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
             content.widthAnchor.constraint(equalToConstant: 480),
         ])
         stack.setCustomSpacing(4, after: attachRow)
-        for v in [intro, textScroll, contact, contactWhy, attachRow, attachHint, diagRow, hint, btnRow] {
-            (v as NSView).widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40).isActive = true
+        stack.setCustomSpacing(4, after: hint)
+        stack.setCustomSpacing(4, after: status)
+        for v in rows {
+            v.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40).isActive = true
         }
         formContent = content
         w.contentView = content
@@ -316,7 +326,7 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
 
         let btnRow = NSStackView(views: [NSView()])
         if missingFile {
-            let canAttach = attachment.map { NSSharingService(named: .composeEmail)?.canPerform(withItems: [$0.url]) == true } ?? false
+            let canAttach = submission.file.map { NSSharingService(named: .composeEmail)?.canPerform(withItems: [$0.url]) == true } ?? false
             let mail = NSButton(title: L10n.t(canAttach ? "fb.sendAttachmentMail" : "fb.showAttachment"),
                                 target: self, action: canAttach ? #selector(mailAttachment) : #selector(revealAttachment))
             btnRow.addArrangedSubview(mail)
@@ -375,12 +385,7 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
         // Контакт НЕ чистим: кто написал раз, часто пишет и второй, а перенабирать его каждый раз
         // — ровно тот мелкий труд, из-за которого поле и оставляют пустым.
         mailBtn.isHidden = true
-        retryBtn.isHidden = true
-        pendingUpload = nil
-        attachment = nil
-        attachName.isHidden = true
-        attachRemove.isHidden = true
-        sendBtn.isEnabled = true
+        submission = FeedbackSubmission()
         w.contentView = form
         w.setContentSize(form.fittingSize); w.clampToScreen()
     }
@@ -539,7 +544,7 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
     @objc private func send() {
         let text = textView.string.trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.count >= 3 else { status.stringValue = L10n.t("fb.tooShort"); return }
-        sendBtn.isEnabled = false
+        guard submission.begin() else { return }
         status.textColor = .secondaryLabelColor
         status.stringValue = L10n.t("fb.sending")
         let ver = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "?"
@@ -551,36 +556,47 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
         // и экран «Улетело» обещал бы ответ, которого не будет: в базу контакт не попал.
         sentWithContact = !c.isEmpty
         if diagCheck.state == .on { body["diag"] = draftDiagnostics() }
-        // Файл заявляем в том же JSON (тип и размер), а сам он поедет вторым шагом по токену из
-        // ответа. Снимок берём сейчас, как и контакт: крестик по дороге не должен менять то, что ушло.
-        let sentAttachment = attachment
-        if let a = sentAttachment { body["attachment"] = FeedbackAttachmentPolicy.declaration(type: a.type, size: a.size) }
+        if let a = submission.file { body["attachment"] = FeedbackAttachmentPolicy.declaration(type: a.type, size: a.size) }
 
         var req = URLRequest(url: FeedbackAttachmentPolicy.endpoint)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         req.timeoutInterval = 15
-        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+        guard let file = submission.file else { submit(req, bytes: nil); return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, req] in
+            let bytes = file.snapshot()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                guard let bytes else {
+                    self.submission.sendFailed()
+                    self.unreadableAttachment()
+                    return
+                }
+                self.submit(req, bytes: bytes)
+            }
+        }
+    }
+
+    private func submit(_ request: URLRequest, bytes: Data?) {
+        URLSession.shared.dataTask(with: request) { [weak self] data, resp, _ in
             let ok = (resp as? HTTPURLResponse)?.statusCode == 200
             let token = ok ? data.flatMap(FeedbackAttachmentPolicy.uploadToken(fromResponse:)) : nil
-            DispatchQueue.main.async { self?.sendFinished(ok, uploadToken: token, attachment: sentAttachment) }
+            DispatchQueue.main.async { self?.sendFinished(ok, uploadToken: token, bytes: bytes) }
         }.resume()
     }
 
-    private func sendFinished(_ ok: Bool, uploadToken: String?, attachment: (url: URL, type: String, size: Int)?) {
-        sendBtn.isEnabled = true
+    private func sendFinished(_ ok: Bool, uploadToken: String?, bytes: Data?) {
         if ok {
             kbLog("feedback: отправлен (длина только — принцип №2)")
-            if let a = attachment, let token = uploadToken {
-                pendingUpload = (token, a.type, a.url)
-                uploadAttachment()
+            if let upload = submission.sent(token: uploadToken, bytes: bytes) {
+                uploadAttachment(upload)
                 return
             }
-            if attachment != nil { kbLog("feedback: сервер файл не ждёт, ушёл только текст") }
-            self.attachment = attachment
-            showDone(hasContact: sentWithContact, missingFile: attachment != nil)
+            if submission.file != nil { kbLog("feedback: сервер файл не ждёт, ушёл только текст") }
+            showDone(hasContact: sentWithContact, missingFile: submission.file != nil)
         } else {
+            submission.sendFailed()
             status.textColor = .systemOrange
             status.stringValue = L10n.t("fb.fail")
             mailBtn.isHidden = false
@@ -589,11 +605,11 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
     }
 
     @objc private func revealAttachment() {
-        if let file = attachment?.url { NSWorkspace.shared.activateFileViewerSelecting([file]) }
+        if let file = submission.file?.url { NSWorkspace.shared.activateFileViewerSelecting([file]) }
     }
 
     @objc private func mailAttachment() {
-        guard let file = attachment?.url else { return }
+        guard let file = submission.file?.url else { return }
         guard let mail = NSSharingService(named: .composeEmail), mail.canPerform(withItems: [file]) else {
             revealAttachment()
             return
@@ -607,38 +623,36 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
 
     /// Второй шаг: сам файл. «Отправить» на это время выключена: текст уже в базе, и повторное
     /// нажатие дало бы дубль отзыва, а не повтор файла. Для повтора есть своя кнопка.
-    private func uploadAttachment() {
-        guard let u = pendingUpload else { return }
-        sendBtn.isEnabled = false
-        retryBtn.isHidden = true
+    private func uploadAttachment(_ u: FeedbackSubmission.Upload) {
         status.textColor = .secondaryLabelColor
         status.stringValue = L10n.t("fb.sendingFile")
         let req = FeedbackAttachmentPolicy.uploadRequest(token: u.token, type: u.type)
-        URLSession.shared.uploadTask(with: req, fromFile: u.url) { [weak self] _, resp, _ in
+        URLSession.shared.uploadTask(with: req, from: u.bytes) { [weak self] _, resp, _ in
             let ok = (resp as? HTTPURLResponse)?.statusCode == 200
             DispatchQueue.main.async { self?.uploadFinished(ok) }
         }.resume()
     }
 
     private func uploadFinished(_ ok: Bool) {
+        submission.uploadFinished(ok)
         if ok {
-            pendingUpload = nil
             kbLog("feedback: файл ушёл")
             showDone(hasContact: sentWithContact, withFile: true)
         } else {
             status.textColor = .systemOrange
             status.stringValue = L10n.t("fb.fileFail")
-            retryBtn.isHidden = false
             kbLog("feedback: файл не дошёл, предложен повтор")
         }
     }
 
-    @objc private func retryUpload() { uploadAttachment() }
+    @objc private func retryUpload() {
+        if let upload = submission.retry() { uploadAttachment(upload) }
+    }
 
     // MARK: - Вложение
 
     @objc private func chooseAttachment() {
-        guard let w = window else { return }
+        guard submission.canEdit, let w = window else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
@@ -650,14 +664,18 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
         }
     }
 
+    private func unreadableAttachment() {
+        status.textColor = .systemOrange
+        status.stringValue = L10n.t("fb.attachChanged")
+    }
+
     private func attach(_ url: URL) {
+        guard submission.canEdit else { return }
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         switch FeedbackAttachmentPolicy.verdict(fileExtension: url.pathExtension, size: size) {
         case .ok(let type):
-            attachment = (url, type, size)
+            guard submission.select(url, type: type, size: size) else { unreadableAttachment(); return }
             attachName.stringValue = "\(url.lastPathComponent) · \(Self.humanSize(size))"
-            attachName.isHidden = false
-            attachRemove.isHidden = false
             status.textColor = .secondaryLabelColor
             status.stringValue = ""
             kbLog("feedback: выбран файл \(type), \(size) байт")   // имя файла в лог не пишем
@@ -671,11 +689,10 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
     }
 
     @objc private func removeAttachment() {
-        attachment = nil
-        attachName.isHidden = true
-        attachRemove.isHidden = true
+        let cancellingRetry = submission.canRetry
+        guard submission.remove() else { return }
         // Файл не дошёл, а человек передумал его повторять: текст уже у нас, показываем «Улетело».
-        if pendingUpload != nil { pendingUpload = nil; showDone(hasContact: sentWithContact) }
+        if cancellingRetry { showDone(hasContact: sentWithContact) }
     }
 
     private static func humanSize(_ n: Int) -> String {

@@ -17,11 +17,31 @@ func packet(_ domain: String, incognito: Bool) throws -> Data {
 let ordinary = try packet("normal.example", incognito: false)
 let hidden = try packet("private.example", incognito: true)
 precondition(provider.blocksPrivateReplyContext(in: chrome))
+precondition(provider.learningScope(in: chrome) == nil && provider.learningScope(in: "com.apple.TextEdit") != nil)
 provider.injectTestMessage(ordinary, bundleID: chrome)
 precondition(!provider.blocksPrivateReplyContext(in: chrome))
+let originalScope = provider.learningScope(in: chrome)!
+provider.injectTestMessage(ordinary, bundleID: chrome)
+precondition(originalScope == provider.learningScope(in: chrome))
+for incomplete: [String: Any] in [
+    ["type": "context", "focused": true],
+    ["type": "context", "incognito": false],
+    ["type": "context", "incognito": 0, "focused": true]
+] {
+    provider.injectTestMessage(try JSONSerialization.data(withJSONObject: incomplete), bundleID: chrome)
+    precondition(provider.learningScope(in: chrome) == nil && provider.blocksPrivateReplyContext(in: chrome),
+                 "a missing or malformed privacy signal must revoke learning")
+    provider.injectTestMessage(ordinary, bundleID: chrome)
+}
 provider.injectTestMessage(hidden, bundleID: chrome)
+precondition(provider.learningScope(in: chrome) == nil)
 precondition(provider.activeSiteForQuickAdd() == nil && provider.blocksPrivateReplyContext(in: chrome))
 rules.trackIncognito = true
+provider.injectTestMessage(hidden, bundleID: chrome)
+precondition(provider.learningScope(in: chrome) == nil, "private site rules must not opt in to learning")
+provider.injectTestMessage(ordinary, bundleID: chrome)
+precondition(provider.learningScope(in: chrome) != nil && provider.learningScope(in: chrome) != originalScope,
+             "returning to a tab must not authorize pending learning from an earlier session")
 provider.injectTestMessage(hidden, bundleID: chrome)
 precondition(provider.activeSiteForQuickAdd()?.domain == "private.example" && provider.blocksPrivateReplyContext(in: chrome))
 let blur = try JSONSerialization.data(withJSONObject: ["type": "context", "browser": "chrome", "focused": false])

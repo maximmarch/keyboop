@@ -1,5 +1,107 @@
 import Foundation
 
+/// После отправки JSON выбор файла зафиксирован. Если загрузка не удалась,
+/// можно повторить её с тем же токеном или закончить без файла.
+struct FeedbackSubmission {
+    struct File {
+        let url: URL
+        let type: String
+        let size: Int
+        private let selected: stat
+
+        init?(_ url: URL, type: String, size: Int) {
+            var info = stat()
+            guard url.isFileURL, lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                  info.st_size == size, FeedbackAttachmentPolicy.verdict(fileExtension: url.pathExtension,
+                                                                        size: size) == .ok(type: type) else { return nil }
+            self.url = url
+            self.type = type
+            self.size = size
+            selected = info
+        }
+
+        /// Read on a worker only after Send. Bound the read even if the file grows,
+        /// and avoid sending bytes from a replacement at the same path.
+        func snapshot() -> Data? {
+            let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else { return nil }
+            defer { close(fd) }
+            func unchanged() -> Bool {
+                var current = stat()
+                return fstat(fd, &current) == 0 && current.st_dev == selected.st_dev
+                    && current.st_ino == selected.st_ino && current.st_size == size
+                    && current.st_ctimespec.tv_sec == selected.st_ctimespec.tv_sec
+                    && current.st_ctimespec.tv_nsec == selected.st_ctimespec.tv_nsec
+            }
+            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+            guard unchanged(), let bytes = try? file.read(upToCount: size),
+                  bytes.count == size, unchanged() else { return nil }
+            return bytes
+        }
+    }
+
+    typealias Upload = (token: String, type: String, bytes: Data)
+    private enum Phase { case editing, sending, uploading(Upload), retry(Upload), done }
+    private var phase = Phase.editing
+    private(set) var file: File?
+
+    var canEdit: Bool {
+        if case .editing = phase { return true }
+        return false
+    }
+    var canRetry: Bool {
+        if case .retry = phase { return true }
+        return false
+    }
+    var canRemove: Bool { canEdit || canRetry }
+
+    mutating func select(_ url: URL, type: String, size: Int) -> Bool {
+        guard canEdit, let selected = File(url, type: type, size: size) else { return false }
+        file = selected
+        return true
+    }
+
+    mutating func remove() -> Bool {
+        guard canRemove else { return false }
+        if canRetry { phase = .done }
+        file = nil
+        return true
+    }
+
+    mutating func begin() -> Bool {
+        guard canEdit else { return false }
+        phase = .sending
+        return true
+    }
+
+    mutating func sendFailed() {
+        if case .sending = phase { phase = .editing }
+    }
+
+    mutating func sent(token: String?, bytes: Data?) -> Upload? {
+        guard case .sending = phase else { return nil }
+        guard let file, let token, let bytes, bytes.count == file.size else {
+            phase = .done    // если файл остался, его можно предложить отправить по почте
+            return nil
+        }
+        let upload = (token, file.type, bytes)
+        phase = .uploading(upload)
+        return upload
+    }
+
+    mutating func uploadFinished(_ ok: Bool) {
+        guard case let .uploading(upload) = phase else { return }
+        phase = ok ? .done : .retry(upload)
+        if ok { file = nil }
+    }
+
+    mutating func retry() -> Upload? {
+        guard case let .retry(upload) = phase else { return nil }
+        phase = .uploading(upload)
+        return upload
+    }
+}
+
 /// Вложение к отзыву (задача 191, 05.09.2026): что принимаем и как везём. Чистая часть без AppKit,
 /// проверяется стендом `stands/run-feedbackattach.sh`.
 ///

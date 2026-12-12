@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Stop the microphone and cancel pending starts when dictation is turned off. If the post-processing provider or server changes before a request, skip that request for the current dictation.
+- Let the checkmark finish dictation in the original field. Detect partial insertions even with automatic Return off and offer the full text through history or a copy button.
+- Keep expired dictations and audio out of history when the retention period increases. Mark partially recovered call audio separately from a complete transcript.
+- Preserve private snippets and their fields while renaming them. Insert the previewed clipboard value even if the clipboard changes. Prevent interrupted replacements and skip pending corrections when the field or caret changes.
+- Require a fresh report of a regular Chrome window before learning vocabulary. Exclude pasted and dictated text from new word contexts and merge shared vocabulary in the background.
+- Preserve units, signs and repeated digits in dictated codes. Reject proofreading edits that change numeric limits, including across text chunks.
+- Keep neighboring files when removing imported GGUF models. Retire verified old weights after a successful upgrade, retry failed speech model loads and restore idle unloading after short or cancelled dictations.
+- Retry the original feedback attachment without resending the message. Wait for model downloads and imports before restarting for an update.
+- Align Sparkle feed URL validation with the build script and restore compatibility with the macOS 13 Intel build target.
+
 - Confirm dictated text and its final caret position before sending Return. Cancel pending typing corrections on focus or caret changes, preserve Space when a snippet form cannot open, and use physical keys for remote desktop corrections.
 - Keep external proofreading credentials separate by server origin. Protect spelled-out quantities in Russian and English proofreading, preserve unreadable site rules, and isolate Chrome channel context.
 - Keep audio saving off after a failed purge, finalize the open call segment on cooperative termination, and report a silent system track alongside the transcript. Keep the dictation timer and live text with their recording session and resolve historical clip durations in the background.

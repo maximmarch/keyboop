@@ -178,6 +178,10 @@ precondition(proofread(repeated.joined(separator: "\n")) == Array(repeating: cor
 precondition(try! String(contentsOf: starts, encoding: .utf8) == "started\n")
 precondition(proofread(dictation, isCurrent: false) == dictation)
 precondition(proofread("Я отправлю форму № 42.") == "Я отправлю форму № 42.")
+let changedLimit = "Согласовали не менее".utf8.map(String.init).joined(separator: " ")
+try Data((changedLimit + "\n").utf8).write(to: model.appendingPathComponent("response"))
+let splitLimit = "Согласовали не более\nпяти дней"
+precondition(proofread(splitLimit) == splitLimit, "a quantity must keep its bound across chunk boundaries")
 try helperScript("exit 3")
 precondition(proofread(dictation, engine: runtime) == dictation)
 

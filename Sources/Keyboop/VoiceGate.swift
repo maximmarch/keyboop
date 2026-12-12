@@ -17,6 +17,29 @@ import Foundation
 enum VoiceGate {
     private static var lock = os_unfair_lock_s()
     private static var active = false
+    private static var revision: UInt64 = 0
+    static let didDisable = Notification.Name("keyboopVoiceDisabled")
+
+    /// A queued hotkey must not start or stop a new session after an off/on cycle.
+    static func enqueue(_ action: @escaping () -> Void) {
+        os_unfair_lock_lock(&lock)
+        let requested = revision
+        os_unfair_lock_unlock(&lock)
+        DispatchQueue.main.async {
+            os_unfair_lock_lock(&lock)
+            let current = revision == requested
+            os_unfair_lock_unlock(&lock)
+            if current { action() }
+        }
+    }
+
+    static func disable() {
+        os_unfair_lock_lock(&lock)
+        revision &+= 1
+        active = false
+        os_unfair_lock_unlock(&lock)
+        NotificationCenter.default.post(name: didDisable, object: nil)
+    }
 
     static var isActive: Bool {
         os_unfair_lock_lock(&lock); defer { os_unfair_lock_unlock(&lock) }

@@ -31,13 +31,13 @@ final class VoiceController {
     private var liveTranscriptions = Set<Int>()  // ещё не завершившиеся генерации (main-only)
     /// Поколения, которые надо положить ТОЛЬКО в историю, без вставки в поле (отмена по Escape, R37).
     private var historyOnlyGens = Set<Int>()
-    /// Разовый запрос AI-постобработки для текущей диктовки (зажатый отдельный AI-хоткей).
-    private var sessionForcePostProcess = false
+    private var sessionPostProcess: VoicePostProcessor.DictationRequest?
     /// Активное приложение в момент начала диктовки (для контекстных профилей).
     private var sessionTargetBundleID = ""
     private final class Destination {
-        let target = TextReplacer.Target.capture()
+        let target = TextReplacer.Target.capture(dictation: true)
         var receipts: [TextReplacer.Target.DictationReceipt] = []
+        var indicatorClick: (event: TextReplacer.Target.IndicatorClick, recording: TextReplacer.Target)?
     }
     private var sessionTarget: Destination?
     private let waitingDestinations = NSHashTable<Destination>.weakObjects()
@@ -103,6 +103,13 @@ final class VoiceController {
             kbLog("voice: вход недоступен, завершаю сохранённую часть диктовки")
             self.end(interruptedCapture: capture)
             VoiceIndicator.shared.showToast(capture.hasSignal ? L10n.t("voice.inputInterrupted") : reason)
+        }
+        // The singleton also owns warm capture sessions and a pending microphone
+        // prompt. Neither needs an active keyboard binding in order to be stopped.
+        NotificationCenter.default.addObserver(forName: VoiceGate.didDisable, object: nil, queue: .main) {
+            [weak self] _ in
+            self?.abortHold()
+            self?.recorder.releaseNow()
         }
         setupMemoryPressureUnload()
     }
@@ -202,26 +209,27 @@ final class VoiceController {
         VoiceGate.set(true)            // СИНХРОННО: намерение записывать — toggle сразу видит активность
         starting = true
         abortStart = false
-        sessionForcePostProcess = forcePostProcess
+        sessionPostProcess = VoicePostProcessor.DictationRequest(explicit: forcePostProcess)
         let destination = Destination()
         waitingDestinations.add(destination)
         sessionTarget = destination
         sessionTargetBundleID = Engine.frontmostBundleID()
         sessionRecognition = VoiceRecognitionJob()
         lastVoiceUseAt = Date()        // маркер «пользователь диктует» для анти-карусели pressure-выгрузки
-        Task { @MainActor in
+        Task { @MainActor [self] in
             defer {
                 starting = false
                 if !recorder.isRecording { sessionTarget = nil }
             }
             // Доступ к микрофону — ПЕРВЫМ (даже без модели), чтобы новый юзер увидел системный промпт.
+            guard !abortStart, settings.voiceEnabled else { VoiceGate.set(false); return }
             guard await AudioRecorder.requestAccess() else {
-                kbLog("voice: нет доступа к микрофону"); Sounds.beep(); VoiceGate.set(false); sessionForcePostProcess = false; return
+                kbLog("voice: нет доступа к микрофону"); Sounds.beep(); VoiceGate.set(false); sessionPostProcess = nil; return
             }
-            if abortStart { kbLog("voice: старт прерван (отпустили до начала записи)"); VoiceGate.set(false); sessionForcePostProcess = false; setState(.idle); return }
+            if abortStart || !settings.voiceEnabled { kbLog("voice: старт прерван (отпустили до начала записи)"); VoiceGate.set(false); sessionPostProcess = nil; setState(.idle); return }
             guard let activeId = installedModelID(preferring: settings.voiceModel) else {
                 kbLog("voice: нет модели распознавания — предлагаем скачать")
-                VoiceGate.set(false); sessionForcePostProcess = false; onNeedModel?(); return
+                VoiceGate.set(false); sessionPostProcess = nil; onNeedModel?(); return
             }
             // Загрузка модели — строго на transcribeQueue, НЕ на @MainActor.
             // whisper_init_from_file_with_params() читает модель с диска (75–1500+ МБ) несколько секунд.
@@ -242,7 +250,7 @@ final class VoiceController {
             job.enqueue(on: transcribeQueue) { [weak self] in
                 if !job.isCancelled { self?.loadModelIfNeeded(activeId) }
             }
-            if abortStart { VoiceGate.set(false); sessionForcePostProcess = false; setState(.idle); return }
+            if abortStart { VoiceGate.set(false); sessionPostProcess = nil; setState(.idle); return }
             do {
                 self.recordingSessionToken &+= 1
                 let sessionToken = self.recordingSessionToken
@@ -252,7 +260,7 @@ final class VoiceController {
                                           modelId: activeId, showDraft: wantStreamingHUD)
                 // The stream and recorder must start at the same sample, including warm microphone starts.
                 try recorder.start()
-                if (settings.voicePostProcessEnabled || forcePostProcess) && settings.voicePostProcessProvider == .builtIn {
+                if sessionPostProcess?.provider == .builtIn, sessionPostProcess?.authorized == true {
                     PredictionRuntime.dictation.prepareForDictation()
                 }
                 if abortStart { abortHold(); return }
@@ -266,7 +274,7 @@ final class VoiceController {
                 self.pauseSession?.cancel()
                 self.pauseSession = nil
                 self.cancelNativeStreamOnQueue(owner: self.recordingSessionToken)
-                sessionForcePostProcess = false
+                sessionPostProcess = nil
                 VoiceGate.set(false); setState(.idle)
             }
         }
@@ -275,23 +283,34 @@ final class VoiceController {
     /// Отпустили хоткей — стоп, транскрипция, вставка.
     func end() { end(interruptedCapture: nil) }
 
+    func endFromIndicator(session: Int, click: TextReplacer.Target.IndicatorClick?) {
+        guard recorder.isRecording, recordingSessionToken == session else { return }
+        if let click, let current = sessionTarget {
+            for pending in waitingDestinations.allObjects where pending.indicatorClick == nil {
+                pending.indicatorClick = (click, current.target)
+            }
+        } else { sessionTarget = nil } // No matching tap event. Preserve the text without typing.
+        end()
+    }
+
     private func end(interruptedCapture: AudioRecorder.Recording?) {
         // Отпустили/нажали стоп ДО того как async-begin реально завёл запись — прерываем старт.
         if interruptedCapture == nil && starting && !recorder.isRecording {
-            abortStart = true; VoiceGate.set(false); sessionForcePostProcess = false; dropPendingHistoryOnly()
+            abortStart = true; VoiceGate.set(false); sessionPostProcess = nil; dropPendingHistoryOnly()
             kbLog("voice: end во время старта — прерываю запуск (запись ещё не пошла)")
             return
         }
-        guard interruptedCapture != nil || recorder.isRecording else { VoiceGate.set(false); sessionForcePostProcess = false; dropPendingHistoryOnly(); return }
+        guard interruptedCapture != nil || recorder.isRecording else { VoiceGate.set(false); sessionPostProcess = nil; dropPendingHistoryOnly(); return }
         let target = sessionTarget
         sessionTarget = nil
         let autoEnter = interruptedCapture == nil && (settings.voiceAutoEnter || sendGestureRequested())
         let returnMods = CGEventFlags(rawValue: settings.voiceAutoEnterMods)
         let job = sessionRecognition
         let sessionID = recordingSessionToken
-        let wantPostProcess = settings.voicePostProcessEnabled || sessionForcePostProcess
+        let postProcess = sessionPostProcess
+        let wantPostProcess = postProcess?.authorized == true
         let wantProofreading = settings.sageEnabled && settings.voiceSageProofreading && SageRuntime.shared.state == .ready
-        sessionForcePostProcess = false
+        sessionPostProcess = nil
         let targetBundleID = sessionTargetBundleID
         recordingSessionToken &+= 1
         let usedNativeStream = liveLock.withLock { nativeStreamSessionId == sessionID }
@@ -362,7 +381,7 @@ final class VoiceController {
             globalNoFinalPeriod: settings.voiceNoFinalPeriod,
             globalNoCapital: settings.voiceNoCapital,
             globalNoEmDash: settings.voiceNoEmDash,
-            globalPrompt: settings.voicePostProcessPrompt
+            globalPrompt: postProcess?.prompt ?? settings.voicePostProcessPrompt
         )
         if contextDecision.isProfileApplied {
             kbLog("voice: профиль=\(contextDecision.category.rawValue) (\(contextDecision.appName.isEmpty ? contextDecision.bundleID : contextDecision.appName))")
@@ -424,9 +443,9 @@ final class VoiceController {
             var finalText = VoiceDictionary.shared.apply(corrected)
             var showFallbackToast = false
 
-            if wantPostProcess && !finalText.isEmpty {
+            if wantPostProcess, let postProcess, !finalText.isEmpty {
                 let shouldRunLLM = await MainActor.run {
-                    self.liveTranscriptions.contains(gen) && !self.historyOnlyGens.contains(gen)
+                    self.liveTranscriptions.contains(gen) && !self.historyOnlyGens.contains(gen) && postProcess.authorized
                 }
                 if shouldRunLLM {
                     await MainActor.run {
@@ -435,11 +454,11 @@ final class VoiceController {
                     switch await VoicePostProcessor.shared.process(
                         finalText,
                         prompt: contextDecision.postProcessPromptOverride,
-                        languageHint: lang, generationID: gen
+                        languageHint: lang, generationID: gen, dictation: postProcess
                     ) {
                     case .success(let enhanced):
                         finalText = enhanced
-                        kbLog("voice: ai-post (\(self.settings.voicePostProcessProvider)) → \(enhanced.count) симв.")
+                        kbLog("voice: ai-post (\(postProcess.provider)) → \(enhanced.count) симв.")
                     case .failure(let err):
                         if case .cancelled = err { break }
                         if case .emptyInput = err { break }
@@ -473,7 +492,6 @@ final class VoiceController {
                         if triggerFallbackToast && !historyOnly {
                             VoiceIndicator.shared.showToast(L10n.t("voice.postprocess.fallbackToast"))
                         }
-                        self.scheduleModelRelease()
                         advance()
                     }
                 }
@@ -499,6 +517,9 @@ final class VoiceController {
                     let text = job.run(prepare: bridge.clearAbort, interrupt: bridge.requestAbort) {
                         bridge.transcribe(samples: samples, language: language, allowEmptyPhrase: allowEmptyPhrase)
                     }
+                    // A CPU retry may have released the GPU session and then failed to
+                    // initialize its replacement. Invalidate both the cache and its HUD hint.
+                    if !bridge.isReady { self.unloadEngineOnQueue() }
                     continuation.resume(returning: text)
                 }
             }
@@ -539,7 +560,6 @@ final class VoiceController {
         deliveryOrder.discard(gen)
         historyOnlyGens.remove(gen)
         refreshIndicator()
-        scheduleModelRelease()
         return true
     }
 
@@ -619,7 +639,7 @@ final class VoiceController {
         pauseSession?.cancel()
         pauseSession = nil
         cancelNativeStreamOnQueue(owner: owner)
-        sessionForcePostProcess = false
+        sessionPostProcess = nil
         _ = recorder.stop()
         VoiceGate.set(false)
         refreshIndicator()
@@ -632,7 +652,7 @@ final class VoiceController {
         if starting && !recorder.isRecording {
             abortStart = true
             VoiceGate.set(false)
-            sessionForcePostProcess = false
+            sessionPostProcess = nil
             return
         }
         guard recorder.isRecording else { VoiceGate.set(false); return }
@@ -645,7 +665,7 @@ final class VoiceController {
         pauseSession?.cancel()
         pauseSession = nil
         cancelNativeStreamOnQueue(owner: owner)
-        sessionForcePostProcess = false
+        sessionPostProcess = nil
         if recorder.isRecording {
             _ = recorder.stop()
         }
@@ -707,13 +727,14 @@ final class VoiceController {
             if preloadWhenIdle {
                 DispatchQueue.main.async { [weak self] in self?.resumeDeferredPreload() }
             }
-            // Выгрузка после диктовки ловится ЗДЕСЬ, а не только в конце доставки текста (ревью
-            // 24.09): у записи много выходов без расшифровки — слишком короткое нажатие, тишина,
-            // Escape, смерть устройства, прерванный старт, брошенная сторожем расшифровка. Модель
-            // к тому моменту уже грузилась с нажатия, и без этой строки оставалась бы в памяти.
-            // На следующий такт: флаги активности снимаются рядом с этим вызовом, пусть осядут.
-            if settings.voiceUnloadAfterDictation {
-                DispatchQueue.main.async { [weak self] in self?.releaseModelsNow() }
+            // Even cancelled, silent and very short recordings may have queued a cold
+            // load. Rearm after it finishes and cancels the old timer, without blocking UI.
+            transcribeQueue.async { [weak self] in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.hasPendingDictationWork,
+                          !AudioImporter.shared.isRunning, !CallRecorder.shared.isBusy else { return }
+                    self.scheduleModelRelease()
+                }
             }
         }
     }
@@ -859,10 +880,23 @@ final class VoiceController {
         }
         guard let destination else { complete(false); return }
         let receipts = destination.receipts
+        let click = destination.indicatorClick
         receiptQueue.async {
-            let target = destination.target.rebased(through: receipts)
+            let target: TextReplacer.Target
+            if let click {
+                guard let original = destination.target.revalidated(after: click.event, through: receipts,
+                                                                    matching: click.recording) else {
+                    DispatchQueue.main.async { complete(false) }
+                    return
+                }
+                target = original
+            } else {
+                target = destination.target.rebased(through: receipts)
+            }
             TextReplacer.insert(out, target: target, thenReturn: autoEnter, returnMods: returnMods) { inserted in
-                guard inserted, !autoEnter, !self.waitingDestinations.allObjects.isEmpty else {
+                // Auto-Enter already requires an acknowledgement inside TextReplacer.
+                // Plain insertion also needs one, even if no other phrase is waiting.
+                guard inserted, !autoEnter else {
                     complete(inserted)
                     return
                 }
@@ -878,7 +912,7 @@ final class VoiceController {
                         if let confirmed {
                             for other in self.waitingDestinations.allObjects { other.receipts.append(confirmed) }
                         }
-                        complete(true)
+                        complete(confirmed != nil)
                     }
                 }
             }

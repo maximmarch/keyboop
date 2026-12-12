@@ -300,61 +300,61 @@ final class SnippetStore {
 
     // MARK: - Rich V2 CRUD
 
+    /// Inline editing updates existing records by identity. A blank or conflicting
+    /// trigger is an unfinished draft. Only remove(id:) deletes a saved snippet.
     func syncInlineRows(_ rows: [(id: UUID?, trigger: String, body: String)]) -> [UUID?] {
         guard !archiveUnavailable else { return rows.map(\.id) }
         lock.lock()
-        let existingByID = Dictionary(uniqueKeysWithValues: orderedSnippets.map { ($0.id, $0) })
+        var index = Dictionary(uniqueKeysWithValues: orderedSnippets.indices.map { (orderedSnippets[$0].id, $0) })
+        var active = byCanonical.mapValues(\.id)
+        var assigned = rows.map(\.id)
         let now = Date()
-        var next: [SnippetV2] = []
-        var assignedIDs: [UUID?] = []
-        var seenCanon = Set<String>()
-
-        for row in rows {
-            let trig = row.trigger.trimmingCharacters(in: .whitespaces)
-            guard !trig.isEmpty else {
-                assignedIDs.append(nil)
-                continue
-            }
-            let c = Self.canonical(trig)
-            let isFirst = seenCanon.insert(c).inserted
-
-            if let id = row.id, var existing = existingByID[id] {
-                existing.trigger = trig
-                if existing.kind == .plain {
-                    existing.body = row.body
+        var changed = false
+        for (i, row) in rows.enumerated() {
+            let trigger = row.trigger.trimmingCharacters(in: .whitespaces)
+            guard !trigger.isEmpty, trigger.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { continue }
+            let canonical = Self.canonical(trigger)
+            if let id = row.id {
+                // A stale editor cannot recreate a deleted template as a public plain row.
+                guard let position = index[id] else { continue }
+                var item = orderedSnippets[position]
+                if item.enabled, let owner = active[canonical], owner != id { continue }
+                let body = item.kind == .plain && !item.isPrivate ? row.body : item.body
+                guard item.trigger != trigger || item.body != body else { continue }
+                if item.enabled {
+                    active.removeValue(forKey: Self.canonical(item.trigger))
+                    active[canonical] = id
                 }
-                existing.sortOrder = next.count
-                existing.enabled = isFirst ? existing.enabled : false
-                existing.updatedAt = now
-                next.append(existing)
-                assignedIDs.append(existing.id)
+                item.trigger = trigger
+                item.body = body
+                item.updatedAt = now
+                orderedSnippets[position] = item
             } else {
-                let item = SnippetV2(
-                    id: row.id ?? UUID(),
-                    trigger: trig,
-                    kind: .plain,
-                    body: row.body,
-                    fields: [],
-                    sortOrder: next.count,
-                    enabled: isFirst,
-                    allowClipboard: false,
-                    isPrivate: false,
-                    createdAt: now,
-                    updatedAt: now,
-                    schemaVersion: SnippetV2.currentSchemaVersion
-                )
-                next.append(item)
-                assignedIDs.append(item.id)
+                guard active[canonical] == nil else { continue }
+                let item = SnippetV2(trigger: trigger, body: row.body, sortOrder: orderedSnippets.count,
+                                     createdAt: now, updatedAt: now)
+                active[canonical] = item.id
+                index[item.id] = orderedSnippets.count
+                orderedSnippets.append(item)
+                assigned[i] = item.id
             }
+            changed = true
         }
-
-        orderedSnippets = normalizeOrder(next)
-        rebuildIndex()
-        persistV2Locked()
+        // A draft above a newer row can become valid later. Preserve the
+        // editor's order only when it accounts for every current ID once.
+        let positions = assigned.compactMap { $0.flatMap { index[$0] } }
+        if positions.count == orderedSnippets.count, !positions.elementsEqual(orderedSnippets.indices),
+           Set(positions).count == positions.count {
+            orderedSnippets = normalizeOrder(positions.map { orderedSnippets[$0] })
+            changed = true
+        }
+        if changed {
+            rebuildIndex()
+            persistV2Locked()
+        }
         lock.unlock()
-
-        NotificationCenter.default.post(name: .keyboopSnippetsChanged, object: self)
-        return assignedIDs
+        if changed { NotificationCenter.default.post(name: .keyboopSnippetsChanged, object: self) }
+        return assigned
     }
 
     func allSnippets() -> [SnippetV2] {

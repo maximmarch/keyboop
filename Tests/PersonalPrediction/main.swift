@@ -27,9 +27,29 @@ precondition(second.completion(for: "мак", after: ["завтра", "приш�
 precondition(second.completion(for: "макет", after: [], at: now) == nil)
 precondition(first.nextWord(after: ["завтра", "пришлю"], at: now.addingTimeInterval(90 * 86_400)) == nil)
 
+let checked = PersonalPredictionObservation.manual("пришлю", in: "Завтра пришлю ",
+                                                   startsAtFieldStart: true, confirmedContext: ["завтра"], at: now)!
+let chain = PersonalPredictionTail(editor: 1, end: "Завтра пришлю ".utf16.count, observation: checked)
+let words = chain.context(editor: 1, start: "Завтра пришлю ".utf16.count)
+precondition(words == ["завтра", "пришлю"] && chain.context(editor: 2, start: chain.end).isEmpty)
+precondition(chain.context(editor: 1, start: chain.end + 1).isEmpty)
 let boundary = PersonalPredictionObservation.manual("макет", in: "Завтра пришлю макет\u{00A0}",
-                                                    startsAtFieldStart: true, at: now)
+                                                    startsAtFieldStart: true, confirmedContext: words, at: now)
 precondition(boundary?.word == "макет" && boundary?.context == ["завтра", "пришлю"] && boundary?.language == .russian)
+precondition(PersonalPredictionObservation.manual("макет", in: "секрет пришлю макет ",
+             startsAtFieldStart: true, confirmedContext: words)?.context == ["пришлю"])
+precondition(PersonalPredictionObservation.manual("макет", in: "Завтра пришлю макет ",
+             startsAtFieldStart: true)?.context == [])
+let preposition = PersonalPredictionObservation.manual("в", in: "завтра в ", startsAtFieldStart: true,
+                                                       confirmedContext: ["завтра"])
+precondition(preposition?.context == ["завтра"], "a typed preposition can provide context")
+var shortWords = PersonalPredictionHistory()
+let shortEncoder = JSONEncoder()
+shortEncoder.outputFormatting = .sortedKeys
+let emptyHistory = try shortEncoder.encode(shortWords)
+shortWords.record(preposition!)
+let noStandaloneWord = try shortEncoder.encode(shortWords)
+precondition(noStandaloneWord == emptyHistory, "a preposition is not a standalone suggestion")
 precondition(PersonalPredictionObservation.manual("макет", in: "пришлю макет дизай",
                                                    startsAtFieldStart: true, followedBy: "дизай", at: now)?.word == "макет")
 precondition(PersonalPredictionObservation.manual("макет", in: "пришлю макетдизай",
@@ -134,3 +154,37 @@ atExit.setEnabled(true)
 queue.sync {}
 precondition(atExit.snapshot()?.nextWord(after: ["сегодня", "пришлю"], at: now) == "смету")
 print("PASS uninterrupted typing checkpoint and immediate clean-exit reload")
+
+// A peer import computes its snapshot on a worker. An edit, reset or withdrawal
+// between preparation and commit must invalidate the candidate.
+let merger = DispatchQueue(label: "fixture.merge", qos: .utility)
+func prepare() -> PersonalPredictionStore.PeerUpdate {
+    let reply = DispatchSemaphore(value: 0)
+    let result = MergeResult()
+    merger.async {
+        result.update = atExit.preparePeerHistory(second)
+        reply.signal()
+    }
+    precondition(reply.wait(timeout: .now() + 3) == .success)
+    return result.update!
+}
+final class MergeResult { var update: PersonalPredictionStore.PeerUpdate? }
+let stale = prepare()
+for _ in 0..<3 { atExit.record(heard("сегодня", after: ["приходи"]), session: atExit.session!) }
+precondition(!atExit.installPeerHistory(stale))
+let fresh = prepare()
+precondition(atExit.installPeerHistory(fresh))
+precondition(atExit.snapshot()?.nextWord(after: ["приходи"], at: now) == "сегодня")
+precondition(atExit.snapshot()?.nextWord(after: ["завтра", "пришлю"], at: now) == "макет")
+let withdrawn = prepare()
+atExit.clearPeerHistory()
+precondition(!atExit.installPeerHistory(withdrawn))
+let beforeReset = prepare()
+atExit.reset()
+queue.sync {}
+precondition(!atExit.installPeerHistory(beforeReset))
+precondition(atExit.snapshot()?.nextWord(after: ["приходи"], at: now) == nil)
+let disabled = prepare()
+atExit.setEnabled(false)
+precondition(!atExit.installPeerHistory(disabled) && atExit.snapshot() == nil)
+print("PASS peer merge rejects intervening edits, opt-out, reset and disable")

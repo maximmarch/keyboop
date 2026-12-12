@@ -1483,7 +1483,7 @@ final class DetailVC: NSViewController {
     }
 
     @objc private func importedPredictionSettings() {
-        if !showingRoot, currentSection == .predictiveInput, viewIfLoaded?.window != nil { reshow() }
+        if !showingRoot, currentSection == .predictiveInput, isViewLoaded, view.window != nil { reshow() }
     }
 
     func reshow() { showingRoot ? showRoot() : show(currentSection) }

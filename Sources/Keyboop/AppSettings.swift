@@ -303,8 +303,21 @@ final class AppSettings {
 
     // MARK: - Голосовой ввод (диктовка, локально, whisper.cpp)
 
-    /// Голосовой ввод включён.
-    var voiceEnabled: Bool { get { d.object(forKey: "voiceEnabled") == nil ? true : d.bool(forKey: "voiceEnabled") } set { d.set(newValue, forKey: "voiceEnabled") } }
+    // Re-enabling voice or restoring the same server must not resurrect a pending
+    // request. Never hold the lock across UserDefaults notifications.
+    private let voicePolicyLock = NSLock()
+    private var processingRevision: UInt64 = 0
+    var voiceProcessingRevision: UInt64 { voicePolicyLock.withLock { processingRevision } }
+    private func revokeVoiceProcessing() { voicePolicyLock.withLock { processingRevision &+= 1 } }
+
+    var voiceEnabled: Bool {
+        get { d.object(forKey: "voiceEnabled") == nil ? true : d.bool(forKey: "voiceEnabled") }
+        set {
+            if !newValue { revokeVoiceProcessing() }
+            d.set(newValue, forKey: "voiceEnabled")
+            if !newValue { VoiceGate.disable() }
+        }
+    }
     /// Хоткей диктовки. По умолчанию — ПРАВЫЙ ⌥ (modkey, keyCode 61): зажал правый Option
     /// и говоришь, отпустил — стоп. Выбран как дефолт 2026-06-14: новый тестер не нашёл
     /// клавишу «`» в ⌥` (на разных раскладках она «уезжает»), а правый Option есть всегда
@@ -631,22 +644,32 @@ final class AppSettings {
     /// On-device / локальная LLM-постобработка каждой диктовки. По умолчанию ВЫКЛ (можно вызывать и отдельным хоткеем).
     var voicePostProcessEnabled: Bool {
         get { d.bool(forKey: "voicePostProcessEnabled") }
-        set { d.set(newValue, forKey: "voicePostProcessEnabled") }
+        set {
+            if !newValue && voicePostProcessEnabled { revokeVoiceProcessing() }
+            d.set(newValue, forKey: "voicePostProcessEnabled")
+        }
     }
     var voicePostProcessProvider: VoicePostProcessProvider {
         get { VoicePostProcessProvider(rawValue: d.string(forKey: "voicePostProcessProvider") ?? "") ?? .apple }
-        set { d.set(newValue.rawValue, forKey: "voicePostProcessProvider") }
+        set {
+            if newValue != voicePostProcessProvider { revokeVoiceProcessing() }
+            d.set(newValue.rawValue, forKey: "voicePostProcessProvider")
+        }
     }
     var voicePostProcessBaseURL: String {
         get { d.string(forKey: "voicePostProcessBaseURL") ?? VoicePostProcessor.defaultBaseURL }
         set {
             _ = PostProcessCredential.shared // Bind the pre-upgrade key before changing its original server.
+            if newValue != voicePostProcessBaseURL { revokeVoiceProcessing() }
             d.set(newValue, forKey: "voicePostProcessBaseURL")
         }
     }
     var voicePostProcessModel: String {
         get { d.string(forKey: "voicePostProcessModel") ?? VoicePostProcessor.defaultLocalModel }
-        set { d.set(newValue, forKey: "voicePostProcessModel") }
+        set {
+            if newValue != voicePostProcessModel { revokeVoiceProcessing() }
+            d.set(newValue, forKey: "voicePostProcessModel")
+        }
     }
     var voicePostProcessAPIKey: String {
         PostProcessCredential.shared.value(for: voicePostProcessBaseURL)

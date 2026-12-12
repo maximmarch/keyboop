@@ -204,7 +204,7 @@ enum SageCorrectionText {
     // An unfamiliar unit is treated conservatively as the word that follows the number.
     private static let quantityPattern = try! NSRegularExpression(
         pattern: #"""
-        (?:(?:от|до|более|менее|около|свыше|минус|плюс)\b\h+)?
+        (?:\b(от|до|более|менее|около|свыше|минус|плюс)\b\h+)?
         (?:[+\-−–—≈<>≤≥~\p{Sc}]\h*)* \d+(?:[.,]\d+)*
         (?:\h*(?:тыс|тысяч[аи]?|млн|миллион(?:а|ов)?|млрд|миллиард(?:а|ов)?|трлн)\.?\h+)?
         (?:\h*(?:[%‰‱\p{Sc}]|°\h*\p{L}*|[\p{L}\p{No}]+(?:[/·][\p{L}\p{No}]+)*))?
@@ -222,49 +222,89 @@ enum SageCorrectionText {
         first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth
         fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth twentieth thirtieth fortieth
         fiftieth sixtieth seventieth eightieth ninetieth hundredth thousandth millionth billionth
-        half halves quarter quarters dozen double triple
+        half halves quarter quarters dozen double triple once twice thrice
         ноль нуль ноля нуля нулю нулём нолём нуле один одна одно одни одну одного одной одному одним
         одних одними два две двух двум двумя три трёх трём тремя четыре четырёх четырём четырьмя
         пять шесть семь восемь девять десять сорок сорока сто ста двести двухсот двумстам двумястами
         двухстах триста трёхсот трёмстам тремястами трёхстах четыреста четырёхсот четырёмстам четырьмястами
         четырёхстах пол полтора полторы полутора оба обе обоих обеих обоим обеим обоими обеими
-        """.folding(options: .diacriticInsensitive, locale: Locale(identifier: "ru"))
+        половина половины половину половине половиной четверть четверти четвертью
+        полчаса полдня полсуток полмесяца полгода полвека
+        единожды дважды трижды четырежды вдвое втрое вчетверо
+        """.replacingOccurrences(of: "ё", with: "е")
         .split(whereSeparator: \.isWhitespace).map(String.init))
 
     private static let inflectedNumber = try! NSRegularExpression(
         pattern: #"^(?:(?:пят|шест|сем|восем|восьм|девят|десят)(?:и|ью|ю)|(?:одиннадцат|двенадцат|тринадцат|четырнадцат|пятнадцат|шестнадцат|семнадцат|восемнадцат|девятнадцат|двадцат|тридцат)(?:ь|и|ью)|(?:пять|пяти|пятью|шесть|шести|шестью|семь|семи|семью|восемь|восьми|восемью|восьмью|девять|девяти|девятью)(?:десят|десяти|десятью|сот|стам|стами|стах)|девяност[оа]|(?:перв|втор|трет|четверт|пят|шест|седьм|восьм|девят|десят|одиннадцат|двенадцат|тринадцат|четырнадцат|пятнадцат|шестнадцат|семнадцат|восемнадцат|девятнадцат|двадцат|тридцат|сороков|сот)(?:ый|ой|ий|ья|ье|ая|ое|ую|ого|его|ому|ему|ым|им|ом|ем|ые|ие|ых|их|ыми|ими|ьего|ьему|ьей|ьем|ьим|ьих|ьими)|тысяч(?:а|и|у|е|ей|ью|ам|ами|ах)?|(?:миллион|миллиард|триллион)(?:а|у|ом|е|ы|ов|ам|ами|ах)?)$"#)
 
-    private static func spelledQuantities(_ words: [String]) -> [[String]] {
+    // Shared with the pre-proofreading cleanup. Keep й distinct from и in ordinal endings.
+    static func isNumberWord(_ normalized: String) -> Bool {
+        numberWords.contains(normalized) ||
+            inflectedNumber.firstMatch(in: normalized, range: NSRange(normalized.startIndex..., in: normalized)) != nil
+    }
+
+    private static let quantityModifiers: Set<String> = [
+        "от", "до", "более", "менее", "около", "свыше", "больше", "меньше", "минус", "плюс",
+        "from", "to", "over", "under", "more", "less", "minus", "plus", "negative"
+    ]
+
+    private static func quantityContexts(_ words: [String], matches: [NSTextCheckingResult],
+                                         in source: NSString) -> [[String]] {
         words.indices.compactMap { index in
-            let word = words[index].folding(options: .diacriticInsensitive, locale: Locale(identifier: "ru"))
-            guard numberWords.contains(word) ||
-                    inflectedNumber.firstMatch(in: word, range: NSRange(word.startIndex..., in: word)) != nil
-            else { return nil }
-            let sign = index > 0 && ["минус", "плюс", "minus", "plus", "negative"].contains(words[index - 1])
-                ? words[index - 1] : ""
-            return [sign, word, index + 1 < words.count ? words[index + 1] : ""]
+            let word = words[index].replacingOccurrences(of: "ё", with: "е")
+            let digits = word.first?.isNumber == true
+            guard digits || isNumberWord(word) else { return nil }
+            // Apply the same bounds to "до минус 5", "не более чем за пять" and
+            // "less than five". A connector belongs here only after a modifier.
+            var bound = index
+            while bound > 0 {
+                if quantityModifiers.contains(words[bound - 1]) {
+                    bound -= 1
+                } else if bound >= 2, ["чем", "than"].contains(words[bound - 1]),
+                          quantityModifiers.contains(words[bound - 2]) {
+                    bound -= 2
+                } else if bound >= 3, ["за", "на"].contains(words[bound - 1]), words[bound - 2] == "чем",
+                          quantityModifiers.contains(words[bound - 3]) {
+                    bound -= 3
+                } else { break }
+            }
+            let modifiers = words[bound..<index].joined(separator: " ")
+            // The numeric pattern already preserves signs, decimals and case-sensitive units.
+            if digits { return [modifiers] }
+            // Word tokenization drops symbols. Read the sign immediately before the number,
+            // allowing whitespace and preserving the hyphenation freedom of "twenty-one".
+            let start = index > 0 ? NSMaxRange(matches[index - 1].range) : 0
+            let gap = source.substring(with: NSRange(location: start, length: matches[index].range.location - start))
+            let hyphenated = gap == "-" && index > 0 && isNumberWord(words[index - 1])
+            let sign = hyphenated ? "" : String(gap.reversed().drop(while: \.isWhitespace)
+                .prefix(while: { "+-−–—<>≤≥≈~".contains($0) }).reversed())
+            return [modifiers, sign, word, index + 1 < words.count ? words[index + 1] : ""]
         }
     }
 
     private static func preservesMeaningMarkers(_ original: String, _ corrected: String) -> Bool {
-        func markers(_ text: String) -> (quantities: [String], spelled: [[String]], negationPositions: [Int: String]) {
+        func markers(_ text: String) -> (quantities: [String], contexts: [[String]], negationPositions: [Int: String]) {
             let source = text as NSString
             let range = NSRange(location: 0, length: source.length)
-            let quantities = quantityPattern.matches(in: text, range: range).map {
-                source.substring(with: $0.range).filter { !$0.isWhitespace }
+            let quantities = quantityPattern.matches(in: text, range: range).map { match in
+                // Sentence capitalization can change; the case of an SI unit cannot (МВт vs мВт).
+                let raw = source.substring(with: match.range).filter { !$0.isWhitespace }
+                let prefixLength = match.range(at: 1).length
+                return raw.prefix(prefixLength).lowercased() + raw.dropFirst(prefixLength)
             }
             var positions: [Int: String] = [:]
-            let words = wordPattern.matches(in: text, range: range).map {
+            let matches = wordPattern.matches(in: text, range: range)
+            let words = matches.map {
                 source.substring(with: $0.range).lowercased().replacingOccurrences(of: "’", with: "'")
             }
             for (index, word) in words.enumerated() {
                 if negations.contains(word) || word.hasSuffix("n't") { positions[index] = word }
                 else if word.hasPrefix("не") || word.hasPrefix("ни") { positions[index] = String(word.prefix(2)) }
             }
-            return (quantities, spelledQuantities(words), positions)
+            return (quantities, quantityContexts(words, matches: matches, in: source), positions)
         }
         let before = markers(original), after = markers(corrected)
-        return before.quantities == after.quantities && before.spelled == after.spelled && before.negationPositions == after.negationPositions
+        return before.quantities == after.quantities && before.contexts == after.contexts && before.negationPositions == after.negationPositions
     }
 
     // Preserve names such as Keyboop and PR, and avoid changing numeric values.

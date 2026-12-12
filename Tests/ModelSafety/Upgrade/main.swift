@@ -1,9 +1,32 @@
 import Foundation
+import CryptoKit
 
 enum VoiceController {
     static let modelsDir = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
 }
 func kbLog(_ message: String) {}
+
+// Deliver a local file to the real size + digest checks. No URLSession reaches the network.
+protocol URLSessionDownloadDelegate {}
+class URLSessionTask: NSObject {
+    var response: URLResponse? { nil }
+    func resume() {}
+    func cancel() {}
+}
+final class URLSessionDownloadTask: URLSessionTask {}
+final class URLSession {
+    static var pending: (URLSession, URLSessionDownloadTask)?
+    init(configuration: URLSessionConfiguration, delegate: URLSessionDownloadDelegate? = nil,
+         delegateQueue: OperationQueue? = nil) {}
+    func dataTask(with url: URL, completion: @escaping (Data?, URLResponse?, Error?) -> Void) -> URLSessionTask {
+        fatalError("Unexpected catalog request")
+    }
+    func downloadTask(with url: URL) -> URLSessionDownloadTask {
+        let task = URLSessionDownloadTask()
+        Self.pending = (self, task)
+        return task
+    }
+}
 
 // Control only the asynchronous producer of model files. The downloader owns
 // staging, receipt validation, promotion, cleanup, callbacks and cancellation.
@@ -239,3 +262,120 @@ if ModelDownloader.PreparedStream.onnx.supported {
     precondition(ModelDownloader.runtimeModel(for: "gigaam-v4", in: models)?.id == other.id)
 }
 print("Model upgrade, retry, cancellation, installed size and family deletion checks passed.")
+
+// A remote listing may keep the public ID but rename a single-file GGUF between revisions.
+let asrID = "test-asr"
+func offer(_ name: String, bytes: Data) throws -> URL {
+    let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    let file: [String: Any] = ["filename": name, "size": bytes.count, "sha256": hash]
+    let model: [String: Any] = [
+        "id": asrID, "name": "Test", "role": "asr", "family": "whisper", "repository": "fixture/local",
+        "revision": hash, "quant": "Q8_0", "languages": ["ru"], "files": ["Q8_0": file],
+        "capabilities": ["streaming": false, "translate": false, "languageDetection": false, "timestamps": false]
+    ]
+    try ModelDownloader.publishCatalog(JSONSerialization.data(withJSONObject: ["schema": 2, "models": [model]]))
+    return models.appendingPathComponent(name)
+}
+func download(_ bytes: Data, beforeInstall: () throws -> Void = {}) throws -> Bool {
+    var outcome: Bool?
+    downloader.download(asrID, progress: { _ in }, done: { outcome = $0 })
+    try beforeInstall()
+    while let (session, task) = URLSession.pending {
+        URLSession.pending = nil
+        let file = models.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        try bytes.write(to: file)
+        downloader.urlSession(session, downloadTask: task, didFinishDownloadingTo: file)
+    }
+    wait { outcome != nil }
+    return outcome == true
+}
+let firstBytes = Data(repeating: 1, count: 128)
+let nextBytes = Data(repeating: 2, count: 128)
+let firstFile = try offer("voice-1.gguf", bytes: firstBytes)
+precondition(try! download(firstBytes))
+let nextFile = try offer("voice-2.gguf", bytes: nextBytes)
+precondition(try! !download(firstBytes), "An incorrect digest must fail")
+precondition(try! !download(nextBytes) {
+    try fm.createDirectory(at: nextFile, withIntermediateDirectories: false)
+})
+precondition((try? Data(contentsOf: firstFile)) == firstBytes)
+precondition(ModelDownloader.runtimeModel(for: asrID)?.filename == firstFile.lastPathComponent)
+try fm.removeItem(at: nextFile)
+let inventory = models.appendingPathComponent(".asr-inventory")
+let savedInventory = models.appendingPathComponent("previous-inventory")
+precondition(try! !download(nextBytes) {
+    try fm.moveItem(at: inventory, to: savedInventory)
+    try Data([0]).write(to: inventory)
+})
+try fm.removeItem(at: inventory)
+try fm.moveItem(at: savedInventory, to: inventory)
+ModelDownloader.invalidateCatalogCache()
+precondition(!fm.fileExists(atPath: nextFile.path), "A failed receipt write promoted a new path")
+precondition(ModelDownloader.runtimeModel(for: asrID)?.filename == firstFile.lastPathComponent)
+let unrelated = Data("user file".utf8)
+try unrelated.write(to: nextFile)
+precondition(try! !download(nextBytes), "A rename must not overwrite a file without a receipt")
+precondition((try? Data(contentsOf: nextFile)) == unrelated && (try? Data(contentsOf: firstFile)) == firstBytes)
+try fm.removeItem(at: nextFile)
+precondition(try! download(nextBytes))
+precondition((try? Data(contentsOf: nextFile)) == nextBytes)
+precondition(ModelDownloader.runtimeModel(for: asrID)?.filename == nextFile.lastPathComponent)
+precondition(!fm.fileExists(atPath: firstFile.path), "The superseded GGUF still occupies disk space")
+
+// A stale receipt and matching size do not give ownership of a user replacement.
+let userBytes = Data(repeating: 9, count: 128)
+let thirdFile = try offer("voice-3.gguf", bytes: firstBytes)
+try userBytes.write(to: nextFile)
+precondition(try! download(firstBytes))
+precondition((try? Data(contentsOf: nextFile)) == userBytes)
+precondition((try? Data(contentsOf: thirdFile)) == firstBytes)
+// Same-path upgrades must also keep the previous working weights if publication fails.
+_ = try offer(thirdFile.lastPathComponent, bytes: nextBytes)
+precondition(try! !download(nextBytes) {
+    try fm.moveItem(at: inventory, to: savedInventory)
+    try Data([0]).write(to: inventory)
+})
+try fm.removeItem(at: inventory)
+try fm.moveItem(at: savedInventory, to: inventory)
+ModelDownloader.invalidateCatalogCache()
+precondition((try? Data(contentsOf: thirdFile)) == firstBytes, "Receipt failure displaced working weights")
+precondition(try! download(nextBytes))
+precondition((try? Data(contentsOf: thirdFile)) == nextBytes)
+var deletedASR: Bool?
+downloader.delete(asrID) { deletedASR = $0 }
+wait { deletedASR != nil }
+precondition(deletedASR == true && !fm.fileExists(atPath: thirdFile.path))
+precondition((try? Data(contentsOf: nextFile)) == userBytes, "A retired receipt must not authorize future deletion")
+
+// An install must not swap away a user replacement under an otherwise valid receipt.
+let original = try offer("asr-owned.gguf", bytes: firstBytes)
+precondition(try! download(firstBytes))
+try userBytes.write(to: original, options: .atomic)
+_ = try offer(original.lastPathComponent, bytes: nextBytes)
+let replacedUserFile = try download(nextBytes)
+let preservedUserFile = (try? Data(contentsOf: original)) == userBytes
+
+// Restore the fixture's working weights and rename them in the next catalog.
+// Even if the receipt directory disappears mid-download the new name must stay reserved.
+try firstBytes.write(to: original, options: .atomic)
+let occupied = try offer("asr-occupied.gguf", bytes: nextBytes)
+try userBytes.write(to: occupied, options: .atomic)
+ModelDownloader.invalidateCatalogCache()
+let priorSelection = ModelDownloader.runtimeModel(for: asrID)?.filename
+let installedWithoutReceipts = try download(nextBytes) {
+    try fm.moveItem(at: inventory, to: savedInventory)
+}
+let preservedOccupiedFile = (try? Data(contentsOf: occupied)) == userBytes
+guard !replacedUserFile && preservedUserFile, !installedWithoutReceipts && preservedOccupiedFile,
+      priorSelection == original.lastPathComponent else {
+    print("Same name, stale receipt: installed=\(replacedUserFile), preserved=\(preservedUserFile)")
+    print("New name, missing inventory: installed=\(installedWithoutReceipts), preserved=\(preservedOccupiedFile)")
+    print("Selected with both names present: \(priorSelection ?? "none")")
+    exit(1)
+}
+try fm.moveItem(at: savedInventory, to: inventory)
+ModelDownloader.invalidateCatalogCache()
+precondition((try? Data(contentsOf: original)) == firstBytes)
+precondition(ModelDownloader.runtimeModel(for: asrID)?.filename == original.lastPathComponent,
+             "A same-sized occupant must not displace the previous installed model")
+print("Single-file ASR updates verify the replacement before reclaiming only owned versions")

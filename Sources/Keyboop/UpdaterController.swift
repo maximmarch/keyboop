@@ -32,9 +32,22 @@ final class UpdaterController: NSObject, SPUUpdaterDelegate {
 
     static var hasFeed: Bool {
         guard let feed = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String,
-              let url = URL(string: feed), url.scheme == "https", url.host != nil,
+              !feed.contains(where: \.isWhitespace), feed.rangeOfCharacter(from: .controlCharacters) == nil,
+              let url = URLComponents(string: feed), url.scheme?.lowercased() == "https",
+              url.host?.isEmpty == false, url.user == nil, url.password == nil, url.fragment == nil,
+              url.url != nil,
               let key = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String
         else { return false }
+        // Use the original authority. URLComponents can normalize an empty
+        // port away or return nil for an overflowing one. See configure-updates.py.
+        let authority = feed.dropFirst("https://".count).prefix { $0 != "/" && $0 != "?" }
+        guard authority.range(of: #"^(?:\[[a-fA-F0-9:.]+\]|[^\[\]:@%\\]+)(?::[0-9]+)?$"#,
+                              options: .regularExpression) != nil,
+              url.rangeOfPort == nil || (1...65535).contains(url.port ?? 0) else { return false }
+        if authority.first == "[", let end = authority.firstIndex(of: "]") {
+            var address = in6_addr()
+            guard inet_pton(AF_INET6, String(authority[..<end].dropFirst()), &address) == 1 else { return false }
+        }
         return Data(base64Encoded: key)?.count == 32
     }
 
@@ -343,6 +356,10 @@ final class UpdaterController: NSObject, SPUUpdaterDelegate {
         else if AudioImporter.shared.isRunning { reason = "идёт импорт аудио" }
         else if VoiceController.shared.hasPendingDictationWork { reason = "идёт диктовка или обработка текста" }
         else if ModelDownloader.shared.downloadingName != nil { reason = "качается модель" }
+        else if case .downloading = SageRuntime.shared.state { reason = "скачивается SAGE" }
+        else if [PredictionRuntime.shared, .dictation].contains(where: { $0.isDownloading || $0.isImporting }) {
+            reason = "скачивается или импортируется GGUF"
+        }
         else if HotkeyRecording.active { reason = "идёт запись комбинации" }
         else if NSApp?.windows.contains(where: { $0.isVisible && $0.canBecomeKey }) == true { reason = "открыто окно" }
         else { reason = nil }

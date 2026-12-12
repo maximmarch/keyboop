@@ -111,6 +111,7 @@ final class WebsiteContextProvider {
     private var lastBrowserBundleID: String?
     private var recentSites: [String: ClientReport] = [:]
     private var broadcastIdentities: [String: String] = [:]
+    private var learningRevision: UInt64 = 0
 
     /// Вызывается на главном потоке при любом изменении активного веб-контекста.
     var onContextChange: (() -> Void)?
@@ -352,13 +353,21 @@ final class WebsiteContextProvider {
         case "context":
             guard let client = clients[clientID], let bundleID = client.bundleID,
                   let browser = SiteBrowser.from(bundleID: bundleID) else { return }
-            let focused = (obj["focused"] as? Bool) ?? true
+            func flag(_ key: String) -> Bool? {
+                guard let value = obj[key] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
+                return value.boolValue
+            }
+            // Missing privacy metadata must not turn an unknown window into a
+            // regular one. Blur reports are allowed to omit tab information.
+            let focus = flag("focused")
+            let privacy = flag("incognito")
+            let focused = focus == true && privacy != nil
             let windowId = obj["windowId"] as? Int
             let tabId = obj["tabId"] as? Int
             let isInternal = (obj["internal"] as? Bool) ?? false
-            let isIncognito = (obj["incognito"] as? Bool) ?? false
+            let isIncognito = privacy ?? false
             let rawDomain = obj["domain"] as? String
-            let redact = isInternal || (isIncognito && !rules.trackIncognito)
+            let redact = !focused || isInternal || (isIncognito && !rules.trackIncognito)
             let normalizedDomain = redact ? nil : SiteRuleStore.normalizeObservedDomain(rawDomain)
 
             let report = ClientReport(
@@ -373,7 +382,7 @@ final class WebsiteContextProvider {
                 updatedAt: ProcessInfo.processInfo.systemUptime
             )
             client.report = report
-            if focused {
+            if focus != false {
                 for other in clients.values where other.id != clientID && other.bundleID == bundleID {
                     other.report?.focused = false
                 }
@@ -491,6 +500,7 @@ final class WebsiteContextProvider {
         }
         let changed = lock.withLock { () -> Bool in
             let changed = !clientsIsEmptySnapshot != hasClients || identities != broadcastIdentities
+            if changed { learningRevision &+= 1 }
             clientsIsEmptySnapshot = !hasClients
             reportsByBundle = reports
             broadcastIdentities = identities
@@ -552,15 +562,27 @@ final class WebsiteContextProvider {
         )
     }
 
-    // A site report is supplementary to the focused AX document. Avoid probing the extension
-    // installation on the prediction worker when no bridge is connected.
-    func blocksPrivateReplyContext(in bundleID: String) -> Bool {
-        guard let browser = SiteBrowser.from(bundleID: bundleID) else { return false }
+    struct LearningScope: Equatable {
+        let bundleID: String
+        fileprivate let revision: UInt64
+    }
+
+    // Site-rule consent does not authorize collecting examples from a private tab.
+    // Require a live normal-window report for the corresponding Chrome variant.
+    func learningScope(in bundleID: String) -> LearningScope? {
+        guard !bundleID.isEmpty else { return nil }
+        guard let browser = SiteBrowser.from(bundleID: bundleID) else {
+            return LearningScope(bundleID: bundleID, revision: 0)
+        }
         return lock.withLock {
             guard !clientsIsEmptySnapshot, let report = reportsByBundle[bundleID], report.browser == browser, report.focused,
-                  ProcessInfo.processInfo.systemUptime - report.updatedAt <= Self.contextStaleTTL else { return true }
-            return report.isIncognito
+                  !report.isIncognito, ProcessInfo.processInfo.systemUptime - report.updatedAt <= Self.contextStaleTTL else { return nil }
+            return LearningScope(bundleID: bundleID, revision: learningRevision)
         }
+    }
+
+    func blocksPrivateReplyContext(in bundleID: String) -> Bool {
+        learningScope(in: bundleID) == nil
     }
 
     /// Возвращает последний свежий домен Chrome для быстрого создания правила из меню или Настроек.

@@ -85,6 +85,36 @@ enum VoicePostProcessError: Error {
 final class VoicePostProcessor {
     static let shared = VoicePostProcessor()
 
+    /// Captured on the main thread at the start of a recording. Only the selected
+    /// destination is retained. Credentials are resolved later for this exact URL.
+    struct DictationRequest {
+        let provider: VoicePostProcessProvider
+        let baseURL: String
+        let model: String
+        let prompt: String
+        private let explicit: Bool
+        private let revision: UInt64
+
+        init?(explicit: Bool) {
+            let s = AppSettings.shared
+            revision = s.voiceProcessingRevision
+            guard s.voiceEnabled, explicit || s.voicePostProcessEnabled else { return nil }
+            self.explicit = explicit
+            provider = s.voicePostProcessProvider
+            baseURL = s.voicePostProcessBaseURL
+            model = s.voicePostProcessModel
+            prompt = s.voicePostProcessPrompt
+        }
+
+        var authorized: Bool {
+            let s = AppSettings.shared
+            return s.voiceEnabled && (explicit || s.voicePostProcessEnabled)
+                && provider == s.voicePostProcessProvider
+                && (provider != .local || (baseURL == s.voicePostProcessBaseURL && model == s.voicePostProcessModel))
+                && revision == s.voiceProcessingRevision
+        }
+    }
+
     static let defaultBaseURL = PostProcessResponsePolicy.defaultBaseURL
     static let defaultLocalModel = "llama3.2"
     private static let managedSession: URLSession = {
@@ -200,14 +230,18 @@ final class VoicePostProcessor {
         model: String? = nil,
         apiKey: String? = nil,
         languageHint: String? = nil,
-        generationID: Int? = nil
+        generationID: Int? = nil,
+        dictation: DictationRequest? = nil
     ) async -> Result<String, VoicePostProcessError> {
         let trimmedInput = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedInput.isEmpty else { return .failure(.emptyInput) }
 
+        // The settings panel can still test its own sample without a dictation.
+        guard !Task.isCancelled, generationID == nil || dictation != nil, dictation?.authorized != false
+        else { return .failure(.cancelled) }
         let s = AppSettings.shared
-        let activeProvider = provider ?? s.voicePostProcessProvider
-        let rawPrompt = (prompt ?? s.voicePostProcessPrompt).trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeProvider = dictation?.provider ?? provider ?? s.voicePostProcessProvider
+        let rawPrompt = (prompt ?? dictation?.prompt ?? s.voicePostProcessPrompt).trimmingCharacters(in: .whitespacesAndNewlines)
         let activePrompt = rawPrompt.isEmpty ? Self.defaultPrompt : rawPrompt
 
         let instructions = buildSystemInstructions(userPrompt: activePrompt, languageHint: languageHint)
@@ -254,12 +288,12 @@ final class VoicePostProcessor {
                         instructions: managedInstructions,
                         userContent: userContent,
                         timeoutSeconds: 15,
-                        managed: true
+                        managed: true, dictation: dictation
                     )
                 }
             case .local:
-                let url = baseURL ?? s.voicePostProcessBaseURL
-                let mdl = model ?? s.voicePostProcessModel
+                let url = dictation?.baseURL ?? baseURL ?? s.voicePostProcessBaseURL
+                let mdl = dictation?.model ?? model ?? s.voicePostProcessModel
                 let key = apiKey ?? PostProcessCredential.shared.value(for: url)
                 rawOutput = try await runLocalOpenAI(
                     baseURL: url,
@@ -267,7 +301,7 @@ final class VoicePostProcessor {
                     apiKey: key,
                     instructions: instructions,
                     userContent: userContent,
-                    timeoutSeconds: 15.0
+                    timeoutSeconds: 15.0, dictation: dictation
                 )
             }
 
@@ -393,7 +427,8 @@ final class VoicePostProcessor {
         instructions: String,
         userContent: String,
         timeoutSeconds: Double,
-        managed: Bool = false
+        managed: Bool = false,
+        dictation: DictationRequest? = nil
     ) async throws -> String {
         guard let url = PostProcessResponsePolicy.makeChatCompletionsURL(from: baseURL) else {
             throw VoicePostProcessError.invalidEndpoint
@@ -424,6 +459,8 @@ final class VoicePostProcessor {
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         let session = managed ? Self.managedSession : Self.externalSession
+        // Keychain lookup and local model startup can outlive the original consent.
+        guard !Task.isCancelled, dictation?.authorized != false else { throw VoicePostProcessError.cancelled }
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw VoicePostProcessError.invalidResponse

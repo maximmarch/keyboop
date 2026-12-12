@@ -134,12 +134,16 @@ let rename = temp.appendingPathComponent("Same weights.gguf")
 let header = Data([0x47, 0x47, 0x55, 0x46, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
 try header.write(to: example)
 try header.write(to: rename)
-func waitForImport(_ runtime: PredictionRuntime) async throws {
+func waitForTransfer(_ runtime: PredictionRuntime) async throws {
     let end = ContinuousClock.now + .seconds(3)
     while runtime.isImporting && ContinuousClock.now < end {
         try await Task.sleep(for: .milliseconds(20))
     }
-    precondition(!runtime.isImporting && runtime.hasSelectedModel, runtime.statusText)
+    precondition(!runtime.isImporting, "import timed out")
+}
+func waitForImport(_ runtime: PredictionRuntime) async throws {
+    try await waitForTransfer(runtime)
+    precondition(runtime.hasSelectedModel, runtime.statusText)
 }
 reopened.importModel(from: example)
 try await waitForImport(reopened)
@@ -157,6 +161,21 @@ let managedFile = temp.appendingPathComponent("custom-models").appendingPathComp
     .appendingPathComponent("Example.gguf")
 let sidecar = managedFile.deletingLastPathComponent().appendingPathComponent("notes.txt")
 try Data("saved".utf8).write(to: sidecar)
+// A stale selection must not authorize deleting a new file at the same name.
+let foreignWeights = Data(header.dropLast()) + Data([7])
+let savedOriginal = temp.appendingPathComponent("original-weights")
+try FileManager.default.moveItem(at: managedFile, to: savedOriginal)
+try foreignWeights.write(to: managedFile, options: .atomic)
+restored.deleteSelected()
+precondition((try? Data(contentsOf: managedFile)) == foreignWeights, "Unrelated replacement was deleted")
+precondition(!restored.availableModels.contains { $0.id == sharedID }, "A rescan adopted the replacement")
+restored.importModel(from: example)
+try await waitForTransfer(restored)
+precondition((try? Data(contentsOf: managedFile)) == foreignWeights, "An import replaced unrelated weights")
+try FileManager.default.moveItem(at: managedFile, to: temp.appendingPathComponent("external-weights"))
+try FileManager.default.moveItem(at: savedOriginal, to: managedFile)
+restored.importModel(from: example)
+try await waitForImport(restored)
 for corrupted in [Data(header.dropLast()) + Data([8]), Data([0])] {
     try corrupted.write(to: managedFile)
     let repair = PredictionRuntime(purpose: .dictation, defaults: defaults, directory: temp)
@@ -166,9 +185,35 @@ for corrupted in [Data(header.dropLast()) + Data([8]), Data([0])] {
     let savedNotes = try Data(contentsOf: sidecar)
     precondition(repairedData == header && savedNotes == Data("saved".utf8) && repair.selectedModelID == sharedID)
 }
+let neighbor = managedFile.deletingLastPathComponent().appendingPathComponent("Other.gguf")
+try foreignWeights.write(to: neighbor)
 restored.deleteSelected()
-precondition(reopened.availableModels.allSatisfy { $0.id != sharedID })
+precondition(!FileManager.default.fileExists(atPath: managedFile.path))
+precondition((try? Data(contentsOf: sidecar)) == Data("saved".utf8), "Removing a model deleted a sidecar")
+precondition((try? Data(contentsOf: neighbor)) == foreignWeights)
+precondition(reopened.availableModels.allSatisfy { $0.id != sharedID }, "The catalog adopted a different GGUF as the deleted model")
 precondition(reopened.selectedModelID == PredictionRuntime.models[0].id)
 precondition(restored.selectedModelID == chatModels[0].id)
 precondition(FileManager.default.fileExists(atPath: example.path) && FileManager.default.fileExists(atPath: rename.path))
+
+// A new file with the deleted model's old name is not the imported file, either.
+try foreignWeights.write(to: managedFile)
+let reloaded = PredictionRuntime(purpose: .dictation, defaults: defaults, directory: temp)
+precondition(!reloaded.availableModels.contains { $0.id == sharedID }, "deleted filename was reclaimed on reload")
+reloaded.importModel(from: example)
+try await waitForTransfer(reloaded)
+precondition((try? Data(contentsOf: managedFile)) == foreignWeights, "reimport replaced new owner's file")
+try FileManager.default.moveItem(at: managedFile, to: temp.appendingPathComponent("not-owned.gguf"))
+
+// A folder replaced since selection must not redirect deletion outside the library.
+restored.importModel(from: example)
+try await waitForImport(restored)
+precondition((try? Data(contentsOf: neighbor)) == foreignWeights, "Reimport replaced another GGUF")
+let originalFolder = managedFile.deletingLastPathComponent()
+let displaced = temp.appendingPathComponent("displaced")
+try FileManager.default.moveItem(at: originalFolder, to: displaced)
+try FileManager.default.createSymbolicLink(at: originalFolder, withDestinationURL: displaced)
+restored.deleteSelected()
+precondition((try? Data(contentsOf: displaced.appendingPathComponent("Example.gguf"))) == header)
+precondition((try? Data(contentsOf: displaced.appendingPathComponent("notes.txt"))) == Data("saved".utf8))
 print("Custom model import: shared catalog, deduplication, saved selection and deletion passed")

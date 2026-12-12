@@ -3,9 +3,11 @@
 import argparse
 import base64
 import binascii
+import ipaddress
 import os
 from pathlib import Path
 import plistlib
+import re
 from urllib.parse import urlsplit
 
 
@@ -19,8 +21,19 @@ def update_configuration(env):
         return {}
     if not release or not feed or not key:
         raise ValueError("Supply KEYBOOP_FEED_URL and KEYBOOP_PUBLIC_ED_KEY together in a release build")
-    url = urlsplit(feed)
-    if url.scheme != "https" or not url.hostname or url.username is not None or url.fragment or any(c.isspace() for c in feed):
+    try:
+        url = urlsplit(feed)
+        port = url.port  # urlsplit defers numeric and range validation until this access.
+        # Older system Python versions also accept "+443", non-ASCII digits,
+        # or extra characters after an IPv6 literal. Match UpdaterController.
+        if not re.fullmatch(r"(?:\[[a-fA-F0-9:.]+\]|[^\[\]:@%\\]+)(?::[0-9]+)?", url.netloc):
+            raise ValueError
+        if url.netloc.startswith("["):
+            ipaddress.IPv6Address(url.hostname)
+    except ValueError:
+        raise ValueError("KEYBOOP_FEED_URL must have a valid host and port") from None
+    if (url.scheme != "https" or not url.hostname or url.username is not None or "#" in feed
+            or port == 0 or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in feed)):
         raise ValueError("KEYBOOP_FEED_URL must be an absolute HTTPS URL without credentials or fragments")
     try:
         decoded = base64.b64decode(key, validate=True)

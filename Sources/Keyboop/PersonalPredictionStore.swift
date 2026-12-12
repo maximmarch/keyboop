@@ -25,7 +25,7 @@ struct PersonalPredictionObservation {
     }
 
     static func manual(_ typed: String, in before: String, startsAtFieldStart: Bool,
-                       followedBy laterTyping: String = "", at: Date = Date()) -> Self? {
+                       followedBy laterTyping: String = "", confirmedContext: [String] = [], at: Date = Date()) -> Self? {
         let completed: Substring
         if before.last == " " || before.last == "\u{00A0}" { completed = before[...] }
         else if !laterTyping.isEmpty, before.hasSuffix(laterTyping) { completed = before.dropLast(laterTyping.count) }
@@ -34,9 +34,12 @@ struct PersonalPredictionObservation {
               !PredictionReferenceIndex.isInsideCode(String(completed)) else { return nil }
         let text = String(completed.dropLast())
         guard let word = WordCompletionIndex.prefix(before: text, after: "", startsAtFieldStart: startsAtFieldStart),
-              word == typed, word.count >= 2 else { return nil }
-        return Self(word: word, context: context(before: String(text.dropLast(word.count)),
-                                                  startsAtFieldStart: startsAtFieldStart), at: at)
+              word == typed else { return nil }
+        // AX can confirm a typed word but cannot establish the origin of preceding
+        // text. Only retain the matching suffix of already verified observations.
+        let visible = context(before: String(text.dropLast(word.count)), startsAtFieldStart: startsAtFieldStart)
+        let verified = zip(confirmedContext.reversed(), visible.reversed()).prefix { $0 == $1 }.map { $0.0 }
+        return Self(word: word, context: Array(verified.reversed()), at: at)
     }
 
     static func context(before: String, startsAtFieldStart: Bool) -> [String] {
@@ -53,6 +56,23 @@ struct PersonalPredictionObservation {
             tail = tail.dropLast(word.count)
         }
         return words.reversed()
+    }
+}
+
+/// No surrounding document text is retained between boundaries.
+struct PersonalPredictionTail<Editor: Equatable> {
+    private let editor: Editor
+    let end: Int
+    private let words: [String]
+
+    init(editor: Editor, end: Int, observation: PersonalPredictionObservation) {
+        self.editor = editor
+        self.end = end
+        words = observation.context.suffix(1) + [WordCompletionIndex.key(observation.word)]
+    }
+
+    func context(editor: Editor, start: Int) -> [String] {
+        self.editor == editor && start == end ? words : []
     }
 }
 
@@ -230,6 +250,7 @@ final class PersonalPredictionStore {
     private var revision: UInt64 = 0
     private var localVersion: UInt64 = 0
     private var history: PersonalPredictionHistory?
+    private var peerRevision: UInt64 = 0
     private var peerHistory: PersonalPredictionHistory?
     private var combinedHistory: PersonalPredictionHistory?
     private var pendingSave: DispatchWorkItem?
@@ -248,20 +269,40 @@ final class PersonalPredictionStore {
     func snapshot() -> PersonalPredictionHistory? { lock.withLock { combinedHistory ?? history } }
     func localSnapshot() -> PersonalPredictionHistory? { lock.withLock { history } }
 
-    func versionedLocalSnapshot() -> (version: UInt64, history: PersonalPredictionHistory)? {
-        lock.withLock { history.map { (localVersion, $0) } }
+    func versionedLocalSnapshot() -> (version: UInt64, history: PersonalPredictionHistory, session: UInt64)? {
+        lock.withLock { history.map { (localVersion, $0, revision) } }
     }
 
-    func setPeerHistory(_ peer: PersonalPredictionHistory?) {
+    struct PeerUpdate {
+        fileprivate let session, version, peerRevision: UInt64
+        fileprivate let peer, combined: PersonalPredictionHistory?
+    }
+
+    /// Merge and evict on the sync worker, without holding the typing path's lock.
+    func preparePeerHistory(_ peer: PersonalPredictionHistory?) -> PeerUpdate {
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        let (session, version, generation, local) = lock.withLock { (revision, localVersion, peerRevision, history) }
+        let merged = local.flatMap { local in peer.map { PersonalPredictionHistory.combined([local, $0]) } }
+        return PeerUpdate(session: session, version: version, peerRevision: generation, peer: peer, combined: merged)
+    }
+
+    func installPeerHistory(_ update: PeerUpdate) -> Bool {
         lock.withLock {
-            peerHistory = peer
-            rebuildCombined()
+            guard enabled, update.session == revision, update.version == localVersion,
+                  update.peerRevision == peerRevision else { return false }
+            peerRevision &+= 1
+            peerHistory = update.peer
+            combinedHistory = update.combined
+            return true
         }
     }
 
-    private func rebuildCombined() {
-        if let history, let peerHistory { combinedHistory = .combined([history, peerHistory]) }
-        else { combinedHistory = nil }
+    func clearPeerHistory() {
+        lock.withLock {
+            peerRevision &+= 1
+            peerHistory = nil
+            combinedHistory = nil
+        }
     }
 
     func setEnabled(_ enabled: Bool) {
@@ -306,7 +347,7 @@ final class PersonalPredictionStore {
             cancelPending()
             let generation = revision
             history = nil
-            rebuildCombined()
+            combinedHistory = nil
             queue.async { [self] in
                 do {
                     do { try FileManager.default.removeItem(at: url) }
@@ -315,7 +356,7 @@ final class PersonalPredictionStore {
                         guard revision == generation, enabled else { return }
                         history = PersonalPredictionHistory()
                         localVersion &+= 1
-                        rebuildCombined()
+                        combinedHistory = peerHistory
                     }
                     completion(true)
                 } catch {
@@ -347,11 +388,20 @@ final class PersonalPredictionStore {
         } catch {
             decoded = nil
         }
-        lock.withLock {
-            guard session == revision, enabled else { return }
-            history = decoded
-            localVersion &+= 1
-            rebuildCombined()
+        // Sync can finish first on startup. Repeat only if that peer changed
+        // during the merge. No observations are accepted until load commits.
+        while true {
+            let (generation, peer) = lock.withLock { (peerRevision, peerHistory) }
+            let merged = decoded.flatMap { local in peer.map { PersonalPredictionHistory.combined([local, $0]) } }
+            let finished = lock.withLock {
+                guard session == revision, enabled else { return true }
+                guard generation == peerRevision else { return false }
+                history = decoded
+                localVersion &+= 1
+                combinedHistory = merged
+                return true
+            }
+            if finished { return }
         }
     }
 

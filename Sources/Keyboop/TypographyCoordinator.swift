@@ -92,12 +92,13 @@ final class TypographyCoordinator {
     /// Проверяет и применяет типографические правила к хвосту набора.
     /// Вызывается ПОСЛЕ завершения проверки раскладки и опечаток (§5 приоритет 5).
     func evaluateTypingIfNeeded(
+        target: TextReplacer.Target,
         resolvedContext: ResolvedInputContext,
         activeLayoutHint: String?,
         beginSynthetic: () -> Void,
-        endSynthetic: @escaping () -> Void
+        endSynthetic: @escaping (Bool) -> Void
     ) {
-        guard resolvedContext.effectiveTypography,
+        guard target.generationIsCurrent, resolvedContext.effectiveTypography,
               !Pause.active,
               !NSApp.isActive,
               !SnippetInsertionCoordinator.shared.isFormActive,
@@ -127,15 +128,15 @@ final class TypographyCoordinator {
         let replSuffix = patch.replacementSuffix
         let bundleID = resolvedContext.bundleID
 
-        TextReplacer.replaceChecked(suffix: origSuffix, with: replSuffix, settle: 35_000) { [weak self] applied in
+        TextReplacer.replaceChecked(suffix: origSuffix, with: replSuffix, target: target, settle: 35_000) { [weak self] applied in
             guard let self else {
-                endSynthetic()
+                endSynthetic(applied)
                 return
             }
-            guard applied else {
+            guard applied, target.generationIsCurrent else {
                 self.isApplying = false
                 self.lastUndoEntry = nil
-                endSynthetic()
+                endSynthetic(applied)
                 return
             }
             if self.typingTail.hasSuffix(origSuffix) {
@@ -151,7 +152,7 @@ final class TypographyCoordinator {
             )
             self.isApplying = false
             kbLog("typography: авто -\(patch.deleteCount)+\(replSuffix.count) симв. (\(patch.appliedRuleIDs.map(\.rawValue).joined(separator: ",")))")
-            endSynthetic()
+            endSynthetic(applied)
         }
     }
 
@@ -160,7 +161,7 @@ final class TypographyCoordinator {
     func undoLastTypography(
         currentBundleID: String,
         beginSynthetic: () -> Void,
-        endSynthetic: @escaping () -> Void
+        endSynthetic: @escaping (Bool) -> Void
     ) -> Bool {
         guard !NSApp.isActive,
               !isApplying,
@@ -185,7 +186,7 @@ final class TypographyCoordinator {
             settle: 35_000
         ) { [weak self] applied in
             guard let self else {
-                endSynthetic()
+                endSynthetic(applied)
                 return
             }
             if applied && self.typingTail.hasSuffix(entry.replacedSuffix) {
@@ -195,7 +196,7 @@ final class TypographyCoordinator {
             }
             self.isApplying = false
             kbLog("typography: отмена -\(entry.replacedSuffix.count)+\(entry.originalSuffix.count) симв.")
-            endSynthetic()
+            endSynthetic(applied)
         }
         return true
     }

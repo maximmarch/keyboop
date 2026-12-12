@@ -166,8 +166,7 @@ enum TextReplacer {
     static func insert(_ text: String, target: Target, thenReturn: Bool = false, returnMods: CGEventFlags = [],
                        completion: @escaping (Bool) -> Void) {
         synthQueue.async {
-            let applied = performWrite(text: text, suffix: nil, alternate: nil, settle: 0, target: target,
-                                       requireCaret: target.requiresCaret, thenReturn: thenReturn, returnMods: returnMods)
+            let applied = performInsertion(text: text, target: target, thenReturn: thenReturn, returnMods: returnMods)
             DispatchQueue.main.async { completion(applied) }
         }
     }
@@ -185,8 +184,12 @@ enum TextReplacer {
         guard Thread.isMainThread else {
             return DispatchQueue.main.sync { replaceInOwnField(suffix: suffix, alternate: alternate, with: text, thenReturn: thenReturn) }
         }
-        guard !SpotlightWatch.isOpen, !OverlayFocusWatch.focusIsElsewhere, NSApp?.isActive == true,
-              let window = NSApp?.keyWindow, let tv = window.firstResponder as? NSTextView, tv.isEditable else { return nil }
+        // OverlayFocusWatch can synchronously query Accessibility. Never call
+        // it from the input tap, including while Keyboop's own window is active.
+        guard NSApp?.isActive == true, !SpotlightWatch.isOpen,
+              Target.observedReceiver == ProcessInfo.processInfo.processIdentifier,
+              let window = NSApp?.keyWindow, window.isKeyWindow,
+              let tv = window.firstResponder as? NSTextView, tv.isEditable else { return nil }
         guard !(tv.delegate is NSSecureTextField), !(tv.superview is NSSecureTextField) else { return false }
         return applyReplacement(to: tv, deleteCount: suffix.count, expected: suffix, alternate: alternate, text: text, thenReturn: thenReturn) {
             NSApp?.keyWindow === window && window.firstResponder === tv
@@ -210,12 +213,13 @@ enum TextReplacer {
     }
 
     /// Complete a short edit before returning the physical delimiter from the event tap.
-    /// Longer edits are queued after delivering the delimiter. No Accessibility read occurs here.
-    static func replaceBeforeBoundary(suffix: String, with text: String, remote: Bool, post: ((CGEvent) -> Void)?) -> Bool {
+    /// The external editor must already have acknowledged the suffix off the tap.
+    static func replaceBeforeBoundary(suffix: String, with text: String, remote: Bool,
+                                      confirmation: Target.BoundaryConfirmation?, post: ((CGEvent) -> Void)?) -> Bool {
         if let applied = replaceInOwnField(suffix: suffix, alternate: nil, with: text, thenReturn: false) {
             return applied
         }
-        guard let post, !SpotlightWatch.isOpen,
+        guard let post, confirmation?.permits(suffix) == true, !SpotlightWatch.isOpen,
               suffix.utf16.prefix(65).count <= 64, text.utf16.prefix(257).count <= 256 else { return false }
         return replaceInline(deleteCount: suffix.count, with: text, remote: remote, post: post)
     }
@@ -230,40 +234,114 @@ enum TextReplacer {
         let target = original ?? Target.capture(readCaret: false)
         let delay = settle ?? settleMicros
         synthQueue.async {
-            let applied = performWrite(text: text, suffix: suffix, alternate: alternate, settle: delay,
-                                       target: target, requireCaret: target.requiresCaret,
-                                       thenReturn: false, returnMods: [])
+            if delay > 0 { usleep(delay) }
+            let batch = CheckedReplacement.prepare(suffix: suffix, alternate: alternate, text: text, target: target)
+            let applied = batch?.sendMarker { $0.post(tap: .cghidEventTap) } ?? false
             DispatchQueue.main.async { completion(applied) }
         }
     }
 
-    private static func performWrite(text: String, suffix: String?, alternate: String?, settle: UInt32, target: Target,
-                                     requireCaret: Bool, thenReturn: Bool, returnMods: CGEventFlags) -> Bool {
-        let pid: pid_t
-        let selected: Bool
-        let source = CGEventSource(stateID: .privateState)
-        if let suffix {
-            if settle > 0 { usleep(settle) }
-            guard let site = target.replacementSite(suffix, alternate: alternate) else { return false }
-            (pid, selected) = site
-        } else {
-            guard let receiver = target.validatedPID(requireCaret: requireCaret) else { return false }
-            (pid, selected) = (receiver, false)
+    /// AX validation, key mapping and allocation run on the serial synthesis queue.
+    /// The tap either discards the whole edit or enqueues every pair before the
+    /// next physical key. No selected range is exposed to that key and no rollback
+    /// is needed. A lost marker fails closed without holding the tap or main thread.
+    final class CheckedReplacement {
+        private static let lock = NSLock()
+        private static var pending: CheckedReplacement?
+        private let target: Target
+        private let stamp: Target.EditorChanges.Stamp
+        private let events: [CGEvent]
+        private let marker: CGEvent
+        private let expires: DispatchTime
+        private let done = DispatchSemaphore(value: 0)
+        private var applied = false
+        private var sent = false
+
+        private init(target: Target, stamp: Target.EditorChanges.Stamp, events: [CGEvent], marker: CGEvent) {
+            self.target = target
+            self.stamp = stamp
+            self.events = events
+            self.marker = marker
+            self.expires = .now() + .milliseconds(30)
         }
+
+        static func prepare(suffix: String, alternate: String? = nil, text: String, target: Target,
+                            readText: (AXUIElement, CFRange) -> String? = Target.readSuffix,
+                            remote: (pid_t) -> Bool = { pid in
+                                NSRunningApplication(processIdentifier: pid)?.bundleIdentifier.map(isRemoteDesktopBundleID) ?? false
+                            }) -> CheckedReplacement? {
+            // Bound the number of calls in the tap, even for an imported template.
+            // 1024 pairs allow about 12k UTF-16 units of ordinary local text.
+            let maxKeys = 1024
+            guard suffix.utf16.prefix(maxKeys + 1).count <= maxKeys,
+                  text.utf16.prefix(12 * maxKeys + 1).count <= 12 * maxKeys,
+                  let observed = target.editorBeforeValidation,
+                  let pid = target.validatedPID(), observed.pid == pid,
+                  let input = replacementKeys(deleteCount: suffix.count, text: text, remote: remote(pid)),
+                  input.count <= maxKeys, !input.isEmpty,
+                  let marker = CGEvent(keyboardEventSource: nil, virtualKey: 255, keyDown: true) else { return nil }
+            marker.flags = []
+            marker.setIntegerValueField(.eventSourceUserData, value: kbPauseFixMarker)
+            let source = CGEventSource(stateID: .privateState)
+            guard var events = makeEvents(input, source: source), let stamp = observed.afterKey(),
+                  let site = target.replacementSite(suffix, alternate: alternate, readText: readText),
+                  site.pid == pid, stamp.unchanged else { return nil }
+            if site.selected {
+                let clear = TextKey(code: forwardDeleteKey, flags: [], unicode: nil)
+                guard input.count < maxKeys, let pair = makeEvents([clear], source: source) else { return nil }
+                events.insert(contentsOf: pair, at: 0)
+            }
+            return CheckedReplacement(target: target, stamp: stamp, events: events, marker: marker)
+        }
+
+        /// Called only from synthQueue. A timeout races the tap for the same
+        /// single-use slot. If the tap already took it, wait for its result.
+        func sendMarker(_ send: (CGEvent) -> Void) -> Bool {
+            guard target.generationIsCurrent, DispatchTime.now() < expires,
+                  Self.lock.withLock({
+                      guard Self.pending == nil, !sent else { return false }
+                      sent = true
+                      Self.pending = self
+                      return true
+                  }) else { return false }
+            send(marker)
+            if done.wait(timeout: expires) == .timedOut {
+                if Self.take(marker.timestamp) != nil { return false }
+                done.wait()
+            }
+            return applied
+        }
+
+        private static func take(_ timestamp: UInt64) -> CheckedReplacement? {
+            lock.withLock {
+                guard let edit = pending, edit.marker.timestamp == timestamp else { return nil }
+                pending = nil
+                return edit
+            }
+        }
+
+        /// Same callback as the pause marker. Never wait on AX, synthQueue or
+        /// another event here. The proxy is valid only until this callback returns.
+        static func handleMarker(timestamp: UInt64, allowed: Bool, flags: CGEventFlags, post: (CGEvent) -> Void) -> Bool {
+            guard let edit = take(timestamp) else { return false }
+            defer { edit.done.signal() }
+            // AX notifications are asynchronous. The receiver can still change
+            // between the last observed state and delivery. Keep that interval
+            // short and never retry an expired marker against another editor.
+            guard allowed, flags.intersection([.maskShift, .maskAlternate, .maskCommand, .maskControl]).isEmpty,
+                  DispatchTime.now() < edit.expires, edit.target.generationIsCurrent,
+                  edit.stamp.unchanged else { return true }
+            for event in edit.events { post(event) }
+            edit.applied = true
+            return true
+        }
+    }
+
+    private static func performInsertion(text: String, target: Target, thenReturn: Bool, returnMods: CGEventFlags) -> Bool {
+        let source = CGEventSource(stateID: .privateState)
+        guard let pid = target.validatedPID(requireCaret: target.requiresCaret) else { return false }
         let remote = (NSRunningApplication(processIdentifier: pid)?.bundleIdentifier).map(isRemoteDesktopBundleID) ?? false
         guard let input = replacementKeys(deleteCount: 0, text: text, remote: remote) else { return false }
-        if let suffix {
-            if selected {
-                guard target.generationIsCurrent, postKey(forwardDeleteKey, source: source, pid: pid) else { return false }
-                usleep(1800)
-            }
-            for i in 0..<suffix.count {
-                guard target.canContinue(at: i, pid: pid),
-                      postKey(backspaceKey, source: source, pid: pid) else { return false }
-                usleep(1800)
-            }
-            guard target.validatedPID() == pid else { return false }
-        }
         for (i, key) in input.enumerated() {
             guard target.canContinue(at: i, pid: pid) else { return false }
             if let chunk = key.unicode {
@@ -321,13 +399,19 @@ enum TextReplacer {
     /// вызывающий проверяет заранее (Engine держит поллер secure input).
     @discardableResult
     static func replaceInline(deleteCount n: Int, with text: String, remote: Bool = false, post: (CGEvent) -> Void) -> Bool {
-        guard n >= 0, let src = inlineSource, !SpotlightWatch.isOpen || n == 0,
-              let input = replacementKeys(deleteCount: n, text: text, remote: remote) else { return false }
+        guard n >= 0, !SpotlightWatch.isOpen || n == 0,
+              let input = replacementKeys(deleteCount: n, text: text, remote: remote),
+              let batch = makeEvents(input, source: inlineSource), !batch.isEmpty else { return false }
+        for event in batch { post(event) }
+        return true
+    }
+
+    private static func makeEvents(_ input: [TextKey], source: CGEventSource?) -> [CGEvent]? {
         var batch: [CGEvent] = []
         batch.reserveCapacity(input.count * 2)
         for key in input {
             for down in [true, false] {
-                guard let e = CGEvent(keyboardEventSource: src, virtualKey: key.code, keyDown: down) else { return false }
+                guard let e = CGEvent(keyboardEventSource: source, virtualKey: key.code, keyDown: down) else { return nil }
                 e.flags = key.flags
                 e.setIntegerValueField(.eventSourceUserData, value: kbSyntheticMarker)
                 if let chunk = key.unicode {
@@ -338,9 +422,7 @@ enum TextReplacer {
                 batch.append(e)
             }
         }
-        guard !batch.isEmpty else { return false }
-        for e in batch { post(e) }   // всё построено — отправляем разом
-        return true
+        return batch
     }
 
     struct TextKey {

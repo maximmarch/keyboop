@@ -70,4 +70,19 @@ func checkRecoveredCallStore(in directory: URL, key: SymmetricKey) throws {
     precondition(put("[Gap]", segments: ["A"]) == .saved)
     check("a complete quiet retry clears a notice-only card", put("", segments: nil) == .saved && store.all().isEmpty)
     check("a complete quiet call produces no empty card", put("", segments: nil) == .saved && store.all().isEmpty)
+
+    settings.voiceSaveAudio = true
+    precondition(put("Full live text", segments: nil) == .saved)
+    let originalDate = store.all()[0].date
+    precondition(put("[Missing B]\n\nA", segments: ["A"], audio: id) == .saved)
+    let restored = VoiceHistory(fileURL: directory.appendingPathComponent("calls.enc"), readKeys: { [key] }, writeKey: { key })
+    let card = restored.all()[0]
+    check("partial audio is durable alongside the complete transcript",
+          restored.all().count == 1 && card.text == "Full live text" && card.date == originalDate && card.partialAudioSegments == ["A"] &&
+          card.audio.map { FileManager.default.fileExists(atPath: clips.appendingPathComponent($0).path) } == true)
+    check("different missing segments cannot replace earlier partial audio",
+          put("B", segments: ["B"], audio: id) == .partialCallRetained && store.all()[0] == card)
+    check("complete retry upgrades audio without replacing complete live text",
+          put("Disk transcript", segments: nil, audio: id) == .saved && store.all()[0].audio != card.audio &&
+          store.all()[0].text == card.text && store.all()[0].callCoverage == nil)
 }

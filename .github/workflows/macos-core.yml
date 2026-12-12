@@ -30,6 +30,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Prepare pinned arm64 dependencies
         run: bash script/prepare-build-deps.sh
+      - name: Check API availability for the Intel macOS 13 target
+        run: |
+          xcrun swiftc -typecheck -swift-version 5 -target x86_64-apple-macos13.0 \
+            -import-objc-header Sources/Keyboop/transcribe-bridging.h \
+            -I vendor/transcribe.cpp/install-macos14/include -F vendor/sparkle Sources/Keyboop/*.swift
+      - name: Exercise dictation sessions with the pinned transcribe.cpp headers
+        run: ./Tests/VoiceSession/run.sh
       - name: Check updater behavior with Sparkle available
         run: ./Tests/SettingsPolicies/run.sh
       - name: Compile, link and sign the development bundle

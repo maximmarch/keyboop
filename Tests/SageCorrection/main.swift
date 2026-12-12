@@ -171,3 +171,83 @@ precondition(!SageCorrectionText.preservesDictationFacts("Пять часов и
 precondition(!SageCorrectionText.preservesDictationFacts("двумя часами", "тремя часами"))
 precondition(!SageCorrectionText.preservesDictationFacts("one week and two days", "one day and two weeks"))
 precondition(SageCorrectionText.preservesDictationFacts("twenty-one days", "Twenty-one days."))
+
+var failedCases = [String]()
+for (original, changed) in [
+    ("Не более пяти дней на проверку.", "Не менее пяти дней на проверку."),
+    ("Завершить не более чем за пять дней.", "Завершить не менее чем за пять дней."),
+    ("Не более 5 дней на проверку.", "Не менее 5 дней на проверку."),
+    ("Проверить не более чем за 5 дней.", "Проверить не менее чем за 5 дней."),
+    ("До минус 5 градусов.", "От минус 5 градусов."),
+    ("Не меньше 5 дней.", "Не больше 5 дней."),
+    ("Не больше пяти дней.", "Не меньше пяти дней."),
+    ("Не больше чем на 5 минут.", "Не меньше чем на 5 минут."),
+    ("Температура – пять градусов.", "Температура пять градусов."),
+    ("Срок ожидания до десяти дней.", "Срок ожидания от десяти дней."),
+    ("Срок ожидания до 10 дней.", "Срок ожидания от 10 дней."),
+    ("Резерв от десяти тысяч рублей.", "Резерв до десяти тысяч рублей."),
+    ("Платёж составит пятнадцать тысяч рублей.", "Платёж составит шестнадцать тысяч рублей."),
+    ("У нас от двух до пяти дней.", "У нас до двух до пяти дней."),
+    ("Получено минус 5 кг", "Получено плюс 5 кг"),
+    ("Минус пять градусов", "Плюс пять градусов"),
+    ("Вычесть −пять градусов", "Вычесть +пять градусов"),
+    ("Было — пять градусов.", "Было пять градусов."),
+    ("Стоимость пять рублей", "Стоимость шесть рублей"),
+    ("Пока ждём полчаса.", "Пока ждём полдня."),
+    ("Встреча назначена на двадцать пятого декабря", "Встреча назначена на двадцать шестого декабря"),
+    ("Ожидаем три с половиной километра.", "Ожидаем три с половиной килограмма."),
+    ("Заказ был передан дважды на проверку.", "Заказ был передан трижды на проверку."),
+    ("Было −пять градусов.", "Было +пять градусов."),
+    ("Было - пять градусов.", "Было пять градусов."),
+    ("До минус пяти градусов.", "От минус пяти градусов."),
+    ("Ждём решение к третьей встрече.", "Ждём решение к первой встрече.")
+] {
+    if SageCorrectionText.typingEdit(from: original, to: changed) != nil ||
+        SageCorrectionText.validatedDictation(changed, for: original) != nil ||
+        SageCorrectionText.preservesDictationFacts(original, changed) {
+        failedCases.append("changed quantity: " + original)
+    }
+}
+for (original, corrected) in [
+    ("не более пяти дней", "Не более пяти дней."),
+    ("срок до десяти дней", "Срок до десяти дней!"),
+    ("до 10 дней", "До 10 дней."),
+    ("проверить не более чем за 5 дней", "Проверить не более чем за 5 дней."),
+    ("до минус 5 градусов", "До минус 5 градусов!"),
+    ("Я думаю что нужно не меньше 5 дней", "Я думаю, что нужно не меньше 5 дней."),
+    ("У нас двадцать один день", "У нас двадцать один день."),
+    ("Рабочий диапазон от двух до пяти градусов.", "Рабочий диапазон от двух до пяти градусов!"),
+    ("Мы ждём полчаса", "Мы ждём полчаса."),
+    ("Мы дважды проверили", "Мы дважды проверили."),
+    ("У нас три с половиной дня", "У нас три с половиной дня!"),
+    ("Было − пять градусов", "Было −пять градусов."),
+    ("Я думаю что их пять", "Я думаю, что их пять.")
+] {
+    precondition(SageCorrectionText.typingEdit(from: original, to: corrected) != nil, original)
+    precondition(SageCorrectionText.validatedDictation(corrected, for: original) == corrected, original)
+    precondition(SageCorrectionText.preservesDictationFacts(original, corrected), original)
+}
+
+// Cleanup precedes both proofreaders. Facts deleted here cannot be recovered downstream.
+for (input, expected) in [
+    ("Зазор 5 мм и глубина 12 мм.", "Зазор 5 мм и глубина 12 мм."),
+    ("Отступ 20 мм, ширина 30 мм.", "Отступ 20 мм, ширина 30 мм."),
+    ("10 мм рт. ст.", "10 мм рт. ст."),
+    ("Отступ пять мм, ширина 30 мм.", "Отступ пять мм, ширина 30 мм."),
+    ("- 5 градусов", "- 5 градусов"),
+    ("Ээ, - пять градусов", "- пять градусов"),
+    ("Код один один один два", "Код один один один два"),
+    ("Номер ноль ноль ноль", "Номер ноль ноль ноль"),
+    ("One one one two", "One one one two"),
+    ("Ээ, я я я хочу мм домой.", "Я хочу домой."),
+    ("Мм, - я я я согласен.", "Я согласен."),
+    ("uh I I I agree.", "I agree."),
+    ("Мы отправили отчёт в ER.", "Мы отправили отчёт в ER."),
+    ("Er, I I I agree.", "I agree.")
+] {
+    let language = input.contains("ER") || input.hasPrefix("Er,") ? "en" : "auto"
+    let actual = VoiceTextCleaner.clean(input, languageHint: language, removeFillers: true, collapseStutters: true)
+    if actual != expected { failedCases.append("cleanup: " + input + " -> " + actual) }
+}
+precondition(failedCases.isEmpty, failedCases.joined(separator: "\n"))
+print("SAGE and dictation cleanup preserve bounds, signs, units and repeated number words")

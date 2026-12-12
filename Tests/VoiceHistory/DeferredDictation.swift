@@ -15,6 +15,31 @@ func checkDeferredDictation(in directory: URL, key: SymmetricKey) throws {
         precondition(condition(), "history worker did not finish")
     }
     let settings = AppSettings.shared
+    // The menu filters expired items without committing. Changing the policy may be
+    // the next write, even if the history window has never been opened.
+    for newLimit in [0, 60] {
+        var now = Date()
+        let url = directory.appendingPathComponent("lengthen-\(newLimit).enc")
+        let worker = DispatchQueue(label: "fixture.retention")
+        let store = VoiceHistory(fileURL: url, readKeys: { [key] }, writeKey: { key },
+                                 now: { now }, clipQueue: worker)
+        settings.voiceHistoryEnabled = true
+        settings.voiceSaveAudio = true
+        settings.voiceHistoryMinutes = 30
+        VoiceClips.prepareClip = { _ in .init(wave: [1]) }
+        store.add("expired", recording: .init(samples: [1], permission: settings.dictationAudioPermission))
+        _ = store.lastVisible()
+        worker.sync {}
+        let file = clips.appendingPathComponent(store.lastVisible()!.audio!)
+        precondition(fs.fileExists(atPath: file.path))
+        now.addTimeInterval(31 * 60)
+        precondition(store.lastVisible() == nil)
+        precondition(store.applyRetention(minutes: newLimit) == .saved)
+        settings.voiceHistoryMinutes = newLimit
+        let reopened = VoiceHistory(fileURL: url, readKeys: { [key] }, writeKey: { key }, now: { now })
+        check("extending retention to \(newLimit) never revives expired text or audio",
+              reopened.all().isEmpty && !fs.fileExists(atPath: file.path))
+    }
     for action in ["attach", "delete", "clear", "forget-and-enable", "expire", "encoding-failure", "disable-history"] {
         let clock = Date(timeIntervalSince1970: 1_700_000_000)
         var currentTime = clock

@@ -330,8 +330,12 @@ final class SageRuntime {
                 chunks[index] = validated
             }
         }
-        if await isCurrent() { return chunks.joined() }
-        return text
+        guard await isCurrent() else { return text }
+        let joined = chunks.joined()
+        // A modifier and its number can straddle a newline or the helper's
+        // byte limit. Neither chunk on its own can validate that relationship.
+        guard chunks.count > 1, joined != text else { return joined }
+        return SageCorrectionText.preservesDictationFacts(text, joined) ? joined : text
     }
 
     func cancelTypingCorrection(_ id: UUID) {

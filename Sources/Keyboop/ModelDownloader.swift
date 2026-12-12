@@ -443,9 +443,12 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
             // A cached catalog may already have dropped an installation made by an older app.
             let installed = inventory(in: directory).filter { $0.installedURL(in: directory) != nil }
             let receipts = Dictionary(installed.map { ($0.filename, $0) }, uniquingKeysWith: { first, _ in first })
+            let installedIDs = Set(installed.map(\.id))
             let current = available.compactMap { model -> Model? in
                 guard model.installedURL(in: directory) != nil else { return nil }
-                return receipts[model.filename] ?? model
+                // A file occupying a new catalog name may match the advertised size.
+                // Prefer the receipted installation until the replacement is committed.
+                return receipts[model.filename] ?? (installedIDs.contains(model.id) ? nil : model)
             }
             let legacy = bundledASRModels().filter { $0.installedURL(in: directory) != nil }
             var seen = bundledIDs
@@ -512,6 +515,61 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         }
         let file = root.appendingPathComponent(receiptName(for: model))
         try JSONEncoder().encode(model).write(to: file, options: .atomic)
+    }
+
+    // A listing can rename a GGUF without changing its ID. A stale receipt alone does not
+    // authorize deleting whatever is now at that name. Hash on the download delegate queue,
+    // outside transferLock, then check the same file is still there at commit.
+    private struct PreviousVersion {
+        let receipt: Model
+        let file: stat
+        let owned: Bool
+
+        init?(_ receipt: Model, in directory: URL) {
+            guard let url = ModelDownloader.modelURL(receipt.filename, in: directory) else { return nil }
+            let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else { return nil }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            var file = stat()
+            guard fstat(fd, &file) == 0, file.st_mode & S_IFMT == S_IFREG else { return nil }
+            self.receipt = receipt
+            self.file = file
+            self.owned = file.st_size == receipt.sizeBytes && ModelDownloader.sha256(of: handle) == receipt.sha256
+        }
+
+        private func matches(_ now: stat) -> Bool {
+            now.st_mode & S_IFMT == S_IFREG && now.st_dev == file.st_dev && now.st_ino == file.st_ino
+                && now.st_size == file.st_size && now.st_mtimespec.tv_sec == file.st_mtimespec.tv_sec
+                && now.st_mtimespec.tv_nsec == file.st_mtimespec.tv_nsec
+        }
+
+        func isCurrent(in lease: ModelDirectoryLease) -> Bool {
+            var now = stat()
+            return fstatat(lease.fd, receipt.filename, &now, AT_SYMLINK_NOFOLLOW) == 0 && matches(now)
+                && now.st_ctimespec.tv_sec == file.st_ctimespec.tv_sec
+                && now.st_ctimespec.tv_nsec == file.st_ctimespec.tv_nsec
+        }
+
+        // The swap itself changes ctime. Check the displaced file before allowing
+        // staging cleanup in case another writer changed the path during the swap.
+        func wasSwapped(to url: URL) -> Bool {
+            var now = stat()
+            return lstat(url.path, &now) == 0 && matches(now)
+        }
+
+        func retire(in lease: ModelDirectoryLease, keeping names: Set<String>) {
+            guard isCurrent(in: lease) else { return }
+            let name = receipt.filename
+            if owned && !names.contains(name.lowercased()) && unlinkat(lease.fd, name, 0) != 0 {
+                kbLog("model cleanup failed for prior GGUF (errno \(errno))")
+                return
+            }
+            // Retire the old claim even when the file now belongs to somebody else.
+            let folder = openat(lease.fd, ".asr-inventory", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard folder >= 0 else { return }
+            defer { close(folder) }
+            _ = unlinkat(folder, ModelDownloader.receiptName(for: receipt), 0)
+        }
     }
 
     /// Backfill installations that predate local receipts before publishing a new remote listing.
@@ -1005,6 +1063,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         var progress = 0.0
         var candidates: [URL]
         var task: URLSessionDownloadTask?
+        var previousVersions: [PreviousVersion] = []
         var lastError: Error?
 
         init(id: String, model: Model, staging: URL, lease: ModelDirectoryLease, onProgress: @escaping (Double) -> Void,
@@ -1140,22 +1199,62 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
         }
     }
 
+    private func installGGUF(_ current: Transfer, at dest: URL) throws {
+        guard let lease = current.lease else { throw CocoaError(.fileWriteUnknown) }
+        let model = current.model
+        let source = current.staging.appendingPathComponent(model.filename)
+        let directory = VoiceController.modelsDir
+        let receipts = Self.inventory(in: directory)
+        let previous = current.previousVersions.first { $0.receipt.filename == model.filename }
+
+        // Staging is on the same volume. An atomic swap leaves the old weights there until
+        // the receipt is committed. Without a verified owner even an existing regular
+        // file is off limits. RENAME_EXCL enforces this at the instant of the move.
+        var verified = stat()
+        guard lstat(source.path, &verified) == 0, verified.st_mode & S_IFMT == S_IFREG,
+              verified.st_size == model.sizeBytes else { throw CocoaError(.fileReadCorruptFile) }
+        if let previous {
+            guard previous.owned, receipts.contains(previous.receipt), previous.isCurrent(in: lease) else {
+                throw CocoaError(.fileWriteFileExists)
+            }
+        }
+        let flags = UInt32(previous == nil ? RENAME_EXCL : RENAME_SWAP)
+        guard renamex_np(source.path, dest.path, flags) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        do {
+            if let previous, !previous.wasSwapped(to: source) { throw CocoaError(.fileWriteFileExists) }
+            try Self.remember(model, in: directory)
+        } catch {
+            var now = stat()
+            if lstat(dest.path, &now) == 0, now.st_dev == verified.st_dev, now.st_ino == verified.st_ino {
+                if renamex_np(dest.path, source.path, flags) != 0 { kbLog("model rollback failed (errno \(errno))") }
+            }
+            Self.invalidateCatalogCache()
+            throw error
+        }
+        guard !current.previousVersions.isEmpty else { return }
+        let retained = Set(Self.catalogSnapshot.downloads.values.map { $0.filename.lowercased() })
+        for previous in current.previousVersions where previous.receipt.filename != model.filename && receipts.contains(previous.receipt) {
+            previous.retire(in: lease, keeping: retained)
+        }
+    }
+
     private func install(_ current: Transfer) {
-        let source = !current.model.hasModelDirectory
-            ? current.staging.appendingPathComponent(current.model.filename)
-            : current.staging
         do {
             let dest = try Self.installationURL(current.model.filename, in: VoiceController.modelsDir)
             let files = FileManager.default
-            if files.fileExists(atPath: dest.path) {
-                let isDirectory = try files.attributesOfItem(atPath: dest.path)[.type] as? FileAttributeType == .typeDirectory
-                guard isDirectory == current.model.hasModelDirectory else { throw CocoaError(.fileWriteFileExists) }
-                if isDirectory { try current.model.keepSidecars(from: dest, in: source) }
-                _ = try files.replaceItemAt(dest, withItemAt: source)
+            if !current.model.hasModelDirectory {
+                try installGGUF(current, at: dest)
+            } else if files.fileExists(atPath: dest.path) {
+                guard try files.attributesOfItem(atPath: dest.path)[.type] as? FileAttributeType == .typeDirectory else {
+                    throw CocoaError(.fileWriteFileExists)
+                }
+                try current.model.keepSidecars(from: dest, in: current.staging)
+                _ = try files.replaceItemAt(dest, withItemAt: current.staging)
             } else {
-                try files.moveItem(at: source, to: dest)
+                try files.moveItem(at: current.staging, to: dest)
             }
-            try Self.remember(current.model, in: VoiceController.modelsDir)
             Self.invalidateCatalogCache()
             kbLog("model downloaded+verified: \(current.model.id)")
             finishFamilyInstallation(current)
@@ -1290,20 +1389,28 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
     }
 
     func urlSession(_ s: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        let artifact = transferLock.withLock { () -> Artifact? in
+        let pending = transferLock.withLock { () -> (Artifact, Model)? in
             guard let current = transfer, downloadTask == current.task else { return nil }
             if let http = downloadTask.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                 failOrFallback(current, "HTTP \(http.statusCode)")
                 return nil
             }
-            return current.artifacts[current.index]
+            return (current.artifacts[current.index], current.model)
         }
-        guard let artifact else { return }
+        guard let (artifact, model) = pending else { return }
         let size = (try? location.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
         let verified = size.map(Int64.init) == artifact.size && Self.sha256(ofFileAt: location) == artifact.sha256
+        var previous: [PreviousVersion] = []
+        if verified && !model.hasModelDirectory {
+            let directory = VoiceController.modelsDir
+            previous = Self.inventory(in: directory)
+                .filter { $0.id == model.id }
+                .compactMap { PreviousVersion($0, in: directory) }
+        }
         transferLock.withLock {
             guard let current = transfer, downloadTask == current.task else { return }
             if verified {
+                current.previousVersions = previous
                 acceptArtifact(artifact, from: location, for: current)
             } else {
                 failOrFallback(current, "size or SHA-256 mismatch for \(artifact.filename)")
@@ -1314,6 +1421,10 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate {
     static func sha256(ofFileAt url: URL) -> String? {
         guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? fh.close() }
+        return sha256(of: fh)
+    }
+
+    private static func sha256(of fh: FileHandle) -> String? {
         var hasher = SHA256()
         do {
             while let chunk = try fh.read(upToCount: 1 << 20), !chunk.isEmpty {

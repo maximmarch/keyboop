@@ -1,6 +1,11 @@
 import AppKit
 import Sparkle
 
+if CommandLine.arguments.contains("--check-feed") {
+    print(UpdaterController.hasFeed ? "enabled" : "disabled")
+    exit(0)
+}
+
 // Only the external state of the updater is replaced; the staging, timers and
 // user/idle transitions come from the same UpdaterController as the app.
 final class AppSettings {
@@ -23,6 +28,17 @@ final class VoiceController {
 final class ModelDownloader {
     static let shared = ModelDownloader()
     var downloadingName: String?
+}
+final class PredictionRuntime {
+    static let shared = PredictionRuntime()
+    static let dictation = PredictionRuntime()
+    var isDownloading = false
+    var isImporting = false
+}
+final class SageRuntime {
+    static let shared = SageRuntime()
+    enum State { case ready, downloading(Double) }
+    var state = State.ready
 }
 enum HotkeyRecording { static var active = false }
 final class IdleMonitor {
@@ -71,6 +87,26 @@ AudioImporter.shared.isRunning = true
 IdleMonitor.shared.fire?()
 precondition(installs == 0)
 AudioImporter.shared.isRunning = false
+func expectDeferral(_ reason: String) {
+    let onIdle = IdleMonitor.shared.fire
+    IdleMonitor.shared.fire = nil
+    onIdle?()
+    precondition(installs == 0 && IdleMonitor.shared.fire != nil, reason)
+}
+ModelDownloader.shared.downloadingName = "asr"
+expectDeferral("ASR download")
+ModelDownloader.shared.downloadingName = nil
+for runtime in [PredictionRuntime.shared, PredictionRuntime.dictation] {
+    runtime.isDownloading = true
+    expectDeferral("GGUF download")
+    runtime.isDownloading = false
+    runtime.isImporting = true
+    expectDeferral("GGUF import")
+    runtime.isImporting = false
+}
+SageRuntime.shared.state = .downloading(1)
+expectDeferral("SAGE transfer still owns the files")
+SageRuntime.shared.state = .ready
 IdleMonitor.shared.fire?()
 precondition(installs == 1 && IdleMonitor.shared.fire == nil)
 updater.updateIsPrepared(version: "two", install: { installs += 1 })

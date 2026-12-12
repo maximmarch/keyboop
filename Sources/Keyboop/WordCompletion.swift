@@ -130,6 +130,17 @@ final class WordCompletion {
         let field: Field
         let session: UInt64
     }
+    private struct PersonalEditor: Equatable {
+        let pid: pid_t
+        let element: AXUIElement
+        init(_ field: Field) { pid = field.pid; element = field.element }
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.pid == rhs.pid && CFEqual(lhs.element, rhs.element)
+        }
+    }
+    private typealias PersonalTail = PersonalPredictionTail<PersonalEditor>
+    private var personalTail: PersonalTail?
+    private var learningScope: WebsiteContextProvider.LearningScope?
     private(set) var personalLearningEnabled = false
     private var learning = PendingPredictionLearning<PersonalAnchor>()
     private var learningEpoch: UInt64 = 0
@@ -163,8 +174,24 @@ final class WordCompletion {
     func cancelPersonalLearningContext() {
         learningEpoch &+= 1
         learning.cancel()
+        personalTail = nil
+        learningScope = nil
         manuallyTyped = ""
         personalForward = ""
+    }
+
+    private func enterLearningScope(_ scope: WebsiteContextProvider.LearningScope?) {
+        guard scope != learningScope else { return }
+        cancelPersonalLearningContext()
+        learningScope = scope
+    }
+
+    private static func observation(_ word: String, in field: Field, following: String = "",
+                                    tail: PersonalTail?) -> PersonalPredictionObservation? {
+        let start = field.position - following.utf16.count - word.utf16.count - 1
+        let context = tail?.context(editor: PersonalEditor(field), start: start) ?? []
+        return PersonalPredictionObservation.manual(word, in: field.before, startsAtFieldStart: field.startsAtFieldStart,
+                                                    followedBy: following, confirmedContext: context)
     }
 
     private func cacheScope(for field: Field, source: String) -> UUID {
@@ -221,8 +248,10 @@ final class WordCompletion {
     }
 
     // Called only for letters and a plain space that the engine lets through to the editor.
-    func observePersonalInput(_ text: String, isEligible: @escaping () -> Bool) {
+    func observePersonalInput(_ text: String, scope: WebsiteContextProvider.LearningScope,
+                              isEligible: @escaping () -> Bool) {
         guard personalLearningEnabled else { return }
+        enterLearningScope(scope)
         didPassPersonalKey = true
         let boundary = text == " "
         let typedWord = boundary ? manuallyTyped : ""
@@ -234,7 +263,7 @@ final class WordCompletion {
         }
 
         let pending = learning.pending
-        guard pending != nil || (2...32).contains(typedWord.count) else { return }
+        guard pending != nil || (1...32).contains(typedWord.count) else { return }
         if pending != nil {
             personalForward += text
             if personalForward.utf16.count > 128 {
@@ -249,10 +278,12 @@ final class WordCompletion {
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(boundary ? 80 : 20)) { [weak self] in
             guard let self, self.learningEpoch == epoch, isEligible(),
                   let session = PersonalPredictionStore.shared.session,
-                  let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+                  let front = NSWorkspace.shared.frontmostApplication, front.bundleIdentifier == scope.bundleID else { return }
+            let pid = front.processIdentifier
+            let tail = self.personalTail
             let verifiesPending = pending?.anchor.session == session && !appended.isEmpty &&
                 self.learning.pending?.observation.id == pending?.observation.id && self.personalForward == appended
-            let checksWord = (2...32).contains(typedWord.count) && self.manualBoundary == boundaryNumber
+            let checksWord = (1...32).contains(typedWord.count) && self.manualBoundary == boundaryNumber
             let laterTyping = checksWord ? self.manuallyTyped : ""
             guard verifiesPending || checksWord else { return }
             self.worker.async { [weak self] in
@@ -261,9 +292,7 @@ final class WordCompletion {
                                                                                         to: current, text: appended)
                 let word = current.flatMap { field -> PersonalPredictionObservation? in
                     guard checksWord, field.after.isEmpty || field.after.first?.isNewline == true else { return nil }
-                    return PersonalPredictionObservation.manual(typedWord, in: field.before,
-                                                                 startsAtFieldStart: field.startsAtFieldStart,
-                                                                 followedBy: laterTyping)
+                    return Self.observation(typedWord, in: field, following: laterTyping, tail: tail)
                 }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.learningEpoch == epoch, isEligible() else { return }
@@ -271,10 +300,15 @@ final class WordCompletion {
                        self.learning.pending?.observation.id == pending.observation.id {
                         self.personalForward = ""
                         if let accepted = self.learning.advance(pending.observation.id, verified: forwardConfirmed) {
-                            self.savePersonalObservation(accepted, session: session)
+                            self.savePersonalObservation(accepted, session: session, scope: scope)
                         }
                     }
-                    if let word, self.manualBoundary == boundaryNumber { self.savePersonalObservation(word, session: session) }
+                    if checksWord, self.manualBoundary == boundaryNumber {
+                        guard let word, let current else { self.personalTail = nil; return }
+                        self.personalTail = PersonalTail(editor: PersonalEditor(current),
+                            end: current.position - laterTyping.utf16.count, observation: word)
+                        self.savePersonalObservation(word, session: session, scope: scope)
+                    }
                 }
             }
         }
@@ -287,8 +321,13 @@ final class WordCompletion {
                                             newPosition: current.position)
     }
 
-    private func savePersonalObservation(_ observation: PersonalPredictionObservation, session: UInt64) {
-        worker.async { PersonalPredictionStore.shared.record(observation, session: session) }
+    private func savePersonalObservation(_ observation: PersonalPredictionObservation, session: UInt64,
+                                         scope: WebsiteContextProvider.LearningScope) {
+        guard observation.word.count >= 2 else { return }
+        worker.async {
+            guard WebsiteContextProvider.shared.learningScope(in: scope.bundleID) == scope else { return }
+            PersonalPredictionStore.shared.record(observation, session: session)
+        }
     }
 
     func continueTyping(_ characters: String, isEligible: @escaping (Trigger) -> Bool) -> Bool {
@@ -482,7 +521,8 @@ final class WordCompletion {
 
     // Freeze the displayed phrase before touching the field. Late streaming updates and watchers
     // from its original request cannot replace the tail while an accepted word is being inserted.
-    func accept(_ mode: PredictionPhrase.Acceptance, isEligible: @escaping (Trigger) -> Bool,
+    func accept(_ mode: PredictionPhrase.Acceptance, scope: WebsiteContextProvider.LearningScope?,
+                isEligible: @escaping (Trigger) -> Bool,
                 finished: @escaping (Insertion) -> Void) -> Bool {
         if let pendingTail, isEligible(pendingTail.original.trigger),
            Self.keyboardLayoutID() == pendingTail.original.inputSource {
@@ -491,14 +531,14 @@ final class WordCompletion {
             let visibleRemainder = String(pendingTail.original.displayedSuffix.dropFirst(pendingTail.typed.count))
             guard mode == .word || !visibleRemainder.isEmpty else { return false }
             deferredAccept = { [weak self] in
-                _ = self?.acceptPresented(mode, visibleLimit: visibleRemainder, isEligible: isEligible, finished: finished)
+                _ = self?.acceptPresented(mode, scope: scope, visibleLimit: visibleRemainder, isEligible: isEligible, finished: finished)
             }
             return true
         }
-        return acceptPresented(mode, visibleLimit: nil, isEligible: isEligible, finished: finished)
+        return acceptPresented(mode, scope: scope, visibleLimit: nil, isEligible: isEligible, finished: finished)
     }
 
-    private func acceptPresented(_ mode: PredictionPhrase.Acceptance, visibleLimit: String?,
+    private func acceptPresented(_ mode: PredictionPhrase.Acceptance, scope: WebsiteContextProvider.LearningScope?, visibleLimit: String?,
                                  isEligible: @escaping (Trigger) -> Bool, finished: @escaping (Insertion) -> Void) -> Bool {
         guard let candidate = suggestion, isEligible(candidate.trigger),
               Self.keyboardLayoutID() == candidate.inputSource else { return false }
@@ -510,10 +550,16 @@ final class WordCompletion {
         invalidate()
         let current = WordCompletionRequest()
         request = current
-        let learn = personalLearningEnabled && candidate.replyContext == nil
+        let learn = personalLearningEnabled && candidate.replyContext == nil && scope != nil
+        enterLearningScope(learn ? scope : nil)
+        let verifiedTail = personalTail
         let epoch = learningEpoch
         worker.async { [weak self] in
-            let session = learn ? PersonalPredictionStore.shared.session : nil
+            let session = scope.flatMap { scope -> UInt64? in
+                guard learn, NSRunningApplication(processIdentifier: candidate.field.pid)?.bundleIdentifier == scope.bundleID,
+                      WebsiteContextProvider.shared.learningScope(in: scope.bundleID) == scope else { return nil }
+                return PersonalPredictionStore.shared.session
+            }
             let result = Self.insert(candidate, chunk: accepted.insertion, request: current)
             var next: Suggestion?
             if case .confirmed = result?.insertion, !accepted.remainder.isEmpty {
@@ -523,7 +569,7 @@ final class WordCompletion {
                 result?.field.flatMap { field in
                     let words = (candidate.prefix + accepted.insertion).split(separator: " ")
                     guard let last = words.last else { return nil }
-                    return PersonalPredictionObservation.manual(String(last), in: field.before, startsAtFieldStart: field.startsAtFieldStart)
+                    return Self.observation(String(last), in: field, tail: verifiedTail)
                 }
             }
             let tail = next
@@ -534,12 +580,14 @@ final class WordCompletion {
                     self.recordAcceptance(candidate, insertion: accepted.insertion)
                 }
                 if self.learningEpoch == epoch, learn {
-                    if valid, let observation, let session, let newField = result?.field,
+                    if valid, let scope, WebsiteContextProvider.shared.learningScope(in: scope.bundleID) == scope,
+                       let observation, let session, let newField = result?.field,
                        PersonalPredictionStore.shared.session == session {
                         let anchor = PersonalAnchor(field: newField, session: session)
                         if let last = self.learning.accepted(observation, at: anchor, follows: {
                             $0.session == session && $0.field.matches(candidate.field)
-                        }) { self.savePersonalObservation(last, session: session) }
+                        }) { self.savePersonalObservation(last, session: session, scope: scope) }
+                        self.personalTail = PersonalTail(editor: PersonalEditor(newField), end: newField.position, observation: observation)
                         self.manuallyTyped = ""
                         self.personalForward = ""
                     } else {

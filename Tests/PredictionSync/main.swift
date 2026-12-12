@@ -7,6 +7,20 @@ func wait(_ condition: () -> Bool) {
 }
 
 final class ObservedDefaults: UserDefaults {
+    var whileReadingPersonal: (() -> Void)?
+    private var personalChecks = 0
+    override func bool(forKey key: String) -> Bool {
+        let value = super.bool(forKey: key)
+        if key == "personalPredictionEnabled", !Thread.isMainThread, let whileReadingPersonal {
+            personalChecks += 1
+            // First check starts the exchange. The next guards a file read after the cache probe.
+            if personalChecks == 2 {
+                self.whileReadingPersonal = nil
+                whileReadingPersonal()
+            }
+        }
+        return value
+    }
     // Schedule a real editor write immediately after the worker takes its main-thread snapshot.
     var afterGlossaryRead: (() -> Void)?
     override func string(forKey key: String) -> String? {
@@ -119,6 +133,20 @@ precondition(b.history.localSnapshot()?.nextWord(after: ["проект"]) == nil
 let bPersonal = bFiles.appendingPathComponent(b.id.uuidString + ".personal.json")
 let exported = try String(contentsOf: bPersonal, encoding: .utf8)
 precondition(!exported.contains("Кассиопея"))
+// Only the final word was typed. Text already present in this field could be a
+// pasted message, a snippet or a dictation with the trailing-space option.
+let typed = PersonalPredictionObservation.manual("готов", in: "Проект Кассиопея готов ", startsAtFieldStart: true)!
+b.history.record(typed, session: b.history.session!)
+b.prefs.whileReadingPersonal = {
+    b.history.record(PersonalPredictionObservation(word: "макет", context: ["готов"])!, session: b.history.session!)
+}
+b.run()
+let afterDictation = try String(contentsOf: bPersonal, encoding: .utf8).lowercased()
+precondition(b.prefs.whileReadingPersonal == nil && afterDictation.contains("макет"),
+             "an edit made while reading peer files must reach this publication")
+precondition(afterDictation.contains("готов") && !afterDictation.contains("кассиопея") &&
+             !afterDictation.contains("проект"), "field-sourced dictation leaked to the shared history")
+print("PASS sharing a typed word excludes unrelated AX field content")
 b.sync.setSharesPersonal(false); b.done()
 precondition(b.history.snapshot()?.nextWord(after: ["проект"]) == nil && !fm.fileExists(atPath: bPersonal.path))
 a.sync.setSharesPersonal(false); a.done()

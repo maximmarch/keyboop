@@ -6,6 +6,7 @@ final class SnippetFormController: NSObject, NSWindowDelegate, NSTextFieldDelega
     private let snippet: SnippetV2
     private let fields: [SnippetField]
     private var values: [String: String]
+    private var displayedPreview: SnippetRenderResult?
     private let onConfirm: (String) -> Void
     private let onCancel: () -> Void
 
@@ -92,6 +93,7 @@ final class SnippetFormController: NSObject, NSWindowDelegate, NSTextFieldDelega
     }
 
     private func wipeInMemoryValues() {
+        displayedPreview = nil
         values.removeAll()
         for (_, tf) in textControls { tf.stringValue = "" }
         for (_, tv) in multilineControls { tv.string = "" }
@@ -418,6 +420,7 @@ final class SnippetFormController: NSObject, NSWindowDelegate, NSTextFieldDelega
 
     private func updatePreviewAndValidation() {
         let result = currentRenderResult()
+        displayedPreview = result
         previewTextView.string = result.text
 
         var notes: [String] = []
@@ -443,9 +446,8 @@ final class SnippetFormController: NSObject, NSWindowDelegate, NSTextFieldDelega
 
     @objc private func insertClicked() {
         guard !finished else { return }
-        let result = currentRenderResult()
-        guard result.canInsert else {
-            updatePreviewAndValidation()
+        // Clipboard and time may have changed since the last field update.
+        guard let result = displayedPreview, result.canInsert else {
             NSSound.beep()
             return
         }

@@ -35,8 +35,11 @@ struct HistoryEntry: Codable, Equatable {
     var recoveredSegments: [String]? = nil
     /// Live ASR may have heard words that never reached disk. Keep them across subsequent disk retries.
     var earlierCallText: String? = nil
+    /// A complete live transcript may have only a subset of the original audio.
+    var partialAudioSegments: [String]? = nil
 
     var callCoverage: [String]? {
+        if let partialAudioSegments { return partialAudioSegments }
         if let recoveredSegments { return recoveredSegments }
         // Historical releases recorded a live partial with a localized source label only.
         guard kind == .call, let app, app.hasSuffix(" (неполная запись)") || app.hasSuffix(" (partial recording)") else { return nil }
@@ -51,7 +54,7 @@ struct HistoryEntry: Codable, Equatable {
 }
 
 extension HistoryEntry {
-    private enum CodingKeys: String, CodingKey { case date, text, audio, wave, audioDuration, kind, app, sessionID, recoveredSegments, earlierCallText }
+    private enum CodingKeys: String, CodingKey { case date, text, audio, wave, audioDuration, kind, app, sessionID, recoveredSegments, earlierCallText, partialAudioSegments }
 
     /// Чтение написано руками ради одного: неизвестное значение `kind` из более новой версии
     /// читается как nil (диктовка), а не роняет ВСЮ историю. `VoiceHistory.load()` оборачивает
@@ -69,6 +72,7 @@ extension HistoryEntry {
         sessionID = try c.decodeIfPresent(String.self, forKey: .sessionID)
         recoveredSegments = try c.decodeIfPresent([String].self, forKey: .recoveredSegments)
         earlierCallText = try c.decodeIfPresent(String.self, forKey: .earlierCallText)
+        partialAudioSegments = try c.decodeIfPresent([String].self, forKey: .partialAudioSegments)
     }
 }
 
@@ -146,10 +150,22 @@ enum HistoryPolicy {
         guard entry.kind == .call, let id = entry.sessionID,
               let index = entries.firstIndex(where: { $0.kind == .call && $0.sessionID == id }) else { return nil }
         let existing = entries[index]
-        if let coverage = entry.recoveredSegments {
-            // Never downgrade a complete card or discard earlier (disjoint) salvaged segments.
-            guard let previous = existing.callCoverage, Set(previous).isSubset(of: Set(coverage)) else { return entries }
+        if let coverage = entry.recoveredSegments, let previous = existing.callCoverage {
+            // Never discard earlier (disjoint) salvaged segments.
+            guard Set(previous).isSubset(of: Set(coverage)) else { return entries }
             if Set(previous) == Set(coverage), existing.audio != nil || entry.audio == nil { return entries }
+        }
+        if existing.partialAudioSegments != nil || (existing.callCoverage == nil && entry.recoveredSegments != nil) {
+            // Only extend the audio. A re-transcription of the readable pieces
+            // cannot stand in for words the microphone captured live.
+            guard allowAudio, entry.audio != nil, entry.recoveredSegments?.isEmpty != true,
+                  existing.audio == nil || existing.partialAudioSegments != nil else { return entries }
+            var updated = entries
+            updated[index].audio = entry.audio
+            updated[index].wave = entry.wave
+            updated[index].audioDuration = entry.audioDuration
+            updated[index].partialAudioSegments = entry.recoveredSegments
+            return updated
         }
         if let previous = existing.callCoverage {
             // Do not relabel an older, shorter clip as complete if encoding its replacement failed.

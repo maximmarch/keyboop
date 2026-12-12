@@ -46,8 +46,7 @@ for glyph in [nfd, "😀", family, tooLong] {
 check(TextEventUnits.range(before: 1, removing: 0, in: "😀") == nil, "reject caret in surrogate pair")
 
 // Build the actual pairs used by the event tap. The sink only reads their payload.
-if let source = CGEventSource(stateID: .privateState),
-   CGEvent(keyboardEventSource: source, virtualKey: 51, keyDown: true) != nil {
+if CGEvent(keyboardEventSource: nil, virtualKey: 51, keyDown: true) != nil {
     let packed = "01234567890" + family + nfd + "😀"
     var events: [CGEvent] = []
     check(TextReplacer.replaceInline(deleteCount: 1, with: packed, post: { events.append($0) }), "build inline edit")
@@ -321,4 +320,5 @@ do {
         check(delimiter.consumesKey && delimiter.editorSuffix == original, "form navigation keys never submit the editor")
     }
 }
+checkReplacementSafety()
 print("Input safety: \(assertions) checks passed")

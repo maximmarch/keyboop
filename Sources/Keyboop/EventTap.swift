@@ -361,11 +361,21 @@ final class EventTap {
 
     /// The original key may no longer match the release after a preference change.
     func checkHeldVoice(tapAvailable: Bool = true) {
+        if !AppSettings.shared.voiceEnabled {
+            // VoiceGate.disable() tears down capture independently of the tap. Also
+            // forget any armed key, even when no release arrives while disabled.
+            voiceActive = false
+            voiceActiveFromAI = false
+            voiceModArmed = false
+            voiceComboArmed = false
+            voiceKeyArmed = false
+            return
+        }
         guard VoiceHoldBinding.shouldEnd(heldBinding, tapAvailable: tapAvailable) else { return }
         voiceActive = false
         voiceActiveFromAI = false
         VoiceGate.set(false)
-        onMain { [weak self] in self?.handler?.handleVoiceAbort() }
+        VoiceGate.enqueue { [weak self] in self?.handler?.handleVoiceAbort() }
     }
 
     private func teardown() {
@@ -387,7 +397,7 @@ final class EventTap {
         // Invalidate before a following keyboard marker reaches this same tap. The
         // global AppKit monitor handling UI and buffer updates is asynchronous.
         if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
-            TextReplacer.Target.invalidateFocus()
+            TextReplacer.Target.invalidateForMouseDown(event)
             return Unmanaged.passUnretained(event)
         }
         // Инструментовка: если колбэк вдруг стал медленным — увидим это ДО того, как система вырубит
@@ -602,7 +612,7 @@ final class EventTap {
                 voiceActive = false
                 VoiceGate.set(false)
                 kbLog("voice: Fn+клавиша (\(keyCode)) — это системное сочетание, запись отменяю")
-                onMain { [weak self] in self?.handler?.handleVoiceAbort() }
+                VoiceGate.enqueue { [weak self] in self?.handler?.handleVoiceAbort() }
                 return Unmanaged.passUnretained(event)
             }
             // Escape во время диктовки — отмена (если включено). Глотаем Esc, чтобы он не
@@ -624,7 +634,7 @@ final class EventTap {
                 return Unmanaged.passUnretained(event)   // отдаём системе: вдруг это чей-то аккорд
             }
             if keyCode == 53, s.escCancelsDictation, VoiceController.shared.isRecording {
-                onMain { VoiceController.shared.cancel() }
+                VoiceGate.enqueue { VoiceController.shared.cancel() }
                 if s.voiceHoldMode == "toggle" { voiceKeyArmed = false } else { voiceActive = false }
                 return swallowDown(keyCode)
             }
@@ -718,7 +728,7 @@ final class EventTap {
                     } else if !voiceActive {
                         heldBinding = VoiceHoldBinding.current(ai: false); voiceActive = true
                         VoiceGate.set(true)          // синхронно: следующий тап сразу видит активность
-                        onMain { [weak self] in self?.handler?.handleVoiceBegin() }
+                        VoiceGate.enqueue { [weak self] in self?.handler?.handleVoiceBegin() }
                     }
                 }
                 return swallowDown(keyCode)   // глотаем ВСЕГДА (вкл. autorepeat) — чтобы клавиша не печаталась
@@ -733,7 +743,7 @@ final class EventTap {
                         heldBinding = VoiceHoldBinding.current(ai: true); voiceActive = true
                         voiceActiveFromAI = true
                         VoiceGate.set(true)
-                        onMain { [weak self] in self?.handler?.handleVoiceAIBegin() }
+                        VoiceGate.enqueue { [weak self] in self?.handler?.handleVoiceAIBegin() }
                     }
                 }
                 return swallowDown(keyCode)
@@ -888,7 +898,7 @@ final class EventTap {
                 if s.voiceHoldMode != "toggle", voiceActive, !voiceActiveFromAI {
                     voiceActive = false
                     VoiceGate.set(false)
-                    onMain { [weak self] in self?.handler?.handleVoiceEnd() }
+                    VoiceGate.enqueue { [weak self] in self?.handler?.handleVoiceEnd() }
                 }
             }
             if voiceActiveFromAI, s.voiceEnabled, s.voicePostProcessHotkeyEnabled,
@@ -897,7 +907,7 @@ final class EventTap {
                 if s.voiceHoldMode != "toggle", voiceActive {
                     voiceActive = false
                     VoiceGate.set(false)
-                    onMain { [weak self] in self?.handler?.handleVoiceEnd() }
+                    VoiceGate.enqueue { [weak self] in self?.handler?.handleVoiceEnd() }
                 }
             }
             // ПАРНОСТЬ: глотаем отпускание ровно тех клавиш, чьё нажатие проглотили мы сами.
@@ -1074,7 +1084,7 @@ final class EventTap {
             if !relevantMods(flags).subtracting(vm).isEmpty {
                 voiceActive = false; VoiceGate.set(false)
                 kbLog("voice: к удерживаемому модификатору добавили другой — это аккорд, запись обрываю")
-                onMain { [weak self] in self?.handler?.handleVoiceEnd() }
+                VoiceGate.enqueue { [weak self] in self?.handler?.handleVoiceEnd() }
             }
         }
         // Voice modkey-hold (напр. удержание правого ⌥ = keyCode 61): зажал → запись, отпустил → стоп.
@@ -1109,10 +1119,10 @@ final class EventTap {
             } else {
                 if down && !voiceActive && soloVoiceTap {
                     heldBinding = VoiceHoldBinding.current(ai: false); voiceActive = true; VoiceGate.set(true)
-                    onMain { [weak self] in self?.handler?.handleVoiceBegin() }
+                    VoiceGate.enqueue { [weak self] in self?.handler?.handleVoiceBegin() }
                 } else if !down && voiceActive {
                     voiceActive = false; VoiceGate.set(false)
-                    onMain { [weak self] in self?.handler?.handleVoiceEnd() }
+                    VoiceGate.enqueue { [weak self] in self?.handler?.handleVoiceEnd() }
                 }
             }
             // ⚠️ НЕ ВЫХОДИТЬ ИЗ ФУНКЦИИ ПОСЛЕ ЭТОГО БЛОКА (фикс 28.08.2026, отзыв #204). Здесь
@@ -1158,14 +1168,14 @@ final class EventTap {
                     if s.voiceHoldMode == "toggle" { toggleVoice() }
                     else if !voiceActive {
                         heldBinding = VoiceHoldBinding.current(ai: false); voiceActive = true; VoiceGate.set(true)
-                        onMain { [weak self] in self?.handler?.handleVoiceBegin() }
+                        VoiceGate.enqueue { [weak self] in self?.handler?.handleVoiceBegin() }
                     }
                 }
             } else if voiceComboArmed {
                 voiceComboArmed = false
                 if s.voiceHoldMode != "toggle", voiceActive {
                     voiceActive = false; VoiceGate.set(false)
-                    onMain { [weak self] in self?.handler?.handleVoiceEnd() }
+                    VoiceGate.enqueue { [weak self] in self?.handler?.handleVoiceEnd() }
                 }
             }
             // Провал ВНИЗ, к хоткею конверсии. См. предупреждение над блоком.
@@ -1295,9 +1305,9 @@ final class EventTap {
         // А сами begin/end тянут аудио-teardown, NSSound и RMS-свёртку — их на main (см. VoiceGate).
         voiceActiveFromAI = false
         let wasActive = VoiceGate.flip()
-        if wasActive { onMain { [weak self] in self?.handler?.handleVoiceEnd() } }
-        else if forcePostProcess { onMain { [weak self] in self?.handler?.handleVoiceAIBegin() } }
-        else         { onMain { [weak self] in self?.handler?.handleVoiceBegin() } }
+        if wasActive { VoiceGate.enqueue { [weak self] in self?.handler?.handleVoiceEnd() } }
+        else if forcePostProcess { VoiceGate.enqueue { [weak self] in self?.handler?.handleVoiceAIBegin() } }
+        else         { VoiceGate.enqueue { [weak self] in self?.handler?.handleVoiceBegin() } }
         voiceActive = !wasActive
     }
 

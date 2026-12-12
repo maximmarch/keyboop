@@ -65,6 +65,14 @@ enum Changelog {
     static let releases: [Release] = [
         Release(version: nil,
             ru: [
+                "При отключении диктовки микрофон выключается. Если во время диктовки сменить сервер постобработки, текущий текст на новый адрес не отправится.",
+                "После нажатия ✓ диктовка вставляется в исходное поле, если оно не изменилось. Если редактор принял только часть фразы, полный текст можно найти в истории, а при выключенной истории — скопировать с индикатора.",
+                "В Chrome Keyboop учится, только когда расширение подтверждает, что активно обычное окно. При запоминании сочетаний слов Keyboop пропускает текст из буфера обмена и диктовок.",
+                "При переименовании сниппета сохраняются его поля и настройки приватности. Вставляется текст из предпросмотра, даже если буфер обмена изменился.",
+                "Диктовка сохраняет единицы измерения и повторы цифр в кодах. Корректура отклоняет замены, которые меняют смысл ограничений вроде «не более пяти».",
+                "Увеличение срока хранения не возвращает истёкшие записи. В истории звонков видно, если удалось восстановить только часть аудио.",
+                "При удалении модели GGUF соседние файлы остаются на месте. Автоматическое обновление ждёт окончания загрузки и импорта моделей.",
+                "Если вложение к отзыву не дошло, можно повторно отправить исходный файл без дубликата отзыва.",
                 "Диктовки вставляются в порядке записи. Если поле изменилось, готовый текст можно забрать отдельно. Автозамена проверяет текст у курсора перед удалением.",
                 "Исправлены остановка записи звонков, импорт аудио и восстановление модели с посторонними файлами в её папке. Тихое обновление ждёт завершения записи.",
                 "В разделе «Модели» у GigaAM v4 и GigaAM Multilingual v2 теперь по одной строке. Keyboop сам выбирает пакет для CPU или GPU. Веса устанавливаются отдельно от приложения.",
@@ -72,6 +80,14 @@ enum Changelog {
                 "Потоковые пакеты обеих GigaAM обрабатывают речь порциями по 640 мс и дописывают последние слова при отпускании клавиши. Для смешанной диктовки у Multilingual v2 есть режим «Русский + английский»."
             ],
             en: [
+                "Turning dictation off stops the microphone. If you switch post-processing servers during dictation, the current text won’t go to the new server.",
+                "Clicking ✓ inserts the dictation in the original field if it hasn’t changed. If the editor accepts only part of a phrase, you can get the full text from history or copy it from the indicator when history is off.",
+                "In Chrome, Keyboop learns only when the extension confirms a regular window is active. Keyboop skips pasted and dictated text when learning word combinations.",
+                "Renaming a snippet preserves its fields and privacy settings. The text you preview is the text you insert, even if the clipboard changes.",
+                "Dictation keeps units and repeated digits in codes. Proofreading rejects changes to limits such as “no more than five.”",
+                "Extending the retention period keeps expired entries out of history. Call history shows when only part of the audio was recovered.",
+                "Removing a GGUF model leaves neighboring files intact. Automatic updates wait for model downloads and imports to finish.",
+                "If a feedback attachment fails to upload, you can retry the original file without sending the message twice.",
                 "Dictations arrive in recording order. When focus moves you can recover the text. Automatic replacements verify the text at the caret before deleting.",
                 "Fixed call capture shutdown, audio import and speech model repair in folders with personal files. Silent updates wait for recording to finish.",
                 "GigaAM v4 and GigaAM Multilingual v2 each have one entry in Models. Keyboop selects the CPU or GPU package for your Mac and installs the weights separately from the app.",

@@ -166,7 +166,7 @@ final class PredictionSync {
         timer?.invalidate()
         timer = nil
         importedDigest = nil
-        history.setPeerHistory(nil)
+        history.clearPeerHistory()
         lastSuccess = nil
         status = enabled ? "sync.waiting" : "sync.off"
         notify()
@@ -189,7 +189,7 @@ final class PredictionSync {
         let token = lock.withLock { generation }
         let personal = personalAllowed
         if personal && enabled { history.setEnabled(true) }
-        else { importedDigest = nil; history.setPeerHistory(nil) }
+        else { importedDigest = nil; history.clearPeerHistory() }
         worker.async {
             // Each old folder retries independently, even when preference sync is paused.
             for withdrawal in withdrawals {
@@ -307,8 +307,7 @@ final class PredictionSync {
         let urls = try folder.files(suffix: Self.historySuffix, excluding: priorWriters)
         let files = try stamps(urls)
         let now = ProcessInfo.processInfo.systemUptime
-        let local = history.versionedLocalSnapshot()
-        if let local, let cache = lastPersonal, cache.generation == token,
+        if let local = history.versionedLocalSnapshot(), let cache = lastPersonal, cache.generation == token,
            cache.version == local.version, files == cache.files, now - cache.checked < 300,
            DispatchQueue.main.sync(execute: { importedDigest != nil && importedSession == history.session }) {
             return true
@@ -334,16 +333,33 @@ final class PredictionSync {
                 return value
             }
             let peers = histories.isEmpty ? nil : PersonalPredictionHistory.combined(histories)
-            DispatchQueue.main.sync {
-                if allowed() {
-                    history.setPeerHistory(peers)
-                    importedSession = history.session
-                    importedDigest = fingerprint
+            let update = history.preparePeerHistory(peers)
+            let committed = DispatchQueue.main.sync {
+                guard allowed() else { return false }
+                guard history.installPeerHistory(update) else {
+                    // A local edit won the race. Take a fresh snapshot on the next pass.
+                    if history.session != nil { rerun = true }
+                    return false
+                }
+                importedSession = history.session
+                importedDigest = fingerprint
+                return true
+            }
+            guard committed else { return false }
+        }
+        // Peer reads and merges can take longer than a local edit. Export a
+        // fresh local-only snapshot, and never republish another Mac's examples.
+        if let local = history.versionedLocalSnapshot() {
+            let canPublish = {
+                guard allowed(), let latest = self.history.versionedLocalSnapshot() else { return false }
+                return latest.session == local.session && latest.version == local.version
+            }
+            defer {
+                if !canPublish(), allowed(), history.session != nil {
+                    DispatchQueue.main.sync { if active(token) { rerun = true } }
                 }
             }
-        }
-        // Never republish words learned on another Mac.
-        if allowed(), let local {
+            guard canPublish() else { return false }
             if let cache = lastPersonal, cache.generation == token, cache.version == local.version,
                let source, Data(SHA256.hash(data: source)) == cache.publishedDigest {
                 lastPersonal = (token, local.version, files, now, cache.publishedDigest)
@@ -353,7 +369,8 @@ final class PredictionSync {
             encoder.outputFormatting = .sortedKeys
             let data = try encoder.encode(local.history)
             guard data.count <= 16_000_000 else { throw CocoaError(.fileWriteOutOfSpace) }
-            if data != source { try folder.write(data, to: own, allowed: allowed) }
+            if data != source { try folder.write(data, to: own, allowed: canPublish) }
+            guard canPublish() else { return false }
             lastPersonal = (token, local.version, files, now, Data(SHA256.hash(data: data)))
             return true
         }

@@ -49,6 +49,9 @@ final class TranscribeBridge {
     private(set) var supportsLongForm = false
     private var nativeStreaming = false
     var supportsStreaming: Bool { gigaAM?.supportsStreaming ?? nativeStreaming }
+    /// A failed GPU → CPU reload leaves the bridge alive but without a usable session.
+    /// Only read on the same serial queue that runs recognition.
+    var isReady: Bool { gigaAM != nil || (model != nil && session != nil) }
     private(set) var acceptsWhisperExt = false
     private(set) var effectiveMaxAudioMs: Int64 = 0
 

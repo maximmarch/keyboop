@@ -8,6 +8,7 @@ final class Engine: EventTapHandler {
     let layout = LayoutManager()
     private let buffer = KeystrokeBuffer()
     private var inlineWordFocus: UInt64?
+    private var returnConfirmation: TextReplacer.Target.BoundaryConfirmation?
     private let eventTap = EventTap()
     let wordCompletion = WordCompletion()
     private var sageTypingMode: SageTypingMode = .off
@@ -49,7 +50,7 @@ final class Engine: EventTapHandler {
         NSSpellChecker.isAutomaticPeriodSubstitutionEnabled
     }
 
-    private var pendingTypographyAfterFlight = false
+    private var pendingTypographyAfterFlight: TextReplacer.Target?
 
     /// Единая точка завершения полёта синтетики (все completion'ы конверсий).
     private func resetAfterCancelledReplacement() {
@@ -77,13 +78,13 @@ final class Engine: EventTapHandler {
             buffer.clear()
             TypographyCoordinator.shared.resetContext()
             inFlightRealKeys = 0
-            pendingTypographyAfterFlight = false
+            pendingTypographyAfterFlight = nil
         }
         muted = false
         drainPendingManual()
-        if pendingTypographyAfterFlight {
-            pendingTypographyAfterFlight = false
-            runTypographyTypingPassIfNeeded()
+        if let target = pendingTypographyAfterFlight {
+            pendingTypographyAfterFlight = nil
+            runTypographyTypingPassIfNeeded(target: target)
         }
     }
     /// Когда muted подняли — для сторожа застревания (репорт 24.07: «конверсия перестаёт работать,
@@ -478,6 +479,7 @@ final class Engine: EventTapHandler {
             ) { [weak self] note in
                 guard let self else { return }
                 self.liveFixLast = ""
+                self.wordCompletion.cancelPersonalLearningContext()
                 let startedAt = (note.userInfo?["startedAt"] as? TimeInterval) ?? 0
                 if self.lastRealKeyAt > startedAt {
                     self.buffer.invalidateGroupHistory()
@@ -719,6 +721,7 @@ final class Engine: EventTapHandler {
                 UndoLearner.shared.resetContext()    // ⌥⌫/⌘⌫ стёрли слово/строку — контекст потерян
             } else {
                 buffer.backspace()
+                prepareReturnCheck()
                 TypographyCoordinator.shared.applyBackspace(eraseAllWord: false)
                 wordEdited = true                    // юзер правит слово внутри → live-fix молчит до границы
                 if caretJumpedSinceClear { backspaceSinceJump = true }   // правка после клика, см. задачу 187
@@ -817,9 +820,15 @@ final class Engine: EventTapHandler {
             // Space/Tab/Enter — тоже реальный текстовый ввод. Раньше Fence B видел только буквы,
             // поэтому второй пробел внутри синтетической замены оставлял модель буфера ложной.
             if muted { inFlightRealKeys += 1 }
+            if keyCode == 36 {
+                // Even when the AX probe has not finished, Return belongs to the
+                // editor now. A delayed correction might target its next message.
+                returnConfirmation = nil
+                FocusLayoutPredictor.shared.schedulePredict(reason: .focusKey, delay: 0.09)
+                return false
+            }
             // Авто-раскладка срабатывает только по разрешённым клавишам-триггерам.
             var autoTrigger = (keyCode == 49 && settings.triggerSpace)
-                           || (keyCode == 36 && settings.triggerEnter)
                            || (keyCode == 48 && settings.triggerTab)
             // ⚠️ ЧИТАЕМ КЭШИ, А НЕ NSWorkspace (01.08). Мы внутри колбэка тапа, а `frontmostIsDevApp`
             // и `frontmostAppMode` оба дёргают `NSWorkspace.shared.frontmostApplication` — это
@@ -851,8 +860,10 @@ final class Engine: EventTapHandler {
                 && !Pause.active
                 && ctx.effectiveTypoFix
             let tBoundary = ProcessInfo.processInfo.systemUptime
+            let boundaryFocus = TextReplacer.Target.currentGeneration.focus
+            let typographyTarget = ctx.effectiveTypography && !Pause.active ? TextReplacer.Target.capture(readCaret: false) : nil
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-                guard let self = self else { return }
+                guard let self, boundaryFocus == TextReplacer.Target.currentGeneration.focus else { return }
                 // Замер: планировали +30мс; всё сверх — очередь main-потока (репорт «стало дольше»).
                 let lag = Int((ProcessInfo.processInfo.systemUptime - tBoundary) * 1000)
                 if lag > 45 { kbLog("boundary: конверсия стартовала +\(lag)мс от границы (main-поток был занят)") }
@@ -871,12 +882,12 @@ final class Engine: EventTapHandler {
                     return
                 }
                 if !canAutoAtBoundary {
-                    if canTypoOnlyAtBoundary, let item = self.buffer.wordForConversion(completedOnly: true) {
+                    if canTypoOnlyAtBoundary, !self.muted, !Pause.active,
+                       let item = self.buffer.wordForConversion(completedOnly: true) {
                         self.fixTwoLeadingCaps(word: item.word, item: item)
-                        self.fixTypo(word: item.word, item: item)
+                        if !self.muted { self.fixTypo(word: item.word, item: item) }
                     }
-                    self.pendingTypographyAfterFlight = self.muted
-                    if !self.muted { self.runTypographyTypingPassIfNeeded() }
+                    self.runTypographyTypingPassIfNeeded(target: typographyTarget)
                     return
                 }
                 guard !Pause.active else { return }
@@ -886,20 +897,18 @@ final class Engine: EventTapHandler {
                 // корректна, а Fence B подстрахует от вклинивания).
                 if ProcessInfo.processInfo.systemUptime - self.lastRealKeyAt < 0.025 {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
-                        guard let self else { return }
-                        self.pendingTypographyAfterFlight = false
+                        guard let self, boundaryFocus == TextReplacer.Target.currentGeneration.focus else { return }
+                        self.pendingTypographyAfterFlight = nil
                         self.convertFromBuffer(manual: false, soft: effectiveMode == "soft")
-                        self.pendingTypographyAfterFlight = self.muted
-                        if !self.muted { self.runTypographyTypingPassIfNeeded() }
+                        self.runTypographyTypingPassIfNeeded(target: typographyTarget)
                     }
                     return
                 }
-                self.pendingTypographyAfterFlight = false
+                self.pendingTypographyAfterFlight = nil
                 self.convertFromBuffer(manual: false, soft: effectiveMode == "soft")
-                self.pendingTypographyAfterFlight = self.muted
-                if !self.muted { self.runTypographyTypingPassIfNeeded() }
+                self.runTypographyTypingPassIfNeeded(target: typographyTarget)
             }
-            if (keyCode == 48 || keyCode == 36) && !shortcutSpace {
+            if keyCode == 48 {
                 FocusLayoutPredictor.shared.schedulePredict(reason: .focusKey, delay: 0.09)
             }
             if keyCode == 49, !cmdOrCtrl, !optOrCmd,
@@ -958,6 +967,7 @@ final class Engine: EventTapHandler {
                                               flags: flags, post: post) { return true }
                 if muted { inFlightRealKeys += 1 }   // клавиша легла внутрь зоны замены (Fence B)
                 buffer.append(characters)
+                prepareReturnCheck()
                 TypographyCoordinator.shared.appendTypedText(characters)
                 UndoLearner.shared.observe(current: buffer.currentWord)   // U2: перенабор оригинала = откат
                 if !optOrCmd, characters.count == 1,
@@ -970,8 +980,9 @@ final class Engine: EventTapHandler {
                 }
                 // Умная типографика для завершающей пунктуации и закрывающих кавычек/скобок (KB-021).
                 if resolvedContext.effectiveTypography && !Pause.active && Self.shouldTriggerTypographyOnPrintable(characters) {
+                    let target = TextReplacer.Target.capture(readCaret: false)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
-                        self?.runTypographyTypingPassIfNeeded()
+                        self?.runTypographyTypingPassIfNeeded(target: target)
                     }
                 }
                 // «На лету» → «на паузе» (репорт 24.07: «привет» перепечатался сам в себя со звуком,
@@ -1027,12 +1038,14 @@ final class Engine: EventTapHandler {
     }
 
     private func observePersonalTyping(_ text: String) {
-        guard wordCompletion.personalLearningEnabled, canLearnPrediction() else { return }
-        wordCompletion.observePersonalInput(text) { [weak self] in self?.canLearnPrediction() ?? false }
+        guard let scope = personalLearningScope() else { return }
+        wordCompletion.observePersonalInput(text, scope: scope) { [weak self] in self?.personalLearningScope() == scope }
     }
 
-    private func canLearnPrediction() -> Bool {
-        canSuggestWord(.completion(useContext: false)) || canSuggestWord(.nextWord)
+    private func personalLearningScope() -> WebsiteContextProvider.LearningScope? {
+        guard wordCompletion.personalLearningEnabled,
+              canSuggestWord(.completion(useContext: false)) || canSuggestWord(.nextWord) else { return nil }
+        return WebsiteContextProvider.shared.learningScope(in: frontAppBID)
     }
 
     func scheduleInfillAfterClick(at eventTime: TimeInterval) {
@@ -1053,7 +1066,8 @@ final class Engine: EventTapHandler {
 
     func acceptWordCompletion(_ mode: PredictionPhrase.Acceptance) -> Bool {
         wordCompletion.beginUsageAcceptance()
-        return wordCompletion.accept(mode, isEligible: { [weak self] in self?.canSuggestWord($0) ?? false }) { [weak self] result in
+        return wordCompletion.accept(mode, scope: personalLearningScope(),
+                                     isEligible: { [weak self] in self?.canSuggestWord($0) ?? false }) { [weak self] result in
             guard let self else { return }
             self.liveFixLast = ""
             if case let .confirmed(prefix, suffix) = result {
@@ -1132,6 +1146,7 @@ final class Engine: EventTapHandler {
         let frontApp = NSWorkspace.shared.frontmostApplication
         frontAppPID = frontApp?.processIdentifier
         TextReplacer.Target.updateFrontPID(frontAppPID)
+        TextReplacer.Target.observeEditor()
         // ⚠️ ЧЕРЕЗ ОБЩИЙ ИСТОЧНИК, не напрямую в ExceptionStore. Здесь живёт кэш для ГОРЯЧЕГО пути
         // (мид-слово, pause-fix), и когда 30.07 мы исключили собственные окна в frontmostAppMode,
         // эта строка тихо осталась в обход — то есть правка закрыла границу слова, но не закрыла
@@ -1167,6 +1182,7 @@ final class Engine: EventTapHandler {
         resolvedContext = next
 
         if !fromAppActivation, prev.bundleID == next.bundleID, prev.siteContextKey != next.siteContextKey, next.browser != nil {
+            wordCompletion.cancelPersonalLearningContext()
             TextReplacer.Target.invalidateFocus()
             pendingSoftReset = true
             liveFixLast = ""
@@ -1423,6 +1439,9 @@ final class Engine: EventTapHandler {
     }
 
     func handlePauseFixMarker(timestamp: UInt64, post: (CGEvent) -> Void) {
+        let heldFlags = CGEventSource.flagsState(.combinedSessionState)
+        if TextReplacer.CheckedReplacement.handleMarker(timestamp: timestamp, allowed: inlineHealthy && !secureInputWasOn,
+                                                        flags: heldFlags, post: post) { return }
         guard let pending = pendingPauseFix, pending.timestamp == timestamp else { return }
         pendingPauseFix = nil
         pauseFixMarkerPostedAt = 0
@@ -1445,7 +1464,7 @@ final class Engine: EventTapHandler {
         // F2: физически зажатый модификатор уедет вместе с нашими backspace-ами (⇧⌫ = выделение
         // назад, ⌥⌫ = стирание слова). Флаги читаем живые: пустышка несёт флаги момента постинга.
         let held: CGEventFlags = [.maskShift, .maskAlternate, .maskCommand, .maskControl]
-        guard CGEventSource.flagsState(.combinedSessionState).intersection(held).isEmpty else { return }
+        guard heldFlags.intersection(held).isEmpty else { return }
         let word = buffer.currentWord
         guard word.count >= 4, word.count <= 16, word != liveFixLast else { return }
         // Немой отказ здесь читается как «правка на лету не работает» (баг-репорт), поэтому
@@ -1786,12 +1805,7 @@ final class Engine: EventTapHandler {
         let ok = TypographyCoordinator.shared.undoLastTypography(
             currentBundleID: resolvedContext.bundleID,
             beginSynthetic: { [weak self] in self?.muted = true },
-            endSynthetic: { [weak self] in
-                guard let self else { return }
-                DispatchQueue.main.asyncAfter(deadline: .now() + self.muteDrain) {
-                    self.endSyntheticFlight()
-                }
-            }
+            endSynthetic: { [weak self] applied in self?.finishTypography(applied: applied) }
         )
         if !ok { Sounds.beep() }
     }
@@ -1804,19 +1818,33 @@ final class Engine: EventTapHandler {
         }
     }
 
-    private func runTypographyTypingPassIfNeeded() {
-        guard !muted, !Pause.active else { return }
+    private func runTypographyTypingPassIfNeeded(target: TextReplacer.Target?) {
+        guard let target, target.generationIsCurrent, !Pause.active,
+              !pendingContextClear, !pendingSoftReset else { return }
+        if muted {
+            pendingTypographyAfterFlight = target
+            return
+        }
         TypographyCoordinator.shared.evaluateTypingIfNeeded(
+            target: target,
             resolvedContext: resolvedContext,
             activeLayoutHint: activeLayoutHintForTypography(),
             beginSynthetic: { [weak self] in self?.muted = true },
-            endSynthetic: { [weak self] in
-                guard let self else { return }
-                DispatchQueue.main.asyncAfter(deadline: .now() + self.muteDrain) {
-                    self.endSyntheticFlight()
-                }
-            }
+            endSynthetic: { [weak self] applied in self?.finishTypography(applied: applied) }
         )
+    }
+
+    private func finishTypography(applied: Bool) {
+        if applied {
+            // A patch can join several tokens or shorten a grapheme sequence.
+            // Forget the old keystrokes while preserving the coordinator's own Undo.
+            buffer.clear()
+            inlineWordFocus = nil
+            returnConfirmation = nil
+            liveFixLast = ""
+            lastTextFix = nil
+        }
+        endSyntheticFlight()
     }
 
     private static func shouldTriggerTypographyOnPrintable(_ s: String) -> Bool {
@@ -1940,7 +1968,7 @@ final class Engine: EventTapHandler {
                 // («RJulf»), и там шаблон «две заглавные + строчная» тоже совпадает, но исправлять
                 // его нельзя — мы испортили бы то, что через миг переключит конверсия.
                 fixTwoLeadingCaps(word: word, item: item)
-                fixTypo(word: word, item: item)
+                if !muted { fixTypo(word: word, item: item) }
                 return
             }
             autoProp = prop
@@ -2095,7 +2123,7 @@ final class Engine: EventTapHandler {
     ///   • слово не в исключениях пользователя.
     /// Caps Lock отдельно ловить не нужно: при нём слово будет заглавным целиком, а такое мы и так
     /// не трогаем из-за требования строчной третьей буквы.
-    private func fixTwoLeadingCaps(word: String, item: (word: String, tail: String, deleteCount: Int)) {
+    private func fixTwoLeadingCaps(word: String, item: (word: String, deleteCount: Int, tail: String)) {
         guard settings.twoCapsFix else { return }
         let ctx = resolvedContext
         if ctx.appHardExcluded || ctx.effectiveExceptionMode == "off" || ctx.matchedRule?.typoFix == .disable {
@@ -2143,7 +2171,7 @@ final class Engine: EventTapHandler {
     ///   • только буквы одного алфавита, без цифр и знаков;
     ///   • слово не в пользовательских исключениях.
     /// Возвращаем как задумано: первая заглавная, остальные строчные.
-    private func fixCapsLockWord(word: String, item: (word: String, tail: String, deleteCount: Int)) -> Bool {
+    private func fixCapsLockWord(word: String, item: (word: String, deleteCount: Int, tail: String)) -> Bool {
         guard resolvedContext.effectiveTypoFix else { return false }
         let ch = Array(word)
         // ⚠️ ОТ ПЯТИ БУКВ, А НЕ ОТ ТРЁХ (отзыв #156, 20.08.2026). Условие «первая строчная, остальные
@@ -2211,7 +2239,7 @@ final class Engine: EventTapHandler {
         return true
     }
 
-    private func fixTypo(word: String, item: (word: String, tail: String, deleteCount: Int)) {
+    private func fixTypo(word: String, item: (word: String, deleteCount: Int, tail: String)) {
         if fixCapsLockWord(word: word, item: item) { return }
         TypoFix.shared.noteTyped(word)
         guard let fixed = TypoFix.shared.suggest(word, enabledOverride: resolvedContext.effectiveTypoFix) else { return }
@@ -2358,9 +2386,21 @@ final class Engine: EventTapHandler {
     /// исправить, чем исправить правильное».
     private static let softMaxIntraWordGap: TimeInterval = 1.0
 
+    private func prepareReturnCheck() {
+        returnConfirmation = nil
+        guard settings.enterPreConvert, settings.triggerEnter, !Pause.active,
+              !muted, inlineHealthy, !resolvedContext.appHardExcluded,
+              resolvedContext.effectiveExceptionMode != "off",
+              resolvedContext.effectiveAutoSwitch || resolvedContext.effectiveTypoFix else { return }
+        let word = buffer.currentWord
+        guard !word.isEmpty, word.utf16.prefix(65).count <= 64, TextReplacer.Target.observedReceiver != nil else { return }
+        TextReplacer.Target.capture(readCaret: false).prepareForReturn(word) { [weak self] in self?.returnConfirmation = $0 }
+    }
+
     /// Correct the word before the physical Return reaches the application.
     private func applyTypoBeforeReturn(word: String, fixed: String, kind: String, post: ((CGEvent) -> Void)?) -> Bool {
-        guard TextReplacer.replaceBeforeBoundary(suffix: word, with: fixed, remote: frontAppIsRemote, post: post) else { return false }
+        guard TextReplacer.replaceBeforeBoundary(suffix: word, with: fixed, remote: frontAppIsRemote,
+                                                 confirmation: returnConfirmation, post: post) else { return false }
         kbLog("\(kind)(enter-pre): \(word.count) симв. исправлено")
         lastTextFix = nil
         buffer.applyConversion(converted: fixed)
@@ -2372,6 +2412,7 @@ final class Engine: EventTapHandler {
     /// A chat can submit on Return. Post the entire correction ahead of the native Return,
     /// or pass the native Return unchanged if the synchronous edit is unavailable.
     private func convertBeforeReturn(flags: CGEventFlags, post: ((CGEvent) -> Void)?) -> Bool {
+        defer { returnConfirmation = nil }
         guard inlineHealthy, TextReplacer.Target.currentGeneration.permitsInlineEdit(wordFocus: inlineWordFocus) else { return false }
         let ctx = resolvedContext
         guard Warm.isReady else { return false }   // см. Warm
@@ -2418,16 +2459,13 @@ final class Engine: EventTapHandler {
             return applyTypoBeforeReturn(word: word, fixed: fixed, kind: "курируемая опечатка", post: post)
         }
         guard let prop else { return false }
-        // AX-предохранителя здесь НЕТ намеренно (финал аудита 24.07, R1): enter-pre работает
-        // СИНХРОННО внутри колбэка тапа, а AX-чтение — до 2×50мс IPC к занятому приложению =
-        // риск kCGEventTapDisabledByTimeout на самом горячем пути «Enter-отправить». Boundary и
-        // live-fix предохранители живут в async-блоках — им можно. Enter-pre защищён сверкой
-        // раскладки выше + анти-резонансом ниже; его фантомный риск низкий (слово не завершено,
-        // модель им ещё владеет).
+        // AX-проверка уже выполнена в фоне после набора. Если подтверждение
+        // ещё не готово, физический Enter сразу продолжает путь без правки.
         guard antiResonance.allow(word: word, produced: prop.text) else {
             liveFixLast = ""; buffer.clear(); TypographyCoordinator.shared.resetContext(); return false   // резонанс — разрываем цикл, Enter пропускаем
         }
-        guard TextReplacer.replaceBeforeBoundary(suffix: word, with: prop.text, remote: frontAppIsRemote, post: post) else { return false }
+        guard TextReplacer.replaceBeforeBoundary(suffix: word, with: prop.text, remote: frontAppIsRemote,
+                                                 confirmation: returnConfirmation, post: post) else { return false }
         kbLog("\(prop.rescue ? "mixed-rescue" : "convert-word")(enter-pre): \(word.count) симв. → \(prop.toCyrillic ? "RU" : "EN")")
         noteConvRepeat(word: word, produced: prop.text, path: "enter")
         buffer.applyConversion(converted: prop.text)   // экран после замены = converted

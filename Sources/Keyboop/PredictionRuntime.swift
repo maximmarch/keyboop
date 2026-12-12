@@ -10,6 +10,7 @@ struct PredictionModel {
     let filename: String
     let bytes: Int64
     let sha256: String
+    fileprivate var importedFileNumber: ino_t?
 
     var sizeLabel: String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
     var downloadURL: URL? {
@@ -469,16 +470,34 @@ final class PredictionRuntime {
             guard try folder.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false else {
                 throw CocoaError(.fileWriteFileExists)
             }
-            let weights = try manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
-                .filter { $0.pathExtension.lowercased() == "gguf" }
-            guard weights.count <= 1 else { throw CocoaError(.fileWriteFileExists) }
-            let destination = weights.first ?? folder.appendingPathComponent(verified.lastPathComponent)
-            if let existing = weights.first {
+            let existing = try Self.importedWeights(in: folder)
+            let destination = existing ?? folder.appendingPathComponent(verified.lastPathComponent)
+            if let existing {
                 let info = try existing.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
                 guard info.isRegularFile == true, info.isSymbolicLink == false else { throw CocoaError(.fileWriteFileExists) }
+            } else if manager.fileExists(atPath: destination.path) {
+                throw CocoaError(.fileWriteFileExists)
             }
-            guard Darwin.rename(verified.path, destination.path) == 0 else {
+            let fd = open(folder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+            defer { close(fd) }
+            let name = destination.lastPathComponent
+            let flags = UInt32(existing == nil ? RENAME_EXCL : RENAME_SWAP)
+            var source = stat()
+            guard lstat(verified.path, &source) == 0,
+                  renameatx_np(AT_FDCWD, verified.path, fd, name, flags) == 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            do {
+                try Self.rememberWeights("\(source.st_ino):\(name)", in: fd)
+            } catch {
+                // Keep the prior file in staging until its replacement is registered.
+                var now = stat()
+                if fstatat(fd, name, &now, AT_SYMLINK_NOFOLLOW) == 0,
+                   now.st_ino == source.st_ino, now.st_dev == source.st_dev {
+                    _ = renameatx_np(fd, name, AT_FDCWD, verified.path, flags)
+                }
+                throw error
             }
             return Self.customModel(id: id, file: destination, bytes: bytes)
         }
@@ -521,13 +540,42 @@ final class PredictionRuntime {
             discardDownload()
             stopServer()
             let model = selected
-            let url = model.repository != nil ? file(for: model) : file(for: model).deletingLastPathComponent()
             do {
-                if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+                if model.repository == nil {
+                    try removeImportedWeights(model)
+                } else if unlink(file(for: model).path) != 0 && errno != ENOENT {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
                 refreshLibrary(changedID: model.id)
                 modelFilesChanged(model.id)
             } catch { update("ioError", " · " + error.localizedDescription) }
         }
+    }
+
+    // Use the same lock as import, without waiting on the UI queue. Open both directory
+    // components without following a replacement symlink. A directory may contain user files.
+    private func removeImportedWeights(_ model: PredictionModel) throws {
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        let parent = open(Self.customDirectory(in: directory).path, flags)
+        guard parent >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        defer { close(parent) }
+        guard flock(parent, LOCK_EX | LOCK_NB) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        let folder = openat(parent, model.id, flags)
+        guard folder >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        defer { close(folder) }
+        let name = file(for: model).lastPathComponent
+        var info = stat()
+        guard fstatat(folder, name, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_ino == model.importedFileNumber, info.st_size == model.bytes else { throw CocoaError(.fileWriteUnknown) }
+        // A folder with sidecars may survive. Never adopt another file there,
+        // even if it eventually reuses the deleted model's name and inode.
+        try Self.rememberWeights("removed", in: folder)
+        guard unlinkat(folder, name, 0) == 0 else {
+            try Self.rememberWeights("\(info.st_ino):\(name)", in: folder)
+            throw CocoaError(.fileWriteUnknown)
+        }
+        // AT_REMOVEDIR can only remove an empty directory, even if another file arrives now.
+        _ = unlinkat(parent, model.id, AT_REMOVEDIR)
     }
 
     func suspend() {
@@ -626,6 +674,37 @@ final class PredictionRuntime {
     private static var builtInModels: [PredictionModel] { models + dictationModels }
     private static let customPrefix = "gguf-"
 
+    // An imported folder can contain other GGUFs. Remember the actual file
+    // across catalog scans without hashing gigabytes on the UI queue.
+    private static let weightsAttribute = "com.keyboop.imported-gguf"
+
+    private static func rememberWeights(_ identity: String, in folder: Int32) throws {
+        let result = Data(identity.utf8).withUnsafeBytes {
+            fsetxattr(folder, weightsAttribute, $0.baseAddress, $0.count, 0, 0)
+        }
+        guard result == 0 else { throw CocoaError(.fileWriteUnknown) }
+    }
+
+    private static func importedWeights(in folder: URL) throws -> URL? {
+        let weights = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension.lowercased() == "gguf" }
+        var name = [UInt8](repeating: 0, count: Int(MAXPATHLEN))
+        let length = name.withUnsafeMutableBytes {
+            getxattr(folder.path, weightsAttribute, $0.baseAddress, $0.count, 0, XATTR_NOFOLLOW)
+        }
+        if length >= 0 {
+            // Only compare against enumerated files. Metadata never supplies a path.
+            let stored = String(decoding: name.prefix(length), as: UTF8.self)
+            return weights.first { file in
+                var info = stat()
+                return lstat(file.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG &&
+                    stored == "\(info.st_ino):\(file.lastPathComponent)"
+            }
+        }
+        guard errno == ENOATTR, weights.count <= 1 else { throw CocoaError(.fileReadCorruptFile) }
+        return weights.first
+    }
+
     private static func customDirectory(in directory: URL) -> URL {
         directory.appendingPathComponent("custom-models", isDirectory: true)
     }
@@ -647,16 +726,17 @@ final class PredictionRuntime {
         let folder = customDirectory(in: directory).appendingPathComponent(id, isDirectory: true)
         guard let info = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
               info.isDirectory == true, info.isSymbolicLink == false,
-              let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil),
-              let file = files.first(where: { $0.pathExtension.lowercased() == "gguf" }),
+              let file = try? importedWeights(in: folder),
               let bytes = (try? ggufSize(file)) else { return nil }
         return customModel(id: id, file: file, bytes: bytes)
     }
 
     private static func customModel(id: String, file: URL, bytes: Int64) -> PredictionModel {
-        PredictionModel(id: id, title: file.deletingPathExtension().lastPathComponent,
-                        repository: nil, revision: nil, filename: "custom-models/\(id)/\(file.lastPathComponent)",
-                        bytes: bytes, sha256: String(id.dropFirst(customPrefix.count)))
+        var info = stat()
+        let number = lstat(file.path, &info) == 0 ? info.st_ino : nil
+        return PredictionModel(id: id, title: file.deletingPathExtension().lastPathComponent,
+                               repository: nil, revision: nil, filename: "custom-models/\(id)/\(file.lastPathComponent)",
+                               bytes: bytes, sha256: String(id.dropFirst(customPrefix.count)), importedFileNumber: number)
     }
 
     private static func isInstalled(_ model: PredictionModel, in directory: URL) -> Bool {

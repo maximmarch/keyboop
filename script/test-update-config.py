@@ -3,6 +3,7 @@ import base64
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,8 @@ RELEASE = {"KEYBOOP_RELEASE": "1", "KEYBOOP_SIGN_ID": "Developer ID Application:
 
 
 class UpdateConfigurationTests(unittest.TestCase):
+    probe = None
+
     def configure(self, env, expected_success):
         base_env = {k: v for k, v in os.environ.items() if not k.startswith("KEYBOOP_")}
         with tempfile.TemporaryDirectory() as tmp:
@@ -38,6 +41,37 @@ class UpdateConfigurationTests(unittest.TestCase):
         self.assertEqual(plist["SUFeedURL"], FEED)
         self.assertEqual(plist["SUPublicEDKey"], PUBLIC_KEY)
 
+    def test_feed_scheme_and_port(self):
+        def check_feed(url, expected, key=PUBLIC_KEY):
+            # The Sparkle suite supplies the CLI built from the app's real UpdaterController.
+            if self.probe:
+                with tempfile.TemporaryDirectory() as tmp:
+                    contents = Path(tmp) / "Update.app" / "Contents"
+                    binary = contents / "MacOS" / "update"
+                    binary.parent.mkdir(parents=True)
+                    shutil.copy2(self.probe, binary)
+                    plist = {"CFBundleExecutable": "update", "SUFeedURL": url, "SUPublicEDKey": key}
+                    (contents / "Info.plist").write_bytes(plistlib.dumps(plist))
+                    result = subprocess.check_output([binary, "--check-feed"], text=True)
+                    self.assertEqual(result.strip(), "enabled" if expected else "disabled")
+            self.configure({**RELEASE, "KEYBOOP_FEED_URL": url, "KEYBOOP_PUBLIC_ED_KEY": key}, expected)
+
+        for url in ("HTTPS://example.org/releases/appcast.xml", "https://example.org:1/a",
+                    "https://[::1]:65535/appcast.xml", "https://example.org:0443/a%20b/feed?name=x:y",
+                    "https://updates.example.org/releases?source=mac"):
+            with self.subTest(url=url):
+                check_feed(url, True)
+        for host in ("example.org:", "example.org:bogus", "example.org:0", "example.org:65536",
+                     "example.org:99999999999999999999999", "[::1]:-1", "user@example.org",
+                     "example.org:+443", "example.org:１２３", "[::1]x:443", "[::1]x", "[x:y]:23",
+                     "[127.0.0.1]:443", "%FF:443", "%:443", "example.org\\:443", "example.org:3:4"):
+            with self.subTest(host=host):
+                check_feed(f"https://{host}/appcast.xml", False)
+        for url in ("http://example.org", "https://example.org/feed#frag", "https://example.org/a b"):
+            with self.subTest(url=url):
+                check_feed(url, False)
+        check_feed(FEED, False, "eA==")
+
     def test_invalid_inputs(self):
         for env in ({"KEYBOOP_RELEASE": "1"}, {**RELEASE, "KEYBOOP_SIGN_ID": "-"},
                     {"KEYBOOP_FEED_URL": FEED, "KEYBOOP_PUBLIC_ED_KEY": PUBLIC_KEY},
@@ -49,4 +83,7 @@ class UpdateConfigurationTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--probe"]:
+        UpdateConfigurationTests.probe = sys.argv[2]
+        del sys.argv[1:3]
     unittest.main()

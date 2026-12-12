@@ -79,11 +79,15 @@ enum VoiceTextCleaner {
         kept.reserveCapacity(rawTokens.count)
         var capitalOwed = false
 
-        for token in rawTokens {
+        for (index, token) in rawTokens.enumerated() {
             let parts = splitToken(token)
             let normalized = normalizeWord(parts.core)
 
-            if !normalized.isEmpty && fillers.contains(normalized) {
+            // An isolated "мм" can be a hesitation. Following a value it denotes millimetres.
+            let millimetres = normalized == "мм" && kept.last.map(isQuantity) == true
+            // Keep short uppercase Latin abbreviations ("ER"), but remove "er" and "Er,".
+            let acronym = parts.core.count > 1 && parts.core.allSatisfy { $0.isASCII && $0.isUppercase }
+            if !normalized.isEmpty && fillers.contains(normalized) && !millimetres && !acronym {
                 if startsWithUppercase(parts.core) {
                     capitalOwed = true
                 }
@@ -95,7 +99,8 @@ enum VoiceTextCleaner {
             }
 
             // Одиночная запятая после удалённого слова-паразита не должна оставаться висеть в начале строки.
-            if kept.isEmpty && isOrphanCommaOrSeparator(token) {
+            let sign = (token == "-" || token == "—") && index + 1 < rawTokens.count && isQuantity(rawTokens[index + 1])
+            if kept.isEmpty && isOrphanCommaOrSeparator(token) && !sign {
                 continue
             }
 
@@ -147,15 +152,14 @@ enum VoiceTextCleaner {
             }
 
             let runLength = j - i
-            if runLength >= 3 {
+            if runLength >= 3 && !isQuantity(tokens[i]) {
                 // Сохраняем ведущую пунктуацию и регистр первого слова + хвостовую пунктуацию последнего.
                 let lastParts = splitToken(tokens[j - 1])
                 out.append(firstParts.leading + firstParts.core + lastParts.trailing)
-                i = j
             } else {
-                out.append(tokens[i])
-                i += 1
+                out.append(contentsOf: tokens[i..<j])
             }
+            i = j
         }
 
         return out.joined(separator: " ")
@@ -187,6 +191,11 @@ enum VoiceTextCleaner {
 
     private static func normalizeWord(_ core: String) -> String {
         core.lowercased().replacingOccurrences(of: "ё", with: "е")
+    }
+
+    private static func isQuantity(_ token: String) -> Bool {
+        let word = normalizeWord(splitToken(token).core)
+        return word.contains(where: \.isNumber) || SageCorrectionText.isNumberWord(word)
     }
 
     private static func isAlphabeticWord(_ normalized: String) -> Bool {

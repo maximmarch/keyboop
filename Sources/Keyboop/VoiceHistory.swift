@@ -104,6 +104,10 @@ final class VoiceHistory {
                                                      allowAudio: settings.voiceHistoryEnabled && settings.voiceSaveAudio,
                                                      earlierTextLabel: L10n.t("call.earlierText")) {
                 if !settings.voiceHistoryEnabled { result = .disabled }
+                else if entry.recoveredSegments != nil, entry.audio != nil,
+                        !replay.contains(where: { $0.kind == .call && $0.sessionID == entry.sessionID && $0.audio != nil }) {
+                    result = .partialCallRetained
+                }
                 else if let retained = replay.first(where: { $0.kind == .call && $0.sessionID == entry.sessionID })?.callCoverage,
                         entry.callCoverage.map({ !Set($0).isSubset(of: Set(retained)) }) ?? true {
                     result = .partialCallRetained
@@ -188,6 +192,7 @@ final class VoiceHistory {
             entry.audio = nil
             entry.wave = nil
             entry.audioDuration = nil
+            entry.partialAudioSegments = nil
             return entry
         }, discoverLegacyAudio: true)
         if result == .saved { settings.voiceAudioPurgePending = false }
@@ -204,7 +209,11 @@ final class VoiceHistory {
     func applyRetention(minutes: Int) -> VoiceHistorySaveResult {
         queue.sync {
             ensureLoaded()
-            return commit(retained(archive.entries, minutes: minutes))
+            // The menu only filters expired items. A longer lifetime must apply
+            // to survivors of the current policy, never revive hidden clips.
+            let current = settings.voiceHistoryMinutes
+            let limit = current <= 0 ? minutes : (minutes <= 0 ? current : min(current, minutes))
+            return commit(retained(archive.entries, minutes: limit))
         }
     }
 

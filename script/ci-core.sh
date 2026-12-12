@@ -32,6 +32,11 @@ run ./script/test-local-install.sh
 run python3 script/test-update-config.py
 run ./script/test-audio-integrity.sh
 run ./Tests/VoiceRecognition/run.sh
+if [[ -f vendor/transcribe.cpp/include/transcribe.h ]]; then
+    run ./Tests/VoiceSession/run.sh
+else
+    echo 'VoiceSession runs in the bundle job after preparing transcribe.cpp headers'
+fi
 run ./script/test-voice-history.sh
 run ./script/test-input-safety.sh
 run ./script/test-clipboard-transfer.sh
@@ -50,7 +55,8 @@ run ./Tests/Spelling/run.sh
 run ./Tests/SageRuntime/run.sh
 
 swift_suite CaretGeometry Sources/Keyboop/CaretLocator.swift
+swift_suite FeedbackAttachment Sources/Keyboop/FeedbackAttachmentCore.swift
 swift_suite VoicePreview Sources/Keyboop/VoicePreview.swift
 swift_suite PredictionPhrase Sources/Keyboop/{PredictionPhrase,KeystrokeBuffer,WordCompletionIndex}.swift
-swift_suite SageCorrection Sources/Keyboop/{SageCorrectionText,TypographyContextAnalyzer,TypographyRule}.swift
+swift_suite SageCorrection Sources/Keyboop/{SageCorrectionText,TypographyContextAnalyzer,TypographyRule,VoiceTextCleaner,VoiceRecognitionLanguage}.swift
 swift_suite SageTokenizer Sources/Keyboop/SageTokenizer.swift

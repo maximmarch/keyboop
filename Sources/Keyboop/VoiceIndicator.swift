@@ -101,10 +101,12 @@ final class VoiceIndicator {
     /// станет три ярких пятна вместо одного, и волна перестанет быть акцентом.
     ///
     /// ⚠️ ТОЛЬКО ВО ВРЕМЯ ЗАПИСИ. В распознавании отменять уже нечего, у тоста кнопок быть не может.
-    private lazy var cancelBtn = IslandButton(symbol: "xmark") { [weak self] in
+    private lazy var cancelBtn = IslandButton(symbol: "xmark") { [weak self] _, _ in
         self?.hide(); VoiceController.shared.cancel()
     }
-    private lazy var doneBtn = IslandButton(symbol: "checkmark") { VoiceController.shared.end() }
+    private lazy var doneBtn = IslandButton(symbol: "checkmark") { session, click in
+        VoiceController.shared.endFromIndicator(session: session, click: click)
+    }
     private var buttonsShown = false
 
     /// Знак Keyboop для плашки. Рисунок общий со строкой меню (`menubar-mark.png`), поэтому он и
@@ -522,6 +524,8 @@ final class VoiceIndicator {
 
         cancelBtn.isHidden = !btns
         doneBtn.isHidden = !btns
+        cancelBtn.session = btns ? recording.session : nil
+        doneBtn.session = btns ? recording.session : nil
         if btns {
             let y = rowY + ((rowH - IslandButton.side) / 2).rounded()
             cancelBtn.frame = NSRect(x: x0 + pad, y: y, width: IslandButton.side, height: IslandButton.side)
@@ -918,10 +922,12 @@ private final class WaveformView: NSView {
 private final class IslandButton: NSView {
     static let side: CGFloat = 20
     private let symbol: String
-    private let action: () -> Void
+    private let action: (Int, TextReplacer.Target.IndicatorClick?) -> Void
+    private var press: (session: Int, click: TextReplacer.Target.IndicatorClick?)?
+    var session: Int? { didSet { if oldValue != session { press = nil } } }
     private var hot = false { didSet { needsDisplay = true } }
 
-    init(symbol: String, action: @escaping () -> Void) {
+    init(symbol: String, action: @escaping (Int, TextReplacer.Target.IndicatorClick?) -> Void) {
         self.symbol = symbol
         self.action = action
         super.init(frame: NSRect(x: 0, y: 0, width: Self.side, height: Self.side))
@@ -941,10 +947,17 @@ private final class IslandButton: NSView {
     /// тратит на активацию окна. Человеку пришлось бы жать дважды, а у него в этот момент идёт
     /// запись — второго шанса нет.
     override func acceptsFirstMouse(for e: NSEvent?) -> Bool { true }
-    override func mouseDown(with e: NSEvent) {}          // гасим, чтобы не уехало в окно
+    override func mouseDown(with e: NSEvent) {
+        press = nil
+        guard let session, e.type == .leftMouseDown, let window, e.window === window,
+              !isHiddenOrHasHiddenAncestor, bounds.contains(convert(e.locationInWindow, from: nil)) else { return }
+        press = (session, TextReplacer.Target.claimIndicatorClick(e))
+    }
     override func mouseUp(with e: NSEvent) {
-        guard bounds.contains(convert(e.locationInWindow, from: nil)) else { return }
-        action()
+        defer { press = nil }
+        guard let press, session == press.session, e.type == .leftMouseUp, let window, e.window === window,
+              !isHiddenOrHasHiddenAncestor, bounds.contains(convert(e.locationInWindow, from: nil)) else { return }
+        action(press.session, press.click)
     }
 
     override func draw(_ dirtyRect: NSRect) {

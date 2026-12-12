@@ -564,7 +564,8 @@ final class VoiceHistoryWindowController: NSWindowController, NSWindowDelegate, 
             title = String(format: L10n.t("hist.kind.file"), e.app ?? "")
             symbol = "waveform"
         case .call:
-            title = String(format: L10n.t("hist.kind.call"), e.app ?? "")
+            let format = e.partialAudioSegments == nil ? "hist.kind.call" : "hist.kind.callPartialAudio"
+            title = String(format: L10n.t(format), e.app ?? "")
             symbol = "phone"
         case .dictation:
             title = L10n.t("hist.kind.dictation")
