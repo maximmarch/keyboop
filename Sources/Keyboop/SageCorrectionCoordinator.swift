@@ -68,6 +68,12 @@ final class SageCorrectionCoordinator {
                 self.cancelTyping()
                 return
             }
+            let corrected = (target.text as NSString).replacingCharacters(in: edit.range, with: edit.replacement)
+            let vocabulary = PersonalDictionary.shared.snapshot(for: Engine.frontmostBundleID())
+            guard vocabulary.allowsCorrection(from: target.text, to: corrected) else {
+                self.cancelTyping()
+                return
+            }
             let apply = { [weak self] in
                 guard let self, self.typingID == id else { return }
                 self.cancelTyping()
@@ -80,7 +86,6 @@ final class SageCorrectionCoordinator {
                 apply()
             case .confirmation:
                 guard target.isCurrent() else { self.cancelTyping(); return }
-                let corrected = (target.text as NSString).replacingCharacters(in: edit.range, with: edit.replacement)
                 let banner = AppBanner()
                 self.suggestionBanner = banner
                 banner.show(
@@ -138,7 +143,9 @@ final class SageCorrectionCoordinator {
             case .failure(let error):
                 self.showMessage(error.localizedDescription)
             case .success(let answer):
-                guard let corrected = SageCorrectionText.validated(answer, for: selection.text) else {
+                let vocabulary = PersonalDictionary.shared.snapshot(for: app.bundleIdentifier ?? "")
+                guard let corrected = SageCorrectionText.validated(answer, for: selection.text),
+                      vocabulary.allowsCorrection(from: selection.text, to: corrected) else {
                     self.show("sage.selection.unsafeResult")
                     return
                 }
@@ -180,6 +187,11 @@ final class SageCorrectionCoordinator {
         guard AppSettings.shared.sageEnabled else { checking = false; return }
         if !NSApp.isActive, selection.isCurrent() {
             checking = false
+            let vocabulary = PersonalDictionary.shared.snapshot(for: Engine.frontmostBundleID())
+            guard vocabulary.allowsCorrection(from: selection.text, to: corrected) else {
+                show("sage.selection.unsafeResult")
+                return
+            }
             if selection.replace(with: corrected) {
                 didApply()
             } else {

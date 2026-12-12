@@ -285,6 +285,15 @@ final class Engine: EventTapHandler {
             eventTap.handler = self
             sageTypingMode = settings.sageTypingMode
             sageReady = SageRuntime.shared.state == .ready
+            NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] note in
+                guard note.object is DictionaryEditor || note.object is PersonalDictionaryWindow else { return }
+                self?.clearDictionaryContext()
+            }
+            NotificationCenter.default.addObserver(forName: PersonalDictionary.didChange, object: nil, queue: .main) { [weak self] _ in
+                guard let self else { return }
+                self.personalVocabulary = PersonalDictionary.shared.snapshot(for: self.frontAppBID)
+                self.clearDictionaryContext()
+            }
             NotificationCenter.default.addObserver(forName: SageRuntime.didChange, object: nil, queue: .main) { [weak self] _ in
                 let ready = SageRuntime.shared.state == .ready
                 self?.sageReady = ready
@@ -1130,6 +1139,23 @@ final class Engine: EventTapHandler {
     private var frontAppIsDev = false
     /// Только для лога решений. Имя (`localizedName`) тут звать нельзя — это NSWorkspace на горячем
     /// пути, а bundle id уже посчитан строкой ниже и стоит ноль.
+    private func clearDictionaryContext() {
+        pendingContextClear = true
+        buffer.clear()
+        liveFixLast = ""
+        wordCompletion.resetInferenceContext()
+        SageCorrectionCoordinator.shared.cancelTyping()
+    }
+
+    // The event tap already has a cached PID. Do all AX and workspace work later.
+    func requestDictionaryCorrection() {
+        let pid = frontAppPID
+        DispatchQueue.main.async {
+            PersonalDictionaryCommands.shared.correct(in: pid.flatMap { NSRunningApplication(processIdentifier: $0) })
+        }
+    }
+
+    private var personalVocabulary = PersonalVocabulary.empty
     private var frontAppBID = ""
     private var frontAppPID: pid_t?
     /// Иммутабельный снимок эффективных правил ввода (FR-4), пересчитанный на main.
@@ -1143,6 +1169,7 @@ final class Engine: EventTapHandler {
     func refreshFrontmostAppCache() {
         let bid = Engine.frontmostBundleID()
         frontAppBID = bid
+        personalVocabulary = PersonalDictionary.shared.snapshot(for: bid)
         let frontApp = NSWorkspace.shared.frontmostApplication
         frontAppPID = frontApp?.processIdentifier
         TextReplacer.Target.updateFrontPID(frontAppPID)
@@ -1176,7 +1203,10 @@ final class Engine: EventTapHandler {
 
     func refreshContextSnapshot(fromAppActivation: Bool = false) {
         let bid = frontAppBID.isEmpty ? Engine.frontmostBundleID() : frontAppBID
-        if frontAppBID.isEmpty { frontAppBID = bid }
+        if frontAppBID.isEmpty {
+            frontAppBID = bid
+            personalVocabulary = PersonalDictionary.shared.snapshot(for: bid)
+        }
         let prev = resolvedContext
         let next = RuleResolver.resolveCurrent(bundleID: bid)
         resolvedContext = next
@@ -1389,6 +1419,7 @@ final class Engine: EventTapHandler {
         // Верхняя граница та же, что у inline (колбэк должен оставаться коротким). Слова 17+ симв.
         // чинятся на границе слова, как и раньше.
         guard word.count >= 4, word.count <= 16, word != liveFixLast else { return }
+        guard !personalVocabulary.protects(word, prefix: true) else { return }
         // Кэши, не NSWorkspace: путь идёт по таймеру на main, а main общий с колбэком тапа —
         // задержка здесь так же откладывает доставку нажатий (01.08).
         guard !ctx.appHardExcluded, ctx.effectiveExceptionMode.isEmpty else { return }
@@ -1467,6 +1498,7 @@ final class Engine: EventTapHandler {
         guard heldFlags.intersection(held).isEmpty else { return }
         let word = buffer.currentWord
         guard word.count >= 4, word.count <= 16, word != liveFixLast else { return }
+        guard !personalVocabulary.protects(word, prefix: true) else { return }
         // Немой отказ здесь читается как «правка на лету не работает» (баг-репорт), поэтому
         // вердикт детектора пишем в лог: чаще всего он и есть причина — мид-слово он судит строго.
         if !(word.hasCyrillic && word.hasLatinLetter),
@@ -1549,7 +1581,7 @@ final class Engine: EventTapHandler {
         let onScreen = buffer.currentWord
         let candidate = onScreen + pendingChar
         guard candidate.count >= 4, candidate.count <= 16 else { return false }   // cap: держим колбэк коротким
-        guard candidate != liveFixLast else { return false }
+        guard candidate != liveFixLast, !personalVocabulary.protects(candidate, prefix: true) else { return false }
         guard !candidate.hasCyrillic || !candidate.hasLatinLetter else { return false }  // смешанное — не наш случай
         guard case .convert(let toCyr) = LayoutDetector.liveDecide(word: candidate) else { return false }
         // ⚠️ ЗАДАЧА 262 (отзыв #312, 26.09.2026): «gthtrk.» это недописанное «переклю…», а не «перекл»
@@ -1597,6 +1629,7 @@ final class Engine: EventTapHandler {
         let word = buffer.currentWord
         let ctx = resolvedContext
         guard word.count >= 4, word != liveFixLast else { return }
+        guard !personalVocabulary.protects(word, prefix: true) else { return }
         guard ctx.effectiveAutoSwitch, !ctx.appHardExcluded, ctx.effectiveExceptionMode.isEmpty else { return }   // кэш, не NSWorkspace (01.08)
         // ⚠️ Chromium/Electron (добавлено 28.07, дыра найдена при разборе #19): здесь этой проверки
         // НЕ БЫЛО, хотя inline-путь Chromium запрещает с 0.2.68 (F6). То есть мид-словная правка в
@@ -2124,7 +2157,7 @@ final class Engine: EventTapHandler {
     /// Caps Lock отдельно ловить не нужно: при нём слово будет заглавным целиком, а такое мы и так
     /// не трогаем из-за требования строчной третьей буквы.
     private func fixTwoLeadingCaps(word: String, item: (word: String, deleteCount: Int, tail: String)) {
-        guard settings.twoCapsFix else { return }
+        guard settings.twoCapsFix, !personalVocabulary.protects(word) else { return }
         let ctx = resolvedContext
         if ctx.appHardExcluded || ctx.effectiveExceptionMode == "off" || ctx.matchedRule?.typoFix == .disable {
             return
@@ -2240,6 +2273,7 @@ final class Engine: EventTapHandler {
     }
 
     private func fixTypo(word: String, item: (word: String, deleteCount: Int, tail: String)) {
+        guard !personalVocabulary.protects(word) else { return }
         if fixCapsLockWord(word: word, item: item) { return }
         TypoFix.shared.noteTyped(word)
         guard let fixed = TypoFix.shared.suggest(word, enabledOverride: resolvedContext.effectiveTypoFix) else { return }
@@ -2259,6 +2293,7 @@ final class Engine: EventTapHandler {
     private func autoConversionProposal(word: String, soft: Bool, completed: Bool = false)
         -> (text: String, toCyrillic: Bool, rescue: Bool)?
     {
+        guard !personalVocabulary.protects(word) else { return nil }
         guard Warm.isReady else { return nil }   // см. Warm: до готовности молчим, а не блокируем колбэк
         // ТРЕТЬЯ ПИСЬМЕННОСТЬ — МОЛЧИМ (задачи 105/106, отзыв @Tigran1963 про армянский).
         // Весь наш детектор устроен как разговор двух раскладок: словари русского и английского,
@@ -2422,7 +2457,7 @@ final class Engine: EventTapHandler {
         // а синтетический Return всё равно ушёл бы без модификаторов (postKey шлёт flags=[]).
         guard InputEventPolicy.allowsSnippetBoundary(flags) else { return false }
         let word = buffer.currentWord
-        guard !word.isEmpty else { return false }   // слово уже завершено пробелом → обычный путь
+        guard !word.isEmpty, !personalVocabulary.protects(word) else { return false }   // слово уже завершено пробелом → обычный путь
         // Сверка с реальностью (аудит-гэп): enter-pre работает синхронно и не проходил через
         // boundary-сверку. Мнение разошлось → декод слова недостоверен → Enter без конверсии
         // (честно отправить как есть лучше, чем сконвертировать по чужой раскладке).

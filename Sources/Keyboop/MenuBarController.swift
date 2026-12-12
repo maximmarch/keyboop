@@ -815,6 +815,15 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         proofreading.toolTip = L10n.t("sage.command.help")
         menu.addItem(proofreading)
 
+        let remember = NSMenuItem(title: L10n.t("dictionary.correct"), action: #selector(correctAndRemember), keyEquivalent: "")
+        remember.target = self
+        remember.image = icon("pencil.and.list.clipboard", "pencil")
+        remember.toolTip = L10n.t("dictionary.help")
+        menu.addItem(remember)
+        let dictionary = NSMenuItem(title: L10n.t("dictionary.title"), action: #selector(openDictionary), keyEquivalent: "")
+        dictionary.target = self
+        dictionary.image = icon("book.closed")
+        menu.addItem(dictionary)
 
         menu.addItem(.separator())
 
@@ -956,6 +965,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     @objc private func selectMic(_ s: NSMenuItem) {
         if let uid = s.representedObject as? String { settings.voiceMicUID = uid; buildMenu() }
     }
+    @objc private func openDictionary() { PersonalDictionaryCommands.shared.show() }
+
+    @objc private func correctAndRemember() {
+        let app = appBeforeMenu
+        DispatchQueue.main.async { PersonalDictionaryCommands.shared.correct(in: app) }
+    }
+
     @objc private func proofreadSelection() {
         let app = appBeforeMenu
         DispatchQueue.main.async { [weak self] in self?.onProofreadSelection?(app) }

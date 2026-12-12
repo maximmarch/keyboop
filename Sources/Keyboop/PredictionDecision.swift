@@ -30,6 +30,22 @@ enum PredictionDecision {
         case model(before: String, prefix: String, contextWord: String)
     }
 
+    /// A matching typed burst can turn a next-word suggestion into a personal
+    /// completion. Apply exactly the same editor checks as for a fresh lookup.
+    static func completionStart(before: String, after: String, startsAtFieldStart: Bool,
+                                dictionaryCompletion: ((String) -> String?)?) -> (prefix: String, term: Choice?)? {
+        guard after.isEmpty || after.first?.isNewline == true,
+              let prefix = WordCompletionIndex.prefix(before: before, after: after, startsAtFieldStart: startsAtFieldStart),
+              prefix.count >= 3 else { return nil }
+        guard let spelling = dictionaryCompletion?(prefix) else { return (prefix, nil) }
+        guard !PredictionReferenceIndex.isInsideCode(before),
+              WordCompletionIndex.key(spelling).hasPrefix(WordCompletionIndex.key(prefix)),
+              spelling.count > prefix.count else { return (prefix, .skip(.noMatch)) }
+        // Only append to the user's own prefix, even if it is itself a known word.
+        let suffix = String(spelling.dropFirst(prefix.count))
+        return (prefix, .reference(prefix: prefix, suffix: suffix, source: .personalDictionary))
+    }
+
     static func resolve(before rawBefore: String, after: String, startsAtFieldStart: Bool,
                         endsAtFieldEnd: Bool = true, trigger: Trigger,
                         index: @autoclosure () -> WordCompletionIndex,
@@ -38,14 +54,15 @@ enum PredictionDecision {
                         useFieldReferences: Bool = false,
                         replySuffix: ((_ before: String, _ prefix: String) -> String?)? = nil,
                         personal: @autoclosure () -> PersonalPredictionHistory? = nil,
-                        preparedNextWord: String? = nil) -> Choice {
+                        preparedNextWord: String? = nil,
+                        dictionaryCompletion: ((String) -> String?)? = nil) -> Choice {
         guard after.isEmpty || after.first?.isNewline == true else { return .skip(.rightText) }
         let before = rawBefore.replacingOccurrences(of: "\u{00A0}", with: " ")
         switch trigger {
         case let .completion(useContext):
-            guard let prefix = WordCompletionIndex.prefix(before: before, after: after,
-                                                           startsAtFieldStart: startsAtFieldStart),
-                  prefix.count >= 3 else { return .skip(.noMatch) }
+            guard let (prefix, term) = completionStart(before: before, after: after, startsAtFieldStart: startsAtFieldStart,
+                                                      dictionaryCompletion: dictionaryCompletion) else { return .skip(.noMatch) }
+            if let term { return term }
             if let references = references(), useFieldReferences || !references.isEmpty {
                 if PredictionReferenceIndex.isInsideCode(before) { return .skip(.noMatch) }
                 switch references.lookup(prefix: prefix, before: before, after: after, startsAtFieldStart: startsAtFieldStart,

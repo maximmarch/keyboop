@@ -11,7 +11,7 @@ enum SecureInputPolicy {
 // the same selection, UTF-16 text-range reads and validation as a real editor.
 func AXUIElementCreateSystemWide() -> AXUIElement { AXUIElementCreateApplication(12344) }
 func AXUIElementGetPid(_ field: AXUIElement, _ pid: inout pid_t) -> AXError {
-    pid = 12345
+    pid = TextReplacer.receiver
     return .success
 }
 func AXUIElementCopyAttributeValue(_ field: AXUIElement, _ name: CFString, _ value: inout CFTypeRef?) -> AXError {
@@ -39,7 +39,15 @@ func AXUIElementCopyParameterizedAttributeValue(_ field: AXUIElement, _ name: CF
     return .success
 }
 
+struct NSRunningApplication {
+    var bundleIdentifier: String?
+    init?(processIdentifier: pid_t) {
+        bundleIdentifier = processIdentifier == 12345 ? Engine.bundleID : "org.example.overlay"
+    }
+}
+
 enum TextReplacer {
+    static var receiver: pid_t = 12345
     static let secureInputActive = false
     static var text = ""
     static var limit = Int.max

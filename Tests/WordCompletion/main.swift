@@ -203,6 +203,7 @@ precondition(PredictionDecision.resolve(before: "ZetaEng", after: "", startsAtFi
 let dictionaryFixture = FileManager.default.temporaryDirectory.appendingPathComponent("keyboop-vocabulary-\(UUID())")
 try FileManager.default.createDirectory(at: dictionaryFixture, withIntermediateDirectories: true)
 defer { try? FileManager.default.removeItem(at: dictionaryFixture) }
+try checkPersonalTerms(in: dictionaryFixture)
 func writeVocabulary(_ json: String, named filename: String) throws {
     try Data(json.utf8).write(to: dictionaryFixture.appendingPathComponent(filename))
 }

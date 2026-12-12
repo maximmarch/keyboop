@@ -1914,6 +1914,14 @@ final class DetailVC: NSViewController {
             ], fillsWidth: true),
             group(6),
             card([
+                controlRow(L10n.t("dictionary.title"),
+                           NSButton(title: L10n.t("dictionary.open"), target: self, action: #selector(showDictionary)),
+                           key: "dictionary.title"),
+                controlRow(L10n.t("dictionary.correct"), dictionaryShortcut(), subtitle: L10n.t("dictionary.help"),
+                           key: "dictionary.correct", wraps: true)
+            ], fillsWidth: true),
+            group(6),
+            card([
                 switchRow(L10n.t("completion.fieldWords"), L10n.t("completion.fieldWordsDetail"),
                           settings.predictionFieldWordsEnabled, #selector(togglePredictionFieldWords),
                           key: "completion.fieldWords", wraps: true),
@@ -2003,15 +2011,39 @@ final class DetailVC: NSViewController {
         return NSButton(title: label, target: self, action: #selector(recordWordCompletionShortcut))
     }
 
-    private func phraseCompletionShortcut() -> NSView {
-        let code = settings.phraseCompletionKeyCode
+    private func optionalShortcut(code: Int, modifiers: UInt64, record: Selector, reset: Selector) -> NSView {
         let label = code < 0 ? L10n.t("voice.postprocess.hotkeyAssign")
-            : HotkeyRecorderPanel.parts(mods: CGEventFlags(rawValue: settings.phraseCompletionModifiers),
+            : HotkeyRecorderPanel.parts(mods: CGEventFlags(rawValue: modifiers),
                                         keyLabel: KeyLabels.symbol(forKeyCode: code)).joined()
-        let assign = NSButton(title: label, target: self, action: #selector(recordPhraseCompletionShortcut))
+        let assign = NSButton(title: label, target: self, action: record)
         guard code >= 0 else { return assign }
-        let clear = NSButton(title: L10n.t("voice.postprocess.hotkeyClear"), target: self, action: #selector(clearPhraseCompletionShortcut))
+        let clear = NSButton(title: L10n.t("voice.postprocess.hotkeyClear"), target: self, action: reset)
         return NSStackView(views: [assign, clear])
+    }
+
+    @objc private func showDictionary() { PersonalDictionaryCommands.shared.show() }
+
+    private func dictionaryShortcut() -> NSView {
+        optionalShortcut(code: settings.dictionaryKeyCode, modifiers: settings.dictionaryModifiers,
+                         record: #selector(recordDictionaryShortcut), reset: #selector(clearDictionaryShortcut))
+    }
+
+    @objc private func recordDictionaryShortcut() {
+        startHotkeyRecording(what: L10n.t("dictionary.correct"), slot: .dictionary) { [weak self] code, mods, _ in
+            self?.settings.dictionaryKeyCode = code
+            self?.settings.dictionaryModifiers = mods.rawValue
+        }
+    }
+
+    @objc private func clearDictionaryShortcut() {
+        settings.dictionaryKeyCode = -1
+        settings.dictionaryModifiers = 0
+        reshow()
+    }
+
+    private func phraseCompletionShortcut() -> NSView {
+        optionalShortcut(code: settings.phraseCompletionKeyCode, modifiers: settings.phraseCompletionModifiers,
+                         record: #selector(recordPhraseCompletionShortcut), reset: #selector(clearPhraseCompletionShortcut))
     }
 
     @objc private func recordPhraseCompletionShortcut() {

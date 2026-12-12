@@ -378,7 +378,7 @@ enum HotkeyGuard {
     ///
     /// Добавляя СЛЕДУЮЩИЙ хоткей, добавь его сюда же. Это единственное место, где перечислены все.
     enum Slot: CaseIterable {
-        case convert, voice, voicePostProcess, instant, snippet, pasteDictation, typographyUndo, wordCompletion, phraseCompletion
+        case convert, voice, voicePostProcess, instant, snippet, pasteDictation, typographyUndo, wordCompletion, phraseCompletion, dictionary
 
         var isSuggestion: Bool { self == .wordCompletion || self == .phraseCompletion }
 
@@ -404,6 +404,7 @@ enum HotkeyGuard {
             case .typographyUndo:   return L10n.t("is.busy.typoUndo")
             case .wordCompletion:  return L10n.t("completion.title")
             case .phraseCompletion: return L10n.t("completion.fullShortcut")
+            case .dictionary:       return L10n.t("dictionary.correct")
             }
         }
 
@@ -417,7 +418,7 @@ enum HotkeyGuard {
         var settingsSection: SettingsSection {
             switch self {
             case .convert, .instant:                  return .switching
-            case .wordCompletion, .phraseCompletion:  return .predictiveInput
+            case .wordCompletion, .phraseCompletion, .dictionary: return .predictiveInput
             case .voice, .voicePostProcess, .pasteDictation: return .voice
             case .snippet:  return .snippets
             case .typographyUndo:  return .typography
@@ -440,6 +441,9 @@ enum HotkeyGuard {
             case .instant:
                 guard s.instantSwitchEnabled else { return nil }
                 return (s.instantSwitchMode, s.instantSwitchKeyCode, s.instantSwitchMods)
+            case .dictionary:
+                guard s.dictionaryKeyCode >= 0 else { return nil }
+                return ("key", s.dictionaryKeyCode, s.dictionaryModifiers)
             case .snippet:
                 guard s.snippetPickKeyCode >= 0 else { return nil }
                 return ("key", s.snippetPickKeyCode, s.snippetPickModifiers)

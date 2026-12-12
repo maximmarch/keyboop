@@ -34,7 +34,8 @@ private var onLoad: (() -> Void)?
 precondition(VoiceController.busyMarker.path.hasPrefix(scratch.path + "/"))
 let model = VoiceController.modelsDir.appendingPathComponent("fixture")
 try Data([1]).write(to: model)
-let voice = VoiceController.shared
+let personalDictionary = PersonalDictionary(file: scratch.appendingPathComponent("terms.json"))
+let voice = VoiceController(vocabularyForApp: personalDictionary.snapshot(for:))
 let settings = AppSettings.shared
 settings.voiceHistoryEnabled = false
 settings.escSaveToHistory = false
@@ -292,22 +293,30 @@ voice.endFromIndicator(session: VoiceIndicator.session!,
 finished()
 check(TextReplacer.text == "testingtesting" && insertions == 2, "button preserves prior insertion receipt")
 
-func clickWithPendingPhrase(change: () -> Void = {}) {
-    resetEditor()
+func withHeldRecognition(_ operation: () throws -> Void) rethrows {
     let gate = DispatchSemaphore(value: 0)
     asrLock.withLock { pendingASR = gate }
-    AudioRecorder.next.samples[0] = 0.25
-    start(); voice.end()
-    change()
-    AudioRecorder.next.samples[0] = 0.75
-    start()
-    let down = downEvent()
-    TextReplacer.Target.invalidateForMouseDown(down)
-    voice.endFromIndicator(session: VoiceIndicator.session!,
-                           click: TextReplacer.Target.claimIndicatorClick(NSEvent(cgEvent: down)!))
-    asrLock.withLock { pendingASR = nil }
-    gate.signal()
-    finished()
+    defer {
+        asrLock.withLock { pendingASR = nil }
+        gate.signal()
+        finished()
+    }
+    try operation()
+}
+
+func clickWithPendingPhrase(change: () -> Void = {}) {
+    resetEditor()
+    withHeldRecognition {
+        AudioRecorder.next.samples[0] = 0.25
+        start(); voice.end()
+        change()
+        AudioRecorder.next.samples[0] = 0.75
+        start()
+        let down = downEvent()
+        TextReplacer.Target.invalidateForMouseDown(down)
+        voice.endFromIndicator(session: VoiceIndicator.session!,
+                               click: TextReplacer.Target.claimIndicatorClick(NSEvent(cgEvent: down)!))
+    }
     AudioRecorder.next = .init()
 }
 clickWithPendingPhrase()
@@ -319,6 +328,8 @@ check(TextReplacer.text == "DRAFTsecond" && insertions == 1 && AppBanner.recover
 clickWithPendingPhrase { TextReplacer.Target.invalidateForMouseDown(downEvent()) }
 check(TextReplacer.text == "second" && insertions == 1 && AppBanner.recoveries == 1,
       "button cannot bless earlier click")
+
+try checkPersonalDictation(in: personalDictionary)
 
 // Fast-forward the actual timer rather than waiting minutes or mocking the engine.
 func timer() -> DispatchWorkItem? {

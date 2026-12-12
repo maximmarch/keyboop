@@ -152,6 +152,11 @@ extension TextReplacer {
                 return snapshot == nil || snapshot?.receiver == expected.pid
             }
         }
+        /// The observed receiver can be a nonactivating panel above the front app.
+        var dictationReceiverPID: pid_t? {
+            guard case let .dictation(stamp) = focusCheck else { return nil }
+            return stamp?.pid
+        }
         private let focusCheck: FocusCheck
         private let ready = DispatchGroup()
         private var initial: Snapshot?

@@ -93,6 +93,7 @@ final class AppSettings {
             "predictiveLocalModelEnabled": false,
             "wordCompletionKeyCode": 48,
             "phraseCompletionKeyCode": -1,
+            "dictionaryKeyCode": -1,
             "wordCompletionModifiers": Int(CGEventFlags.maskAlternate.rawValue),
             Key.sound: true,
             // Звук переключения — по умолчанию СИСТЕМНЫЙ Pop (решение автора 25.07: свой звук есть
@@ -229,6 +230,14 @@ final class AppSettings {
     var phraseCompletionModifiers: UInt64 {
         get { UInt64(truncatingIfNeeded: d.integer(forKey: "phraseCompletionModifiers")) }
         set { d.set(Int(truncatingIfNeeded: newValue), forKey: "phraseCompletionModifiers") }
+    }
+    var dictionaryKeyCode: Int {
+        get { d.integer(forKey: "dictionaryKeyCode") }
+        set { d.set(newValue, forKey: "dictionaryKeyCode") }
+    }
+    var dictionaryModifiers: UInt64 {
+        get { UInt64(truncatingIfNeeded: d.integer(forKey: "dictionaryModifiers")) }
+        set { d.set(Int(truncatingIfNeeded: newValue), forKey: "dictionaryModifiers") }
     }
 
     /// Предиктивное переключение раскладки до первой буквы (по тексту у курсора, чату и памяти).

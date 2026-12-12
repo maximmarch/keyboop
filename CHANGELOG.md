@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add a local personal dictionary for dictation, typing suggestions and protection from automatic corrections. Limit entries by app or active project. Use Correct and Remember on a selection to save the spelling and replace the original text.
 - Stop the microphone and cancel pending starts when dictation is turned off. If the post-processing provider or server changes before a request, skip that request for the current dictation.
 - Let the checkmark finish dictation in the original field. Detect partial insertions even with automatic Return off and offer the full text through history or a copy button.
 - Keep expired dictations and audio out of history when the retention period increases. Mark partially recovered call audio separately from a complete transcript.

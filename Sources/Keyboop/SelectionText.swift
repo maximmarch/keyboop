@@ -73,59 +73,128 @@ extension SelectionText {
         fileprivate let pid: pid_t
         fileprivate let element: AXUIElement
         fileprivate let range: CFTypeRef
+        fileprivate let context: CorrectionContext
 
         func isCurrent() -> Bool {
-            guard !IsSecureEventInputEnabled(),
-                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-                  let current = SelectionText.readAX(), CFEqual(element, current.element),
-                  text.utf16.elementsEqual(current.text.utf16),
-                  let selectedRange = SelectionText.selectionRange(in: current.element) else { return false }
-            return CFEqual(range, selectedRange)
+            SelectionText.checkedSelection(in: pid, matching: self) != nil
         }
 
         func replace(with replacement: String) -> Bool {
-            guard isCurrent() else { return false }
-            return SelectionText.write(element, replacement)
+            replace(with: replacement, permitted: { true })
+        }
+
+        func replace(with replacement: String, permitted: () -> Bool) -> Bool {
+            // Browser privacy and the front application can change during AX IPC.
+            guard isCurrent(), permitted(), !IsSecureEventInputEnabled(),
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+            return SelectionText.write(element, replacement, over: range)
+        }
+    }
+
+    /// A tabbed editor can keep the very same native text view for multiple documents.
+    /// Missing optional metadata is stable only if the app actually reports it missing.
+    fileprivate struct CorrectionContext {
+        private let window: AXUIElement?
+        private let fieldDocument: String?
+        private let document: String?
+        private let title: String?
+
+        init?(_ field: AXUIElement) {
+            var failed = false
+            func read(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+                var value: CFTypeRef?
+                switch AXUIElementCopyAttributeValue(element, name as CFString, &value) {
+                case .success: return value
+                case .noValue, .attributeUnsupported: return nil
+                default: failed = true; return nil
+                }
+            }
+            fieldDocument = read(field, kAXDocumentAttribute) as? String
+            if let value = read(field, kAXWindowAttribute) {
+                guard CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+                let owner = value as! AXUIElement
+                AXUIElementSetMessagingTimeout(owner, 0.08)
+                window = owner
+                document = read(owner, kAXDocumentAttribute) as? String
+                title = read(owner, kAXTitleAttribute) as? String
+            } else {
+                window = nil
+                document = nil
+                title = nil
+            }
+            if failed { return nil }
+        }
+
+        func matches(_ other: Self) -> Bool {
+            guard fieldDocument == other.fieldDocument, document == other.document, title == other.title else { return false }
+            switch (window, other.window) {
+            case (.none, .none): return true
+            case let (a?, b?): return CFEqual(a, b)
+            default: return false
+            }
         }
     }
 
     static func correctionTarget(in pid: pid_t) -> CorrectionTarget? {
-        guard !IsSecureEventInputEnabled(),
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-              let (element, text) = readAX() else { return nil }
-        var actualPID: pid_t = 0
-        guard AXUIElementGetPid(element, &actualPID) == .success, actualPID == pid else { return nil }
-        var subrole: CFTypeRef?
-        AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole)
-        guard subrole as? String != kAXSecureTextFieldSubrole as String else { return nil }
-        let owner = ownerApp(of: element)
-        guard !isGecko(bundleID: owner.bid, bundleURL: owner.url) else { return nil }
+        checkedSelection(in: pid, matching: nil)
+    }
+
+    private static func checkedSelection(in pid: pid_t, matching original: CorrectionTarget?) -> CorrectionTarget? {
+        // Reject a different field or document before asking it for any selected text.
+        guard let element = focusedTypingElement(in: pid, requireSystemFocus: true),
+              original.map({ CFEqual($0.element, element) }) ?? true,
+              let context = CorrectionContext(element),
+              original?.context.matches(context) ?? true else { return nil }
+        if original == nil {
+            let owner = ownerApp(of: element)
+            guard !isGecko(bundleID: owner.bid, bundleURL: owner.url) else { return nil }
+        }
         var writable = DarwinBoolean(false)
         guard AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &writable) == .success,
-              writable.boolValue, let range = selectionRange(in: element) else { return nil }
-        return CorrectionTarget(text: text, pid: pid, element: element, range: range)
+              writable.boolValue, let range = selectionRange(in: element),
+              original.map({ CFEqual($0.range, range) }) ?? true,
+              let text = selectedText(in: element), !text.isEmpty,
+              characterRange(range).map({ $0.length == text.utf16.count }) ?? true,
+              original.map({ $0.text.utf16.elementsEqual(text.utf16) }) ?? true else { return nil }
+        // AX exposes range and content separately. Confirm the pair is stable across
+        // those reads, including for an identical range whose contents were replaced.
+        guard let focused = focusedTypingElement(in: pid, requireSystemFocus: true), CFEqual(element, focused),
+              let latest = CorrectionContext(element), context.matches(latest),
+              let current = selectionRange(in: element), CFEqual(range, current),
+              let confirmed = selectedText(in: element), text.utf16.elementsEqual(confirmed.utf16),
+              !IsSecureEventInputEnabled() else { return nil }
+        return CorrectionTarget(text: text, pid: pid, element: element, range: range, context: context)
+    }
+
+    private static func characterRange(_ value: CFTypeRef) -> CFRange? {
+        var span = CFRange()
+        guard CFGetTypeID(value) == AXValueGetTypeID(),
+              AXValueGetValue(value as! AXValue, .cfRange, &span),
+              span.location >= 0, span.length > 0, span.location <= Int.max - span.length else { return nil }
+        return span
     }
 
     private static func selectionRange(in element: AXUIElement) -> CFTypeRef? {
-        for attribute in [kAXSelectedTextRangeAttribute, "AXSelectedTextMarkerRange"] {
-            var range: CFTypeRef?
-            if AXUIElementCopyAttributeValue(element, attribute as CFString, &range) == .success, let range {
-                return range
-            }
+        var value: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &value) {
+        case .success:
+            guard let value, characterRange(value) != nil else { return nil }
+            return value
+        case .attributeUnsupported, .noValue:
+            return typingAttribute(element, "AXSelectedTextMarkerRange")
+        default: return nil
         }
-        return nil
     }
 
-    private static func readAX() -> (element: AXUIElement, text: String)? {
-        let sys = AXUIElementCreateSystemWide()
-        var focused: CFTypeRef?
-        let fErr = AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focused)
-        guard fErr == .success, let raw = focused, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
-        let element = raw as! AXUIElement
+    private static func selectedText(in element: AXUIElement) -> String? {
+        var subrole: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole)
+        guard (status == .success && subrole is String) || status == .attributeUnsupported || status == .noValue,
+              subrole as? String != kAXSecureTextFieldSubrole as String, !IsSecureEventInputEnabled() else { return nil }
         var sel: CFTypeRef?
         let sErr = AXUIElementCopyAttributeValue(element, kAXSelectedTextAttribute as CFString, &sel)
-        guard sErr == .success, let text = sel as? String, !text.isEmpty else { return nil }
-        return (element, text)
+        if sErr == .noValue { return "" } // some editors collapse the selection after a write
+        return sErr == .success ? sel as? String : nil
     }
 
     /// Известные программы на Gecko. Форки с незнакомым id ловит проверка XUL в `isGecko`.
@@ -178,11 +247,20 @@ extension SelectionText {
         return (bid, front?.bundleIdentifier == bid ? front?.bundleURL : nil)
     }
 
-    private static func write(_ element: AXUIElement, _ replacement: String) -> Bool {
+    private static func write(_ element: AXUIElement, _ replacement: String, over selection: CFTypeRef) -> Bool {
         guard AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString,
-                                          replacement as CFTypeRef) == .success else { return false }
-        guard let current = typingAttribute(element, kAXSelectedTextAttribute) as? String else { return true }
-        return current.isEmpty || current == replacement
+                                          replacement as CFTypeRef) == .success,
+              !IsSecureEventInputEnabled(), let current = selectedText(in: element) else { return false }
+        if !current.isEmpty { return current.utf16.elementsEqual(replacement.utf16) }
+        // AppKit normally collapses the selection. Verify the actual inserted span
+        // without moving the caret, retrying the write or reading an entire large document.
+        let count = replacement.utf16.count
+        guard !IsSecureEventInputEnabled(), let before = characterRange(selection),
+              before.location <= Int.max - count,
+              let caret = typingSelection(in: element), caret.length == 0, caret.location == before.location + count,
+              let inserted = typingText(in: element, range: NSRange(location: before.location, length: count),
+                                        requireKnownSize: true) else { return false }
+        return inserted.utf16.elementsEqual(replacement.utf16)
     }
 
     /// A bounded snapshot at a collapsed caret. Auto-proofreading uses only editors with
@@ -279,21 +357,24 @@ extension SelectionText {
                                                                 length: min(16, value.length - selected.location))))
     }
 
-    private static func focusedTypingElement(in pid: pid_t) -> AXUIElement? {
+    private static func focusedTypingElement(in pid: pid_t, requireSystemFocus: Bool = false) -> AXUIElement? {
         guard !IsSecureEventInputEnabled(), pid != ProcessInfo.processInfo.processIdentifier,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
         let system = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(system, 0.08)
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.08)
-        guard let focus = typingAttribute(system, kAXFocusedUIElementAttribute)
-                ?? typingAttribute(app, kAXFocusedUIElementAttribute),
-              CFGetTypeID(focus) == AXUIElementGetTypeID() else { return nil }
+        var focus = typingAttribute(system, kAXFocusedUIElementAttribute)
+        if focus == nil, !requireSystemFocus {
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, 0.08)
+            focus = typingAttribute(app, kAXFocusedUIElementAttribute)
+        }
+        guard let focus, CFGetTypeID(focus) == AXUIElementGetTypeID() else { return nil }
         let element = focus as! AXUIElement
         var owner: pid_t = 0
         guard AXUIElementGetPid(element, &owner) == .success, owner == pid else { return nil }
         AXUIElementSetMessagingTimeout(element, 0.08)
-        guard typingAttribute(element, kAXRoleAttribute) as? String != kAXSecureTextFieldSubrole as String else { return nil }
+        let role = typingAttribute(element, kAXRoleAttribute) as? String
+        guard (!requireSystemFocus || role != nil), role != kAXSecureTextFieldSubrole as String else { return nil }
         return element
     }
 
@@ -317,7 +398,7 @@ extension SelectionText {
         return AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, value) == .success
     }
 
-    private static func typingText(in element: AXUIElement, range: NSRange) -> String? {
+    private static func typingText(in element: AXUIElement, range: NSRange, requireKnownSize: Bool = false) -> String? {
         guard range.length > 0 else { return "" }
         var parameter = CFRange(location: range.location, length: range.length)
         guard let value = AXValueCreate(.cfRange, &parameter) else { return nil }
@@ -326,6 +407,10 @@ extension SelectionText {
                                                       value, &result) == .success, let text = result as? String,
            text.utf16.count == range.length {
             return text
+        }
+        if requireKnownSize {
+            guard let size = typingAttribute(element, kAXNumberOfCharactersAttribute) as? Int,
+                  size <= 16_384, NSMaxRange(range) <= size else { return nil }
         }
         guard let full = typingAttribute(element, kAXValueAttribute) as? NSString,
               full.length <= 16_384, NSMaxRange(range) <= full.length else { return nil }

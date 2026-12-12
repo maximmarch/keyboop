@@ -150,6 +150,11 @@ final class EventTap {
     ///
     /// Самоизлечение: обычное (непроглоченное) нажатие той же клавиши УБИРАЕТ её из набора — поэтому
     /// потерянный keyUp (переключились из приложения с зажатой клавишей) не отравляет следующий ввод.
+    private var editingDictionary: Bool {
+        let key = NSApp.keyWindow
+        return key is DictionaryEditor || key is PersonalDictionaryWindow
+    }
+
     private var swallowedDownKeyCodes = Set<Int64>()
     private var wordCompletionHeldKey: Int64?
 
@@ -551,6 +556,16 @@ final class EventTap {
             if type == .tapDisabledByTimeout { (handler as? Engine)?.disableInlineAfterTapTimeout() }
         case .keyDown:
             let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+            // Never run text automation or learn from the dictionary editor itself.
+            if editingDictionary {
+                if comboArmed { otherKeyDuringCombo = true }
+                modkeyArmed = false
+                fnArmed = false
+                voiceModArmed = false
+                otherKeyBetweenTaps = true
+                if swallowedDownKeyCodes.contains(keyCode), event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return nil }
+                return Unmanaged.passUnretained(event)
+            }
             if wordCompletionHeldKey == keyCode {
                 if event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return nil }
                 wordCompletionHeldKey = nil // Tap may have missed the release.
@@ -789,6 +804,15 @@ final class EventTap {
                     return swallowDown(keyCode)
                 }
             }
+            if s.dictionaryKeyCode >= 0, keyMatches(keyCode, s.dictionaryKeyCode) {
+                let want = relevantMods(CGEventFlags(rawValue: s.dictionaryModifiers))
+                if !want.isEmpty, relevantMods(event.flags) == want {
+                    if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                        engine?.requestDictionaryCorrection()
+                    }
+                    return swallowDown(keyCode)
+                }
+            }
             // Вставка последней диктовки. Стоит здесь же, среди «работы с чужим полем по сочетанию»,
             // и ДО раскладочных веток: клавиша с модификаторами не должна дойти до конверсии.
             if s.pasteDictationEnabled, keyMatches(keyCode, s.pasteDictationKeyCode) {
@@ -924,7 +948,7 @@ final class EventTap {
 
     @discardableResult
     private func handleFlags(_ flags: CGEventFlags, keyCode: Int64) -> Bool {
-        if HotkeyRecording.active { return false }   // идёт запись комбинации — не перехватываем (см. keyDown)
+        if HotkeyRecording.active || (editingDictionary && !voiceActive) { return false }   // идёт запись комбинации — не перехватываем (см. keyDown)
         let s = AppSettings.shared
         // АРБИТРАЖ СТАРЫХ КОНФЛИКТНЫХ НАСТРОЕК (#195). До проверки `sameTrigger` человек мог
         // сохранить и «конверсия = 2×⌥ + диктовка = правый ⌥», и точное совпадение «обе функции =

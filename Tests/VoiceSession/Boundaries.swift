@@ -31,6 +31,7 @@ final class UserDefaults {
     func double(forKey key: String) -> Double { object(forKey: key) as? Double ?? 0 }
     func string(forKey key: String) -> String? { object(forKey: key) as? String }
     func data(forKey key: String) -> Data? { object(forKey: key) as? Data }
+    func array(forKey key: String) -> [Any]? { object(forKey: key) as? [Any] }
 }
 
 final class AudioRecorder {
@@ -85,21 +86,27 @@ struct GigaAMONNX {
     func finishStream() -> String? { nil }
     func resetStream() {}
 }
-struct VoiceDictionary {
-    static let shared = VoiceDictionary()
-    func recognitionHint() -> String? { nil }
-    func apply(_ text: String) -> String { text }
-    func keepsCase(_ word: String) -> Bool { false }
+protocol PairListStore: AnyObject {
+    func pairs() -> [(String, String)]
+    func setAll(_ pairs: [(String, String)])
 }
 
 final class URLSession {
     static let lock = NSLock()
     static var hosts: [String] = []
+    static var reply: String?
     init(configuration: URLSessionConfiguration, delegate: LoopbackModelRequestDelegate, delegateQueue: OperationQueue?) {}
     func data(for request: URLRequest) async throws -> (Data, URLResponse) {
-        precondition(String(decoding: request.httpBody!, as: UTF8.self).contains("testing"))
-        Self.lock.withLock { Self.hosts.append(request.url!.host!) }
-        throw URLError(.cancelled)
+        let reply = Self.lock.withLock {
+            Self.hosts.append(request.url!.host!)
+            return Self.reply
+        }
+        guard let reply else {
+            precondition(String(decoding: request.httpBody!, as: UTF8.self).contains("testing"))
+            throw URLError(.cancelled)
+        }
+        let body = try JSONSerialization.data(withJSONObject: ["choices": [["message": ["content": reply]]]])
+        return (body, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
     }
 }
 struct LoopbackModelRequestDelegate {}
@@ -124,8 +131,12 @@ enum PredictionReferenceIndex {
 struct SageRuntime {
     static let shared = SageRuntime(), dictationBudget: Double = 1
     enum State { case unavailable, ready }
-    let state = State.unavailable
-    func correctDictation(_ text: String, allowed: () async -> Bool) async -> String { text }
+    static var reply: String?
+    var state: State { Self.reply == nil ? .unavailable : .ready }
+    func correctDictation(_ text: String, allowed: () async -> Bool) async -> String {
+        guard await allowed(), let reply = Self.reply else { return text }
+        return SageCorrectionText.validatedDictation(reply, for: text) ?? text
+    }
 }
 struct VoiceHistory {
     static let shared = VoiceHistory()
@@ -171,7 +182,10 @@ struct LayoutManager {}
 struct MenuBarController { static let shared: Self? = nil; func pushLevel(_ rms: Float) {} }
 struct AudioImporter { static let shared = Self(); let isRunning = false }
 struct CallRecorder { static let shared = Self(); let isBusy = false }
-enum Engine { static func frontmostBundleID() -> String { "test" } }
+enum Engine {
+    static var bundleID = "test"
+    static func frontmostBundleID() -> String { bundleID }
+}
 enum Sounds { static let allMuted = true; static func beep() {} }
 enum CueSynth { static let startData = Data(), stopData = Data(), failData = Data() }
 enum SystemVolume { static func restore() {}; static func duck(to level: Float) {} }

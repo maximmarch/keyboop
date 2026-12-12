@@ -42,6 +42,14 @@ struct PersonalPredictionObservation {
         return Self(word: word, context: Array(verified.reversed()), at: at)
     }
 
+    /// A private term breaks the chain. Only later, independently verified
+    /// words may provide context for the next observation.
+    func excludingReservedWords(_ reserved: (String) -> Bool) -> Self? {
+        guard !reserved(word) else { return nil }
+        guard let lastPrivate = context.lastIndex(where: reserved) else { return self }
+        return Self(id: id, word: word, context: Array(context.suffix(from: lastPrivate + 1)), at: at)
+    }
+
     static func context(before: String, startsAtFieldStart: Bool) -> [String] {
         var tail = before[...]
         var words: [String] = []
@@ -119,6 +127,9 @@ struct PersonalPredictionHistory: Codable {
     var version = 1
     private var words: [String: Evidence] = [:]
     private var contexts: [String: [String: Evidence]] = [:]
+
+    /// Canonical display spellings only. Contexts and scores stay in the history.
+    var learnedWords: [String] { words.keys.sorted().compactMap { words[$0]?.word } }
 
     mutating func record(_ observation: PersonalPredictionObservation) {
         let key = WordCompletionIndex.key(observation.word)

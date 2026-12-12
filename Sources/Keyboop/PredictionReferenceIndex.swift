@@ -10,6 +10,7 @@ struct PredictionReferenceIndex {
     }
 
     enum Source: String {
+        case personalDictionary = "prediction.personalDictionary"
         case glossary = "prediction.glossary"
         case field = "prediction.fieldWord"
         case reply = "prediction.replyWord"

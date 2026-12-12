@@ -4,7 +4,9 @@ import AVFoundation
 /// Оркестратор голосового ввода (диктовка): hold-хоткей → запись → transcribe.cpp →
 /// вставка БЕЗ буфера (принцип №1). Всё локально, без сети (принцип №2).
 final class VoiceController {
-    static let shared = VoiceController()
+    // Resolve the archive only on begin(), never when the event tap queries recording state.
+    static let shared = VoiceController { PersonalDictionary.shared.snapshot(for: $0) }
+    private let vocabularyForApp: (String) -> PersonalVocabulary
     private let settings = AppSettings.shared
     private let recorder = AudioRecorder()
     private let layout = LayoutManager()
@@ -32,8 +34,8 @@ final class VoiceController {
     /// Поколения, которые надо положить ТОЛЬКО в историю, без вставки в поле (отмена по Escape, R37).
     private var historyOnlyGens = Set<Int>()
     private var sessionPostProcess: VoicePostProcessor.DictationRequest?
-    /// Активное приложение в момент начала диктовки (для контекстных профилей).
-    private var sessionTargetBundleID = ""
+    /// Keep the app and its active project's immutable vocabulary together across async recognition.
+    private var sessionContext: (bundleID: String, vocabulary: PersonalVocabulary)?
     private final class Destination {
         let target = TextReplacer.Target.capture(dictation: true)
         var receipts: [TextReplacer.Target.DictationReceipt] = []
@@ -93,7 +95,8 @@ final class VoiceController {
     enum State { case idle, recording, processing }
     var onStateChange: ((State) -> Void)?
 
-    private init() {
+    init(vocabularyForApp: @escaping (String) -> PersonalVocabulary) {
+        self.vocabularyForApp = vocabularyForApp
         recorder.setLevelHook { rms in
             VoiceIndicator.shared.pushLevel(rms)
             MenuBarController.shared?.pushLevel(rms)
@@ -213,13 +216,18 @@ final class VoiceController {
         let destination = Destination()
         waitingDestinations.add(destination)
         sessionTarget = destination
-        sessionTargetBundleID = Engine.frontmostBundleID()
+        // Keep the existing voice profile, but never lend the front application's
+        // private entries to a different process hosting the focused editor.
+        let receiver = destination.target.dictationReceiverPID.flatMap {
+            NSRunningApplication(processIdentifier: $0)?.bundleIdentifier
+        }
+        sessionContext = (Engine.frontmostBundleID(), vocabularyForApp(receiver ?? ""))
         sessionRecognition = VoiceRecognitionJob()
         lastVoiceUseAt = Date()        // маркер «пользователь диктует» для анти-карусели pressure-выгрузки
         Task { @MainActor [self] in
             defer {
                 starting = false
-                if !recorder.isRecording { sessionTarget = nil }
+                if !recorder.isRecording { sessionTarget = nil; sessionContext = nil }
             }
             // Доступ к микрофону — ПЕРВЫМ (даже без модели), чтобы новый юзер увидел системный промпт.
             guard !abortStart, settings.voiceEnabled else { VoiceGate.set(false); return }
@@ -311,7 +319,8 @@ final class VoiceController {
         let wantPostProcess = postProcess?.authorized == true
         let wantProofreading = settings.sageEnabled && settings.voiceSageProofreading && SageRuntime.shared.state == .ready
         sessionPostProcess = nil
-        let targetBundleID = sessionTargetBundleID
+        let (targetBundleID, vocabulary) = sessionContext ?? ("", .empty)
+        sessionContext = nil
         recordingSessionToken &+= 1
         let usedNativeStream = liveLock.withLock { nativeStreamSessionId == sessionID }
         invalidateLiveSession()
@@ -422,12 +431,13 @@ final class VoiceController {
                 return
             }
             let ghostsCleaned = WhisperGhosts.clean(text, modelID: activeId).trimmingCharacters(in: .whitespacesAndNewlines)
-            let cleaned = VoiceTextCleaner.clean(
+            let candidate = VoiceTextCleaner.clean(
                 ghostsCleaned,
                 languageHint: lang,
                 removeFillers: self.settings.voiceRemoveFillers,
                 collapseStutters: self.settings.voiceCollapseStutters
             )
+            let cleaned = Self.preserveTerms(in: ghostsCleaned, candidate: candidate, vocabulary: vocabulary)
             var corrected = cleaned
             if wantProofreading, SageCorrectionText.supports(cleaned),
                await MainActor.run(body: { self.shouldProofread(gen) }) {
@@ -435,15 +445,19 @@ final class VoiceController {
                     if !self.recorder.isRecording { VoiceIndicator.shared.showProcessing(L10n.t("voice.sage.checking")) }
                 }
                 let sageStart = ProcessInfo.processInfo.systemUptime
-                corrected = await SageRuntime.shared.correctDictation(cleaned) {
+                let proofread = await SageRuntime.shared.correctDictation(cleaned) {
                     await MainActor.run { self.shouldProofread(gen) }
                 }
+                corrected = Self.preserveTerms(in: cleaned, candidate: proofread, vocabulary: vocabulary)
                 kbLog("voice #\(gen): SAGE \(Int((ProcessInfo.processInfo.systemUptime - sageStart) * 1000)) ms")
             }
-            var finalText = VoiceDictionary.shared.apply(corrected)
+            var finalText = vocabulary.applyDictation(corrected, fallback: VoiceDictionary.shared.apply)
             var showFallbackToast = false
 
-            if wantPostProcess, let postProcess, !finalText.isEmpty {
+            // Personal pronunciations and spellings stay local, including on an explicit
+            // AI shortcut. The ordinary dictionary can itself introduce a matching spelling.
+            if wantPostProcess, let postProcess, !finalText.isEmpty,
+               !vocabulary.hasDictationTerm(in: corrected), !vocabulary.hasDictationTerm(in: finalText) {
                 let shouldRunLLM = await MainActor.run {
                     self.liveTranscriptions.contains(gen) && !self.historyOnlyGens.contains(gen) && postProcess.authorized
                 }
@@ -457,6 +471,7 @@ final class VoiceController {
                         languageHint: lang, generationID: gen, dictation: postProcess
                     ) {
                     case .success(let enhanced):
+                        guard vocabulary.allowsCorrection(from: finalText, to: enhanced) else { break }
                         finalText = enhanced
                         kbLog("voice: ai-post (\(postProcess.provider)) → \(enhanced.count) симв.")
                     case .failure(let err):
@@ -484,7 +499,7 @@ final class VoiceController {
                 self.deliveryOrder.submit(gen) { advance in
                     self.deliver(
                         deliveredText, destination: target, autoEnter: autoEnter, returnMods: returnMods, stopStamp: stopStamp,
-                        historyOnly: historyOnly, contextDecision: contextDecision, recording: recording
+                        historyOnly: historyOnly, contextDecision: contextDecision, vocabulary: vocabulary, recording: recording
                     ) {
                         _ = self.endTranscription(gen)
                         self.historyOnlyGens.remove(gen)
@@ -497,6 +512,16 @@ final class VoiceController {
                 }
             }
         }
+    }
+
+    /// Local cleanup and SAGE may add punctuation or reveal a new pronunciation, but
+    /// cannot discard one already recognized, even for a dictation-only entry.
+    private static func preserveTerms(in original: String, candidate: String, vocabulary: PersonalVocabulary) -> String {
+        guard candidate != original else { return original }
+        guard vocabulary.allowsCorrection(from: original, to: candidate),
+              !vocabulary.hasDictationTerm(in: original) || vocabulary.preservesDictationTerms(from: original, to: candidate)
+        else { return original }
+        return candidate
     }
 
     @MainActor
@@ -631,6 +656,7 @@ final class VoiceController {
             return
         }
         sessionTarget = nil
+        sessionContext = nil
         let owner = recordingSessionToken
         recordingSessionToken &+= 1
         invalidateLiveSession()
@@ -657,6 +683,7 @@ final class VoiceController {
         }
         guard recorder.isRecording else { VoiceGate.set(false); return }
         sessionTarget = nil
+        sessionContext = nil
         let owner = recordingSessionToken
         recordingSessionToken &+= 1
         invalidateLiveSession()
@@ -775,36 +802,45 @@ final class VoiceController {
     /// несут смысл, а многоточие вдобавок часто ставит сама модель на оборванной фразе.
     /// Регистр опускаем только у первой буквы предложения; имена, аббревиатуры и намеренный регистр
     /// словаря диктовки защищает `VoiceOutputCase`.
-    static func applyOutputOptions(_ text: String, context: VoiceContextDecision? = nil) -> String {
+    static func applyOutputOptions(_ text: String, context: VoiceContextDecision? = nil,
+                                   vocabulary: PersonalVocabulary = .empty) -> String {
         let s = AppSettings.shared
         let noFinalPeriod = context?.noFinalPeriod ?? s.voiceNoFinalPeriod
         let noCapital = context?.noCapital ?? s.voiceNoCapital
         let noEmDash = context?.noEmDash ?? s.voiceNoEmDash
 
         var out = text
-        if noFinalPeriod, out.hasSuffix("."), !out.hasSuffix("..") {
-            out.removeLast()
-            out = String(out.reversed().drop { $0 == " " }.reversed())
+        if noFinalPeriod || noEmDash {
+            // Periods and dashes may belong to an explicit spelling, e.g. “Acme Inc.”
+            out = vocabulary.formatPunctuation(text) { fragment, atEnd in
+                var result = fragment
+                if atEnd, noFinalPeriod, result.hasSuffix("."), !text.hasSuffix("..") {
+                    result.removeLast()
+                    result = String(result.reversed().drop { $0 == " " }.reversed())
+                }
+                if noEmDash {
+                    result = result.replacingOccurrences(of: "—", with: "-").replacingOccurrences(of: "–", with: "-")
+                }
+                return result
+            }
         }
-        if noCapital { out = lowercasedSentenceStarts(out) }
-        // Длинные тире → обычный дефис. Меняем и «—», и «–»: на слух они не различаются вовсе, а
-        // модель ставит то одно, то другое.
-        if noEmDash {
-            out = out.replacingOccurrences(of: "—", with: "-").replacingOccurrences(of: "–", with: "-")
-        }
+        if noCapital { out = lowercasedSentenceStarts(out, vocabulary: vocabulary) }
         return out
     }
 
     /// Чистая production-логика живёт отдельно и тем же файлом линкуется в VoiceCaseSim. Здесь
     /// остаётся только проводка пользовательского словаря, который знает намеренный регистр слов.
-    static func lowercasedSentenceStarts(_ text: String) -> String {
-        VoiceOutputCase.lowercasedSentenceStarts(text, keepsCase: VoiceDictionary.shared.keepsCase)
+    static func lowercasedSentenceStarts(_ text: String, vocabulary: PersonalVocabulary = .empty) -> String {
+        VoiceOutputCase.lowercasedSentenceStarts(text) {
+            vocabulary.keepsCase($0) || VoiceDictionary.shared.keepsCase($0)
+        }
     }
 
     private func deliver(
         _ text: String, destination: Destination?, autoEnter: Bool, returnMods: CGEventFlags, stopStamp: CFAbsoluteTime,
         historyOnly: Bool = false,
         contextDecision: VoiceContextDecision? = nil,
+        vocabulary: PersonalVocabulary,
         recording: VoiceHistory.DictationAudio?, completion: @escaping () -> Void
     ) {
         if let destination { waitingDestinations.remove(destination) }
@@ -857,7 +893,8 @@ final class VoiceController {
         // с громкостями при «Звуки выкл»).
         // Скрытый жест «сказал и отправил» (задача 124): к обычной настройке добавляется разовое
         // намерение, заявленное правым ⌘ в момент окончания диктовки.
-        let out = Self.applyOutputOptions(clean, context: contextDecision) + ((settings.voiceTrailingSpace && !autoEnter) ? " " : "")
+        let formatted = Self.applyOutputOptions(clean, context: contextDecision, vocabulary: vocabulary)
+        let out = formatted + ((settings.voiceTrailingSpace && !autoEnter) ? " " : "")
         // См. второй post ниже по файлу: время НАЧАЛА вставки нужно получателю, чтобы отличить
         // «человек ещё ничего не печатал» от «человек уже набрал слово, пока мы печатали своё».
         let insertT0 = ProcessInfo.processInfo.systemUptime

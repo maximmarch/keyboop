@@ -48,6 +48,9 @@ run ./Tests/SnippetStore/run.sh
 
 run ./Tests/WordCompletion/run.sh
 run ./Tests/PredictionRuntime/run.sh
+run ./Tests/PersonalDictionary/run.sh
+run ./Tests/PersonalDictionary/test-ui.sh
+run ./Tests/PersonalDictionary/test-selection.sh
 run ./Tests/PersonalPrediction/run.sh
 run ./Tests/PredictionSync/run.sh
 run ./Tests/PredictionUsage/run.sh

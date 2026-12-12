@@ -1,6 +1,7 @@
 #include "Backend.h"
 #include <stdatomic.h>
 #include <stdlib.h>
+#include <string.h>
 
 // A real TranscribeBridge is exercised against this deterministic in-process backend.
 // The callback can park inference while the main thread changes preferences.
@@ -9,6 +10,14 @@ extern void voice_test_loading(void);
 static atomic_int loads, frees;
 static atomic_bool fail_gpu, fail_cpu;
 static const char *phrase = "testing";
+// Only changed between completed sessions. An empty override restores the
+// per-sample fixture used by the queue tests.
+static char override_phrase[1024];
+void set_recognized_phrase(const char *text) {
+    size_t bytes = strlen(text) + 1;
+    if (bytes > sizeof override_phrase) abort();
+    memcpy(override_phrase, text, bytes);
+}
 void fail_next_gpu_and_cpu(void) { fail_gpu = true; }
 int native_loads(void) { return loads; }
 int native_frees(void) { return frees; }
@@ -44,7 +53,9 @@ transcribe_status transcribe_run(struct transcribe_session *session, const float
     voice_test_recognizing();
     return TRANSCRIBE_OK;
 }
-const char *transcribe_full_text(const struct transcribe_session *s) { return phrase; }
+const char *transcribe_full_text(const struct transcribe_session *s) {
+    return override_phrase[0] ? override_phrase : phrase;
+}
 const char *transcribe_model_backend(const struct transcribe_model *model) { return "Metal"; }
 const char *transcribe_status_string(int status) { return "synthetic backend failure"; }
 const char *transcribe_model_arch_string(const struct transcribe_model *model) { return NULL; }
