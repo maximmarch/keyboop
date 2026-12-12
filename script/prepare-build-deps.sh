@@ -41,7 +41,7 @@ prepare_slice() {
     local manifest="$prefix/lib/transcribe-link.json" commit
     commit="$(plutil -extract commit raw -o - "$manifest")" || fail "missing native build revision"
     [[ ${#commit} -ge 7 && "$transcribe_revision" = "$commit"* ]] || fail "stale $arch native libraries"
-    lipo -verify_arch "$arch" "$prefix/lib/libtranscribe.a" || fail "wrong native architecture"
+    lipo "$prefix/lib/libtranscribe.a" -verify_arch "$arch" || fail "wrong native architecture"
 }
 prepare_slice macos14 arm64 14.0 ON -DGGML_METAL_EMBED_LIBRARY=ON
 if [[ ${KEYBOOP_UNIVERSAL:-0} = 1 ]]; then

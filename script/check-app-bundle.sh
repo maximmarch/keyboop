@@ -117,7 +117,7 @@ for arch in $expected; do
   [[ "$arch" != x86_64 ]] || runtime="$llama/x86_64"
   require "$runtime/llama-server"
   [[ -x "$runtime/llama-server" ]] || fail "not executable: llama-server"
-  lipo -verify_arch "$arch" "$runtime/llama-server" || fail "incorrect llama-server architecture"
+  lipo "$runtime/llama-server" -verify_arch "$arch" || fail "incorrect llama-server architecture"
   # Verify the adjacent runtime dependencies of the server and its libraries, including versioned symlinks.
   shopt -s nullglob
   llama_binaries=("$runtime/llama-server" "$runtime"/*.dylib "$runtime"/*.so)

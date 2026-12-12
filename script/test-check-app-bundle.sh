@@ -25,9 +25,10 @@ negative 'missing executable' 'missing Keyboop executable' rm "$candidate/Conten
 negative 'missing Native Host' 'missing Native Host' rm "$candidate/Contents/Helpers/KeyboopNativeHost"
 negative 'incorrect executable name' 'incorrect CFBundleExecutable' /usr/libexec/PlistBuddy -c 'Set :CFBundleExecutable Other' "$candidate/Contents/Info.plist"
 wrong_architecture() {
-  printf 'int main(void) { return 0; }\n' | xcrun clang -arch x86_64 -x c - -o "$candidate/Contents/MacOS/Keyboop"
+  printf 'int main(void) { return 0; }\n' | xcrun clang -arch x86_64 -x c - -o "$candidate/Contents/$1"
 }
-negative 'incorrect architecture' 'unexpected architecture' wrong_architecture
+negative 'incorrect architecture' 'unexpected architecture' wrong_architecture MacOS/Keyboop
+negative 'Intel-only llama-server' 'incorrect llama-server architecture' wrong_architecture Helpers/llama/llama-server
 negative 'missing resource' 'missing resource: trigrams_ru.json' rm "$candidate/Contents/Resources/trigrams_ru.json"
 remove_and_sign() {
   rm "$candidate/$1"

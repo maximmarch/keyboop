@@ -11,6 +11,7 @@
 - Keep neighboring files when removing imported GGUF models. Retire verified old weights after a successful upgrade, retry failed speech model loads and restore idle unloading after short or cancelled dictations.
 - Retry the original feedback attachment without resending the message. Wait for model downloads and imports before restarting for an update.
 - Align Sparkle feed URL validation with the build script and restore compatibility with the macOS 13 Intel build target.
+- Fix architecture checks for transcribe.cpp and llama-server with Xcode 26.6.
 
 - Confirm dictated text and its final caret position before sending Return. Cancel pending typing corrections on focus or caret changes, preserve Space when a snippet form cannot open, and use physical keys for remote desktop corrections.
 - Keep external proofreading credentials separate by server origin. Protect spelled-out quantities in Russian and English proofreading, preserve unreadable site rules, and isolate Chrome channel context.
