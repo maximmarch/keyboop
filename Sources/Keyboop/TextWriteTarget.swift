@@ -211,6 +211,9 @@ extension TextReplacer {
         }
 
         static var observedReceiver: pid_t? { lock.withLock { observation?.changes.pid } }
+        /// Snapshot the existing notification counters without starting an AX
+        /// probe. Same lock order as capture() and the AX observer callback.
+        static var observedEditor: EditorChanges.Stamp? { lock.withLock { observation?.changes.stamp() } }
 
         var generationIsCurrent: Bool {
             focusCheck.accepts() &&

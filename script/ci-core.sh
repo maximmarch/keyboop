@@ -51,12 +51,16 @@ run ./Tests/ModelSafety/run.sh
 run ./Tests/SnippetStore/run.sh
 
 run ./Tests/WordCompletion/run.sh
+run ./Tests/PredictionModes/run.sh
+run ./Tests/PredictionChoices/run.sh
+run ./Tests/GapPrediction/run.sh
 run ./Tests/PredictionRuntime/run.sh
 run ./Tests/PersonalDictionary/run.sh
 run ./Tests/PersonalDictionary/test-ui.sh
 run ./Tests/PersonalDictionary/test-selection.sh
 run ./Tests/PersonalPrediction/run.sh
 run ./Tests/PredictionSync/run.sh
+run ./Tests/LibrarySync/run.sh
 run ./Tests/PredictionUsage/run.sh
 run ./Tests/Spelling/run.sh
 run ./Tests/SageRuntime/run.sh

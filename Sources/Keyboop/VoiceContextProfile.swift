@@ -202,6 +202,32 @@ final class VoiceContextProfileStore {
         lock.withLock { customRulesCache.count }
     }
 
+    // Never publish the empty fallback used by the runtime for a malformed archive.
+    private func checkedRulesLocked() throws -> [String: VoiceContextRule] {
+        var saved: [String: VoiceContextRule] = [:]
+        if defaults.object(forKey: Self.storageKey) != nil {
+            guard let data = defaults.data(forKey: Self.storageKey) else { throw CocoaError(.fileReadCorruptFile) }
+            for rule in try JSONDecoder().decode([VoiceContextRule].self, from: data) {
+                guard !rule.id.isEmpty, saved[rule.id] == nil else { throw CocoaError(.fileReadCorruptFile) }
+                saved[rule.id] = rule
+            }
+        }
+        guard saved == customRulesCache else { throw CocoaError(.fileReadCorruptFile) }
+        return saved
+    }
+
+    func syncRules() throws -> [String: VoiceContextRule] {
+        try lock.withLock { try checkedRulesLocked() }
+    }
+
+    func replaceSyncedRules(_ updated: [String: VoiceContextRule], expected: [String: VoiceContextRule]) throws {
+        try lock.withLock {
+            guard try checkedRulesLocked() == expected else { throw CocoaError(.fileReadCorruptFile) }
+            customRulesCache = updated
+            persistLocked()
+        }
+    }
+
     func isBuiltIn(bundleID: String) -> Bool {
         Self.builtInMap[bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] != nil
     }

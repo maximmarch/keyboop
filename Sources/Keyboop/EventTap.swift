@@ -156,7 +156,7 @@ final class EventTap {
     }
 
     private var swallowedDownKeyCodes = Set<Int64>()
-    private var wordCompletionHeldKey: Int64?
+    private var wordCompletionHeldKeys = Set<Int64>()
 
     /// Проглотить keyDown, запомнив клавишу: её keyUp тоже нельзя пускать в приложение.
     /// keyCode цифр верхнего ряда 1…9 → индекс 0…8. Нампад намеренно НЕ поддержан: на ноутбуках
@@ -386,7 +386,7 @@ final class EventTap {
     private func teardown() {
         lostInputStream()
         swallowedDownKeyCodes.removeAll()
-        wordCompletionHeldKey = nil
+        wordCompletionHeldKeys.removeAll()
         (handler as? Engine)?.wordCompletion.resetInferenceContext()
         if let s = runLoopSource { CFRunLoopRemoveSource(CFRunLoopGetCurrent(), s, .commonModes) }
         runLoopSource = nil
@@ -501,7 +501,7 @@ final class EventTap {
             // у следующих ЧЕСТНЫХ нажатий. Чистим здесь, а не только в teardown() — этот путь
             // оживления тапа его не зовёт.
             swallowedDownKeyCodes.removeAll()
-            wordCompletionHeldKey = nil
+            wordCompletionHeldKeys.removeAll()
             (handler as? Engine)?.wordCompletion.resetInferenceContext()
             SageCorrectionCoordinator.shared.cancelTyping()
             // ⚠️ Проглоченный keyDown тоже сбрасываем: пока тап был мёртв, его keyUp прошёл мимо, и
@@ -566,9 +566,9 @@ final class EventTap {
                 if swallowedDownKeyCodes.contains(keyCode), event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return nil }
                 return Unmanaged.passUnretained(event)
             }
-            if wordCompletionHeldKey == keyCode {
+            if wordCompletionHeldKeys.contains(keyCode) {
                 if event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return nil }
-                wordCompletionHeldKey = nil // Tap may have missed the release.
+                wordCompletionHeldKeys.remove(keyCode) // Tap may have missed the release.
             }
             // ДРЕБЕЗГ КЛАВИШИ — ДО всего остального (T18). Фантомное нажатие не должно ни печататься,
             // ни попадать в буфер, ни сбивать взводы хоткеев: для нас его как будто не было.
@@ -589,10 +589,14 @@ final class EventTap {
                     acceptance = .visiblePhrase
                 } else { acceptance = nil }
             } else { acceptance = nil }
-            let completionKey = acceptance != nil
+            let shortcut = PredictionShortcut.resolve(keyCode: keyCode, flags: event.flags,
+                canDismiss: engine?.wordCompletion.canDismiss == true,
+                matchesRequest: keyMatches(keyCode, s.predictionRequestKeyCode) && s.wordSuggestionsEnabled && !s.predictionPaused,
+                requestModifiers: s.predictionRequestModifiers)
+            let completionKey = acceptance != nil || shortcut != nil
             if !completionKey { engine?.wordCompletion.beginKeyDown() }
             defer {
-                if completionKey, wordCompletionHeldKey != keyCode {
+                if completionKey, !wordCompletionHeldKeys.contains(keyCode) {
                     engine?.wordCompletion.invalidate()
                     engine?.wordCompletion.cancelPersonalLearningContext()
                 }
@@ -847,10 +851,20 @@ final class EventTap {
                     return swallowDown(keyCode)   // глотаем: символ хоткея не должен печататься
                 }
             }
-            if let acceptance, event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
-               engine?.acceptWordCompletion(acceptance) == true {
-                wordCompletionHeldKey = keyCode
-                return nil
+            if completionKey, let engine, event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                let consumed: Bool
+                if let acceptance {
+                    consumed = engine.acceptWordCompletion(acceptance)
+                } else if shortcut == .dismiss {
+                    engine.wordCompletion.invalidate()
+                    consumed = true
+                } else {
+                    consumed = engine.requestWordCompletion()
+                }
+                if consumed {
+                    wordCompletionHeldKeys.insert(keyCode)
+                    return nil
+                }
             }
             // (Учёт для модификаторных жестов перенесён в НАЧАЛО ветки — см. выше: ранние
             //  return'ы проглоченных клавиш не должны его пропускать.)
@@ -913,10 +927,7 @@ final class EventTap {
             // приложение (нажали `` ` `` без ⌥), то и keyUp обязан пройти — иначе система считает
             // клавишу зажатой, и у человека умирает пробел (репорты #13/#22/#30).
             let upKey = event.getIntegerValueField(.keyboardEventKeycode)
-            if wordCompletionHeldKey == upKey {
-                wordCompletionHeldKey = nil
-                return nil
-            }
+            if wordCompletionHeldKeys.remove(upKey) != nil { return nil }
             if s.voiceEnabled, s.voiceHotkeyMode == "key", keyMatches(upKey, s.voiceHotkeyKeyCode) {
                 voiceKeyArmed = false
                 if s.voiceHoldMode != "toggle", voiceActive, !voiceActiveFromAI {

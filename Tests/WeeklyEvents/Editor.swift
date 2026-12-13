@@ -3,7 +3,22 @@ import Carbon
 
 // The mock implements the AXValue fallback, including cursor and focused identity.
 enum TextReplacer {
+    enum Target {
+        struct Generation { var focus: UInt64 = 0 }
+        static var currentGeneration = Generation()
+        enum EditorChanges {
+            struct Stamp {
+                let revision = observerRevision
+                func afterKey() -> Self? { revision == observerRevision ? self : nil }
+            }
+        }
+        static var observerRevision = 0
+        static var observedEditor: EditorChanges.Stamp?
+    }
     static let pid: pid_t = 12345
+    static var bundle = "fixture"
+    static var secure = false
+    static var protectedField = false
     static var field = AXUIElementCreateApplication(pid)
     static var left = ""
     static var right = ""
@@ -17,14 +32,15 @@ enum TextReplacer {
 }
 struct NSRunningApplication {
     let processIdentifier: pid_t
-    let bundleIdentifier: String? = "fixture"
+    let bundleIdentifier: String? = TextReplacer.bundle
     init?(processIdentifier: pid_t) { self.processIdentifier = processIdentifier }
 }
 struct NSWorkspace {
     static let shared = NSWorkspace()
-    let frontmostApplication = NSRunningApplication(processIdentifier: TextReplacer.pid)
+    var frontmostApplication: NSRunningApplication? { NSRunningApplication(processIdentifier: TextReplacer.pid) }
 }
-func IsSecureEventInputEnabled() -> Bool { false }
+func IsSecureEventInputEnabled() -> Bool { TextReplacer.secure }
+enum AppHealth { static var secureInputOn: Bool { TextReplacer.secure } }
 func AXUIElementCreateSystemWide() -> AXUIElement { AXUIElementCreateApplication(12344) }
 func AXUIElementGetPid(_ field: AXUIElement, _ pid: inout pid_t) -> AXError {
     pid = TextReplacer.pid
@@ -34,6 +50,7 @@ func AXUIElementCopyAttributeValue(_ field: AXUIElement, _ name: CFString, _ val
     switch name as String {
     case kAXFocusedUIElementAttribute: value = TextReplacer.field
     case "AXIsEditable": value = kCFBooleanTrue
+    case kAXSubroleAttribute where TextReplacer.protectedField: value = kAXSecureTextFieldSubrole as CFString
     case kAXSelectedTextRangeAttribute:
         var selection = CFRange(location: TextReplacer.left.utf16.count, length: 0)
         value = AXValueCreate(.cfRange, &selection)

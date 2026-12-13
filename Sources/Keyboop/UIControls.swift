@@ -351,7 +351,7 @@ enum HotkeyGuard {
     }
 
     static func allowsBareKey(_ keyCode: Int, for slot: Slot) -> Bool {
-        slot.isSuggestion && keyCode == 48
+        (slot == .wordCompletion || slot == .phraseCompletion) && keyCode == 48
     }
 
     // MARK: - Наши собственные хоткеи
@@ -376,9 +376,10 @@ enum HotkeyGuard {
     ///
     /// Добавляя СЛЕДУЮЩИЙ хоткей, добавь его сюда же. Это единственное место, где перечислены все.
     enum Slot: CaseIterable {
-        case convert, voice, voicePostProcess, instant, snippet, pasteDictation, typographyUndo, wordCompletion, phraseCompletion, dictionary
+        case convert, voice, voicePostProcess, instant, snippet, pasteDictation, typographyUndo
+        case wordCompletion, phraseCompletion, predictionRequest, dictionary
 
-        var isSuggestion: Bool { self == .wordCompletion || self == .phraseCompletion }
+        var isSuggestion: Bool { self == .wordCompletion || self == .phraseCompletion || self == .predictionRequest }
 
         var configuredSuggestionShortcut: (mode: String, keyCode: Int, mods: UInt64)? {
             let s = AppSettings.shared
@@ -386,6 +387,8 @@ enum HotkeyGuard {
             case .wordCompletion: return ("key", s.wordCompletionKeyCode, s.wordCompletionModifiers)
             case .phraseCompletion where s.phraseCompletionKeyCode >= 0:
                 return ("key", s.phraseCompletionKeyCode, s.phraseCompletionModifiers)
+            case .predictionRequest where s.hasPredictionRequest:
+                return ("key", s.predictionRequestKeyCode, s.predictionRequestModifiers)
             default: return nil
             }
         }
@@ -402,6 +405,7 @@ enum HotkeyGuard {
             case .typographyUndo:   return L10n.t("is.busy.typoUndo")
             case .wordCompletion:  return L10n.t("completion.title")
             case .phraseCompletion: return L10n.t("completion.fullShortcut")
+            case .predictionRequest: return L10n.t("completion.request")
             case .dictionary:       return L10n.t("dictionary.correct")
             }
         }
@@ -416,7 +420,7 @@ enum HotkeyGuard {
         var settingsSection: SettingsSection {
             switch self {
             case .convert, .instant:                  return .switching
-            case .wordCompletion, .phraseCompletion, .dictionary: return .predictiveInput
+            case .wordCompletion, .phraseCompletion, .predictionRequest, .dictionary: return .predictiveInput
             case .voice, .voicePostProcess, .pasteDictation: return .voice
             case .snippet:  return .snippets
             case .typographyUndo:  return .typography
@@ -452,7 +456,7 @@ enum HotkeyGuard {
                 let t = TypographySettingsStore.shared
                 guard t.undoHotkeyEnabled else { return nil }
                 return ("key", t.undoKeyCode, t.undoModifiers)
-            case .wordCompletion, .phraseCompletion:
+            case .wordCompletion, .phraseCompletion, .predictionRequest:
                 return s.wordSuggestionsEnabled ? configuredSuggestionShortcut : nil
             }
         }

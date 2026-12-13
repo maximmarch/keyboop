@@ -72,16 +72,57 @@ final class WordCompletion {
         }
     }
 
+    /// Capture these inexpensive identities on the command, before the first
+    /// asynchronous AX read. A tab change need not change the process or text.
+    private struct Binding: Equatable {
+        let pid: pid_t
+        let scope: WebsiteContextProvider.LearningScope
+        let focus = TextReplacer.Target.currentGeneration.focus
+        let observer = TextReplacer.Target.observedEditor
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.pid == rhs.pid && lhs.scope == rhs.scope && lhs.focus == rhs.focus
+        }
+
+        var isCurrent: Bool {
+            focus == TextReplacer.Target.currentGeneration.focus &&
+                (observer == nil || observer?.afterKey() != nil) &&
+                WebsiteContextProvider.shared.learningScope(in: scope.bundleID) == scope
+        }
+    }
+
+    private struct Command {
+        let binding: Binding
+        let completion: Bool
+        let nextWord: Bool
+        let infill: Bool
+
+        func trigger(in field: Field) -> Trigger? {
+            if let first = field.after.first, !first.isNewline { return infill ? .infill : nil }
+            if field.before.last?.isWhitespace == true { return nextWord ? .nextWord : nil }
+            return completion ? .completion(useContext: nextWord) : nil
+        }
+    }
+
     private struct Suggestion {
         var field: Field
         let trigger: Trigger
         let prefix: String
-        let suffix: String
+        var suffix: String
         let inputSource: String
         var replyContext: ReplyContext? = nil
         var dictionaryContext: DictionaryContext? = nil
         var usesTerm = false
-        var termIsCurrent: Bool { !usesTerm || dictionaryContext?.isCurrent == true }
+        var binding: Binding?
+        var alternatives: [String] = []
+        var choice: Int?
+        var marker: String {
+            guard let choice, alternatives.count > 1 else { return "" }
+            return "  \(choice + 1)/\(alternatives.count)"
+        }
+        var isCurrent: Bool {
+            binding?.isCurrent != false && (!usesTerm || dictionaryContext?.isCurrent == true)
+        }
         var displayedSuffix = ""
         var typedRevision = ""
         var usageLanguage: PredictionUsage.Language?
@@ -94,6 +135,11 @@ final class WordCompletion {
     }
 
     private let worker = DispatchQueue(label: "ru.keyboop.word-completion", qos: .userInitiated)
+    private let renderPreview: ((String) -> Bool)?
+
+    init(renderPreview: ((String) -> Bool)? = nil) {
+        self.renderPreview = renderPreview
+    }
     private var accessibilityRequestedPID: pid_t?
     private lazy var localModel = PredictiveLocalModel()
     private var glossaryIndex = (text: "", index: PredictionReferenceIndex(glossary: ""))
@@ -118,6 +164,11 @@ final class WordCompletion {
     }()
     // State owned by main. The worker only sees each request's cancellation flag.
     private var request: WordCompletionRequest?
+    private var lookupBinding: Binding?
+    private var manualLookup: Binding?
+    private var originLanguage: PredictionUsage.Language?
+    private var queuedCommands = 0
+    private var pendingCycles = 0
     private var debounce: DispatchWorkItem?
     private var suggestion: Suggestion?
     private var typingTrigger: Trigger?
@@ -145,6 +196,10 @@ final class WordCompletion {
     private var keySeed: TypedTail?
     private var overlay: NSPanel?
     var hasSuggestion: Bool { suggestion != nil || pendingTail != nil }
+    var canDismiss: Bool {
+        if let visible = suggestion ?? pendingTail?.original { return visible.isCurrent }
+        return manualLookup?.isCurrent == true
+    }
 
     private struct PersonalAnchor {
         let field: Field
@@ -162,6 +217,8 @@ final class WordCompletion {
     private var personalTail: PersonalTail?
     private var learningScope: WebsiteContextProvider.LearningScope?
     private(set) var personalLearningEnabled = false
+    private var separateLearning = false
+    private var style = PredictionStyle() // worker only
     private var learning = PendingPredictionLearning<PersonalAnchor>()
     private var learningEpoch: UInt64 = 0
     private var didPassPersonalKey = false
@@ -185,9 +242,16 @@ final class WordCompletion {
     }
 
     func configurePersonalLearning(_ enabled: Bool) {
-        guard enabled != personalLearningEnabled else { return }
+        let separate = enabled && AppSettings.shared.predictionAppStyleEnabled
+        guard enabled != personalLearningEnabled || separate != separateLearning else { return }
+        separateLearning = separate
         personalLearningEnabled = enabled
         PersonalPredictionStore.shared.setEnabled(enabled)
+        resetPersonalStyle()
+    }
+
+    func resetPersonalStyle() {
+        worker.async { [weak self] in self?.style.reset() }
         resetInferenceContext()
     }
 
@@ -224,8 +288,17 @@ final class WordCompletion {
     }
 
     private func clearRequest() {
+        // The tap has already consumed these switches. If cancelled before
+        // display, charge their actions without claiming a successful cycle.
+        let outstanding = manualLookup == nil ? pendingCycles : 1 + queuedCommands
+        chargeUnshown(outstanding, language: suggestion?.usageLanguage ?? originLanguage)
         request?.cancel()
         request = nil
+        lookupBinding = nil
+        manualLookup = nil
+        originLanguage = nil
+        queuedCommands = 0
+        pendingCycles = 0
         debounce?.cancel()
         debounce = nil
         typingTrigger = nil
@@ -345,17 +418,24 @@ final class WordCompletion {
     private func savePersonalObservation(_ observation: PersonalPredictionObservation, session: UInt64,
                                          scope: WebsiteContextProvider.LearningScope) {
         guard observation.word.count >= 2 else { return }
-        worker.async {
+        let separate = separateLearning
+        worker.async { [weak self] in
             // A word can become private between verification and this queued save.
-            guard WebsiteContextProvider.shared.learningScope(in: scope.bundleID) == scope,
+            guard separate == AppSettings.shared.predictionAppStyleEnabled,
+                  WebsiteContextProvider.shared.learningScope(in: scope.bundleID) == scope,
                   let safe = observation.excludingReservedWords(PersonalDictionary.shared.reservesForLearning) else { return }
-            PersonalPredictionStore.shared.record(safe, session: session)
+            if separate {
+                guard PersonalPredictionStore.shared.session == session else { return }
+                self?.style.record(safe, in: scope.bundleID, session: session)
+            } else {
+                PersonalPredictionStore.shared.record(safe, session: session)
+            }
         }
     }
 
     func continueTyping(_ characters: String, isEligible: @escaping (Trigger) -> Bool) -> Bool {
         guard var tail = keySeed, !tail.original.trigger.isInfill, !characters.isEmpty,
-              tail.original.termIsCurrent,
+              tail.original.isCurrent,
               isEligible(tail.original.trigger) else { return false }
         tail.typed += characters
         guard let remainder = PredictionPhrase.remaining(tail.original.suffix, afterTyping: tail.typed) else { return false }
@@ -386,7 +466,8 @@ final class WordCompletion {
     }
 
     private func present(_ candidate: Suggestion, request: WordCompletionRequest, isEligible: @escaping () -> Bool) -> Bool {
-        guard isEligible(), candidate.termIsCurrent, Self.keyboardLayoutID() == candidate.inputSource,
+        guard !AppSettings.shared.predictionPaused, !IsSecureEventInputEnabled(),
+              isEligible(), candidate.isCurrent, Self.keyboardLayoutID() == candidate.inputSource,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == candidate.field.pid else {
             PredictionDiagnostic.shared.record("prediction.changed")
             return false
@@ -407,6 +488,14 @@ final class WordCompletion {
                 PredictionUsageStore.shared.record(.shown(latencyMS: lastUsageKeyTime.map { (shownAt - $0) * 1000 }),
                                                    language: language)
             }
+        }
+        if manualLookup != nil {
+            // The preview can be in a different language from its cue (or the
+            // cue can be numeric). Charge the same language as the display.
+            if let language = displayed.usageLanguage ?? originLanguage {
+                PredictionUsageStore.shared.record(.requested, language: language)
+            }
+            manualLookup = nil
         }
         suggestion = displayed
         typingTrigger = nil
@@ -465,7 +554,7 @@ final class WordCompletion {
 
     private func prepareFollowingWord(for visible: Suggestion, request: WordCompletionRequest) {
         preparedNextWord = nil
-        guard !visible.trigger.isInfill, AppSettings.shared.nextWordEnabled else { return }
+        guard !visible.trigger.isInfill, AppSettings.shared.nextWordEnabled, !AppSettings.shared.predictionManualOnly else { return }
         worker.async { [weak self] in
             guard let self, !request.isCancelled else { return }
             let before = (visible.field.before + visible.displayedSuffix + " ").replacingOccurrences(of: "\u{00a0}", with: " ")
@@ -480,6 +569,7 @@ final class WordCompletion {
 
     func schedule(_ trigger: Trigger, useLocalModel: Bool, useInfill: Bool, typed: String = "",
                   isEligible: @escaping (Trigger) -> Bool) {
+        guard !AppSettings.shared.predictionPaused, !AppSettings.shared.predictionManualOnly else { return }
         if !trigger.isInfill, let active = keyLookup, request === active, active.appendTyped(typed) {
             keyLookup = nil
             typingTrigger = trigger
@@ -490,19 +580,106 @@ final class WordCompletion {
                     delayMS: PredictionDecision.debounceMS, isEligible: isEligible)
     }
 
+    /// No synchronous AX, model, file, or window work in the shortcut callback.
+    /// Resolve the actual trigger from the verified editor, not a typing buffer
+    /// that may be empty after a click or a switch from another application.
+    func requestSuggestion(pid: pid_t, bundleID: String, useLocalModel: Bool,
+                           isEligible: @escaping (Trigger) -> Bool) -> Bool {
+        let settings = AppSettings.shared
+        guard !settings.predictionPaused, !AppHealth.secureInputOn,
+              PredictionLength(bundleID: bundleID, adaptive: settings.predictionAdaptiveLength) != .disabled,
+              let scope = WebsiteContextProvider.shared.learningScope(in: bundleID) else { return false }
+        let binding = Binding(pid: pid, scope: scope)
+        let command = Command(binding: binding, completion: isEligible(.completion(useContext: false)),
+                              nextWord: isEligible(.nextWord), infill: isEligible(.infill))
+        guard command.completion || command.nextWord || command.infill else { return false }
+        if deferredAccept != nil, let committed = suggestion ?? pendingTail?.original {
+            // A switch after the acceptance key cannot mutate its pending selection.
+            guard committed.binding == binding, committed.isCurrent, isEligible(committed.trigger) else { return false }
+            chargeUnshown(1, language: committed.usageLanguage)
+            return true
+        }
+        if let visible = suggestion, let request {
+            guard visible.binding == binding, isEligible(visible.trigger), visible.isCurrent else { return false }
+            cycle(visible, request: request, isEligible: isEligible)
+            return true
+        }
+        if let manualLookup {
+            guard manualLookup == binding, manualLookup.isCurrent else { return false }
+            // A fast second press must not cancel or duplicate an inference.
+            if queuedCommands < 8 { queuedCommands += 1 }
+            else { chargeUnshown(1, language: originLanguage) }
+            return true
+        }
+        lastUsageKeyTime = ProcessInfo.processInfo.systemUptime
+        if request?.hasInference == true {
+            // Promote a still-unseen automatic response in place. Cancelling
+            // and starting it again would submit the same prompt twice.
+            guard lookupBinding == binding, lookupBinding?.isCurrent == true else { return false }
+            manualLookup = binding
+            typingTrigger = nil
+            return true
+        }
+        let initial: Trigger = command.completion ? .completion(useContext: false) : (command.nextWord ? .nextWord : .infill)
+        startLookup(initial, useLocalModel: useLocalModel, useInfill: command.infill, delayMS: 0,
+                    command: command, isEligible: isEligible)
+        return true
+    }
+
+    private func cycle(_ original: Suggestion, request: WordCompletionRequest,
+                       isEligible: @escaping (Trigger) -> Bool) {
+        guard original.alternatives.count > 1, pendingCycles < 8 else {
+            chargeUnshown(1, language: original.usageLanguage)
+            return
+        }
+        pendingCycles += 1
+        worker.async { [weak self] in
+            guard !request.isCancelled else { return }
+            let field = Self.readField(pid: original.field.pid)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.request === request, var current = self.suggestion else { return }
+                guard let field, current.field.matchesInfill(field), current.alternatives == original.alternatives else {
+                    self.invalidate()
+                    return
+                }
+                let i = ((current.choice ?? 0) + 1) % current.alternatives.count
+                current.field = field
+                current.choice = i
+                current.suffix = current.alternatives[i]
+                guard self.present(current, request: request, isEligible: { isEligible(original.trigger) }) else {
+                    self.invalidate()
+                    return
+                }
+                self.pendingCycles -= 1
+                if let language = current.usageLanguage {
+                    PredictionUsageStore.shared.record(.cycled, language: language)
+                }
+                if self.pendingCycles == 0 {
+                    let accept = self.deferredAccept
+                    self.deferredAccept = nil
+                    accept?()
+                }
+            }
+        }
+    }
+
     private func startLookup(_ trigger: Trigger, useLocalModel: Bool, useInfill: Bool, delayMS: Int,
+                             command: Command? = nil,
                              anchor: Field? = nil, anchorSource: String? = nil, requireExactText: Bool = false, preparedWord: String? = nil,
                              isEligible: @escaping (Trigger) -> Bool) {
         invalidate()
         let request = WordCompletionRequest()
         self.request = request
-        typingTrigger = trigger.isInfill ? nil : trigger
+        manualLookup = command?.binding
+        typingTrigger = trigger.isInfill || command != nil ? nil : trigger
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.request === request else { return }
             self.debounce = nil
             let trigger = self.typingTrigger ?? trigger
             let issued = request.typedAhead
-            guard isEligible(trigger), let source = Self.keyboardLayoutID(),
+            let settings = AppSettings.shared
+            guard !settings.predictionPaused, command != nil || !settings.predictionManualOnly,
+                  isEligible(trigger), let source = Self.keyboardLayoutID(),
                   let app = NSWorkspace.shared.frontmostApplication,
                   anchor.map({ $0.pid == app.processIdentifier && anchorSource == source }) ?? true else {
                 PredictionDiagnostic.shared.record("prediction.ineligible")
@@ -510,21 +687,32 @@ final class WordCompletion {
                 return
             }
             let pid = app.processIdentifier
-            let references = AppSettings.shared.predictionReferencePreferences
+            let length = PredictionLength(bundleID: app.bundleIdentifier ?? "", adaptive: settings.predictionAdaptiveLength)
+            let references = settings.predictionReferencePreferences
             let host = ReplyMessageReader.Host(bundleID: app.bundleIdentifier)
             let scope = app.bundleIdentifier.flatMap { WebsiteContextProvider.shared.learningScope(in: $0) }
+            let separate = self.separateLearning
+            let offerAlternatives = command != nil || settings.hasPredictionRequest
+            let binding = offerAlternatives || separate ? scope.map { Binding(pid: pid, scope: $0) } : nil
+            guard length != .disabled, command == nil || command?.binding == binding && command?.binding.isCurrent == true else {
+                self.invalidate()
+                return
+            }
+            self.lookupBinding = binding
             let usePersonal = self.personalLearningEnabled
-            let useSystemSpelling = AppSettings.shared.predictionSystemSpellingEnabled
+            let useSystemSpelling = settings.predictionSystemSpellingEnabled
             self.worker.async { [weak self] in
                 guard let self, !request.isCancelled else { return }
                 self.makeSuggestion(pid: pid, trigger: trigger, source: source, request: request,
+                                    command: command, offerAlternatives: offerAlternatives, separate: separate,
                                     useLocalModel: useLocalModel, useInfill: useInfill, references: references,
                                     host: host, dictionaryScope: scope, usePersonal: usePersonal, useSystemSpelling: useSystemSpelling,
                                     anchor: anchor, requireExactText: requireExactText, preparedWord: preparedWord, baseline: issued) { [weak self] candidate, reason, origin in
                     DispatchQueue.main.async { [weak self] in
-                        guard let self, self.request === request else { return }
+                        guard let self, self.request === request,
+                              self.pendingCycles == 0, self.suggestion?.choice == nil else { return }
                         let typed = request.typedAhead
-                        guard let candidate, candidate.typedRevision == typed else {
+                        guard var candidate, candidate.typedRevision == typed, let suffix = length.limit(candidate.suffix) else {
                             if self.suggestion != nil && reason == "prediction.timeout" { return }
                             if let latest = self.typingTrigger, let origin, !typed.isEmpty {
                                 self.startLookup(latest, useLocalModel: useLocalModel, useInfill: useInfill,
@@ -535,11 +723,22 @@ final class WordCompletion {
                             }
                             return
                         }
+                        candidate.suffix = suffix
+                        candidate.binding = command?.binding ?? binding
+                        if length == .word, candidate.alternatives.count > 1 {
+                            candidate.alternatives = candidate.alternatives.map(PredictionPhrase.firstChunk)
+                                .reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
+                        }
+                        if self.manualLookup != nil, candidate.alternatives.count > 1 { candidate.choice = 0 }
                         if let visible = self.suggestion, visible.suffix == candidate.suffix,
                            visible.field.hasSameLayout(as: candidate.field) { return }
                         guard self.present(candidate, request: request, isEligible: { isEligible(candidate.trigger) }) else {
                             self.invalidate()
                             return
+                        }
+                        if self.queuedCommands > 0, let visible = self.suggestion {
+                            for _ in 0..<self.queuedCommands { self.cycle(visible, request: request, isEligible: isEligible) }
+                            self.queuedCommands = 0
                         }
                         PredictionDiagnostic.shared.record(reason, geometry: candidate.field.geometry.source.rawValue)
                     }
@@ -555,7 +754,14 @@ final class WordCompletion {
     func accept(_ mode: PredictionPhrase.Acceptance, scope: WebsiteContextProvider.LearningScope?,
                 isEligible: @escaping (Trigger) -> Bool,
                 finished: @escaping (Insertion) -> Void) -> Bool {
-        if let pendingTail, isEligible(pendingTail.original.trigger), pendingTail.original.termIsCurrent,
+        guard !AppSettings.shared.predictionPaused else { return false }
+        if pendingCycles > 0, let suggestion, isEligible(suggestion.trigger), suggestion.isCurrent {
+            deferredAccept = { [weak self] in
+                _ = self?.acceptPresented(mode, scope: scope, visibleLimit: nil, isEligible: isEligible, finished: finished)
+            }
+            return true
+        }
+        if let pendingTail, isEligible(pendingTail.original.trigger), pendingTail.original.isCurrent,
            Self.keyboardLayoutID() == pendingTail.original.inputSource {
             // The old overlay is still visible while the host applies the typed letter.
             // Retain this explicit accept until its new AX position has been verified.
@@ -571,7 +777,7 @@ final class WordCompletion {
 
     private func acceptPresented(_ mode: PredictionPhrase.Acceptance, scope: WebsiteContextProvider.LearningScope?, visibleLimit: String?,
                                  isEligible: @escaping (Trigger) -> Bool, finished: @escaping (Insertion) -> Void) -> Bool {
-        guard let candidate = suggestion, isEligible(candidate.trigger), candidate.termIsCurrent,
+        guard let candidate = suggestion, isEligible(candidate.trigger), candidate.isCurrent,
               Self.keyboardLayoutID() == candidate.inputSource else { return false }
         if candidate.trigger.isInfill { return acceptInfill(candidate, finished: finished) }
         var visible = candidate.displayedSuffix
@@ -628,7 +834,8 @@ final class WordCompletion {
                 if self.request === current {
                     if let tail, valid {
                         if !self.present(tail, request: current, isEligible: { isEligible(candidate.trigger) }) { self.invalidate() }
-                    } else if valid, accepted.remainder.isEmpty, let field = result?.field, isEligible(.nextWord) {
+                    } else if valid, !AppSettings.shared.predictionManualOnly, accepted.remainder.isEmpty,
+                              let field = result?.field, isEligible(.nextWord) {
                         self.startLookup(.nextWord, useLocalModel: AppSettings.shared.predictiveLocalModelEnabled,
                                          useInfill: false, delayMS: 0, anchor: field, anchorSource: candidate.inputSource, requireExactText: true,
                                          preparedWord: following, isEligible: isEligible)
@@ -642,13 +849,30 @@ final class WordCompletion {
         return true
     }
 
-    private func makeSuggestion(pid: pid_t, trigger: Trigger, source: String, request: WordCompletionRequest,
+    /// Capture only the inferred language for commands that never produce a preview.
+    private func rememberLanguage(in field: Field, request: WordCompletionRequest) {
+        guard field.pid != ProcessInfo.processInfo.processIdentifier,
+              let language = PredictionUsage.Language.infer(from: "", after: field.before) else { return }
+        DispatchQueue.main.async { [weak self] in
+            if self?.request === request { self?.originLanguage = language }
+        }
+    }
+
+    private func chargeUnshown(_ count: Int, language: PredictionUsage.Language?) {
+        guard count > 0, let language else { return }
+        worker.async {
+            for _ in 0..<count { PredictionUsageStore.shared.record(.requested, language: language) }
+        }
+    }
+
+    private func makeSuggestion(pid: pid_t, trigger initial: Trigger, source: String, request: WordCompletionRequest,
+                                command: Command?, offerAlternatives: Bool, separate: Bool,
                                 useLocalModel: Bool, useInfill: Bool, references: PredictionReferenceIndex.Preferences,
                                 host: ReplyMessageReader.Host?, dictionaryScope: WebsiteContextProvider.LearningScope?,
                                 usePersonal: Bool, useSystemSpelling: Bool,
                                 anchor: Field?, requireExactText: Bool, preparedWord: String?, baseline: String,
                                 complete: @escaping (Suggestion?, String, Field?) -> Void) {
-        guard !request.isCancelled, !IsSecureEventInputEnabled(),
+        guard !request.isCancelled, !IsSecureEventInputEnabled(), command?.binding.isCurrent != false,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
             complete(nil, "prediction.ineligible", nil)
             return
@@ -660,7 +884,7 @@ final class WordCompletion {
             AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
             accessibilityRequestedPID = pid
         }
-        if trigger.isInfill {
+        if command == nil, initial.isInfill {
             makeInfillSuggestion(pid: pid, source: source, request: request, useLocalModel: useLocalModel) { complete($0, $1, nil) }
             return
         }
@@ -672,13 +896,29 @@ final class WordCompletion {
         }
         guard !request.isCancelled else { return }
         func finished(_ result: Suggestion?, _ reason: String) { complete(result, reason, field) }
+        if offerAlternatives { rememberLanguage(in: field, request: request) }
+        let trigger: Trigger
+        if let command {
+            guard command.binding.isCurrent else { finished(nil, "prediction.changed"); return }
+            guard !PredictionReferenceIndex.isInsideCode(field.before), let actual = command.trigger(in: field) else {
+                finished(nil, "prediction.noMatch")
+                return
+            }
+            trigger = actual
+        } else {
+            trigger = initial
+        }
         guard !requireExactText || anchor?.matches(field) == true, request.typedAhead == baseline,
               baseline.isEmpty || field.before.replacingOccurrences(of: "\u{00a0}", with: " ").hasSuffix(baseline) else {
             finished(nil, "prediction.changed")
             return
         }
-        if case .nextWord = trigger, useInfill, let first = field.after.first, !first.isNewline {
-            makeInfillSuggestion(pid: pid, source: source, request: request, useLocalModel: useLocalModel, finished: finished)
+        let fillGap: Bool
+        if case .nextWord = trigger { fillGap = useInfill && field.after.first?.isNewline == false }
+        else { fillGap = trigger.isInfill }
+        if fillGap {
+            makeInfillSuggestion(pid: pid, source: source, request: request, useLocalModel: useLocalModel,
+                                 anchor: field, binding: command?.binding, finished: finished)
             return
         }
         let replyHost = references.replyContext ? host : nil
@@ -691,19 +931,37 @@ final class WordCompletion {
             return suffix
         }
         let dictionary = dictionaryScope.map { DictionaryContext(scope: $0) }
-        let choice = PredictionDecision.resolve(before: field.before, after: field.after,
+        func history() -> PersonalPredictionHistory? {
+            guard usePersonal else { return nil }
+            guard separate else { return PersonalPredictionStore.shared.snapshot() }
+            guard let scope = dictionaryScope,
+                  WebsiteContextProvider.shared.learningScope(in: scope.bundleID) == scope else { return nil }
+            return style.snapshot(in: scope.bundleID, session: PersonalPredictionStore.shared.session)
+        }
+        let routed = PredictionDecision.resolve(before: field.before, after: field.after,
                                                 startsAtFieldStart: field.startsAtFieldStart,
                                                 endsAtFieldEnd: field.endsAtFieldEnd, trigger: trigger,
                                                 index: index, next: nextWordIndex,
                                                 references: referenceIndex(for: references),
                                                 useFieldReferences: references.useField, replySuffix: replyHost == nil ? nil : replySuffix,
-                                                personal: usePersonal ? PersonalPredictionStore.shared.snapshot() : nil,
+                                                personal: history(),
                                                 preparedNextWord: preparedWord, dictionaryCompletion: dictionary?.completion)
+        let alternatives = offerAlternatives ? PredictionAlternatives.suffixes(for: routed, before: field.before,
+            startsAtFieldStart: field.startsAtFieldStart, index: index, next: nextWordIndex) : []
+        let choice: PredictionDecision.Choice
+        if command != nil, case let .model(_, prefix, _) = routed, let first = alternatives.first {
+            // An explicit request can offer a close lexical race. This choice
+            // still passes through the existing spelling veto below.
+            choice = .dictionary(prefix: prefix, suffix: first)
+        } else {
+            choice = routed
+        }
         func deliver(_ choice: PredictionDecision.Choice) {
             guard !request.isCancelled else { return }
+            guard command?.binding.isCurrent != false else { finished(nil, "prediction.changed"); return }
             finishSuggestion(choice, field: field, trigger: trigger, source: source, request: request,
                              useLocalModel: useLocalModel, replyContext: replyContext, dictionary: dictionary,
-                             baseline: baseline, finished: finished)
+                             alternatives: alternatives, binding: command?.binding, baseline: baseline, finished: finished)
         }
 
         if case .model = choice, !useLocalModel {
@@ -722,13 +980,18 @@ final class WordCompletion {
     }
 
     private func makeInfillSuggestion(pid: pid_t, source: String, request: WordCompletionRequest, useLocalModel: Bool,
+                                      anchor: Field? = nil, binding: Binding? = nil,
                                       finished: @escaping (Suggestion?, String) -> Void) {
         guard !request.isCancelled, !IsSecureEventInputEnabled() else { return }
         guard let field = Self.readField(pid: pid, rightLimit: PredictionPhrase.InfillContext.rightLimit),
+              binding?.isCurrent != false,
+              anchor.map({ CFEqual($0.element, field.element) && $0.length == field.length && $0.position == field.position
+                && $0.before == field.before && field.after.utf16.starts(with: $0.after.utf16) }) ?? true,
               let context = Self.infillContext(field), !request.isCancelled else {
             finished(nil, "prediction.rightText")
             return
         }
+        if anchor == nil, AppSettings.shared.hasPredictionRequest { rememberLanguage(in: field, request: request) }
         func publish(_ word: String, deadline: DispatchTime? = nil) {
             guard !request.isCancelled,
                   let current = Self.readField(pid: pid, rightLimit: PredictionPhrase.InfillContext.rightLimit),
@@ -738,6 +1001,9 @@ final class WordCompletion {
                      "prediction.infill")
         }
         if let word = context.dictionaryWord(in: infillWords) { publish(word); return }
+        if AppSettings.shared.predictionGapPilotEnabled, let nextWordIndex,
+           let word = GapPrediction.word(in: context, next: nextWordIndex, infill: infillWords,
+                                         startsAtFieldStart: field.startsAtFieldStart) { publish(word); return }
         guard useLocalModel else { finished(nil, "prediction.noMatch"); return }
         guard let endpoint = PredictionRuntime.shared.infillConnection(), let key = endpoint.apiKey else {
             finished(nil, PredictionRuntime.shared.infillStatus.messageKey)
@@ -785,7 +1051,7 @@ final class WordCompletion {
 
     private func finishSuggestion(_ choice: PredictionDecision.Choice, field: Field, trigger: Trigger, source: String,
                                   request: WordCompletionRequest, useLocalModel: Bool, replyContext: ReplyContext?,
-                                  dictionary: DictionaryContext?, baseline: String,
+                                  dictionary: DictionaryContext?, alternatives: [String], binding: Binding?, baseline: String,
                                   finished: @escaping (Suggestion?, String) -> Void) {
         let pid = field.pid
         func publish(_ suffix: String, prefix: String, reason: String, usesTerm: Bool = false) {
@@ -801,6 +1067,9 @@ final class WordCompletion {
                     return
                 }
                 candidate.field = current
+                if !alternatives.isEmpty {
+                    candidate.alternatives = Array(([suffix] + alternatives.filter { $0 != suffix }).prefix(3))
+                }
             } else {
                 guard let remainder = PredictionPhrase.remaining(suffix, afterTyping: appended),
                       let advanced = Self.readAdvanced(candidate, inserted: appended, remainder: remainder, request: request) else {
@@ -831,7 +1100,7 @@ final class WordCompletion {
             (before, prefix, contextWord) = (text, stem, word)
         }
         guard !request.isCancelled, !IsSecureEventInputEnabled(),
-              let current = Self.readField(pid: pid), field.matches(current) else {
+              let current = Self.readField(pid: pid), field.matches(current), binding?.isCurrent != false else {
             finished(nil, "prediction.changed")
             return
         }
@@ -881,12 +1150,13 @@ final class WordCompletion {
                        startsAtFieldStart: field.startsAtFieldStart, dictionaryCompletion: dictionary.completion)?.term {
                     guard case let .reference(prefix, suffix, .personalDictionary) = term else { return nil }
                     return Suggestion(field: field, trigger: .completion(useContext: false), prefix: prefix,
-                                      suffix: suffix, inputSource: candidate.inputSource, dictionaryContext: dictionary, usesTerm: true)
+                                      suffix: suffix, inputSource: candidate.inputSource, dictionaryContext: dictionary, usesTerm: true,
+                                      binding: candidate.binding)
                 }
                 let prefix = field.before.reversed().prefix(while: { $0.isLetter }).reversed()
                 return Suggestion(field: field, trigger: candidate.trigger, prefix: String(prefix),
                                   suffix: remainder, inputSource: candidate.inputSource, replyContext: candidate.replyContext,
-                                  dictionaryContext: candidate.dictionaryContext, usesTerm: candidate.usesTerm)
+                                  dictionaryContext: candidate.dictionaryContext, usesTerm: candidate.usesTerm, binding: candidate.binding)
             }
         }
         return nil
@@ -904,7 +1174,7 @@ final class WordCompletion {
             let sameReply = current.map { candidate.replyContext?.matches($0, request: request) != false } ?? false
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.request === request, var visible = self.suggestion else { return }
-                guard let current, sameReply, visible.termIsCurrent, visible.field.matches(current), isEligible(),
+                guard let current, sameReply, visible.isCurrent, visible.field.matches(current), isEligible(),
                       !visible.trigger.isInfill || visible.field.length == current.length else { self.invalidate(); return }
                 if !visible.field.hasSameLayout(as: current) {
                     visible.field = current
@@ -931,7 +1201,7 @@ final class WordCompletion {
             }
             return current
         }, write: { field in
-            guard suggestion.termIsCurrent else { return false }
+            guard suggestion.isCurrent else { return false }
             if let host = suggestion.replyContext?.host, host != .mail && host != .messages {
                 var writable = DarwinBoolean(false)
                 if AXUIElementIsAttributeSettable(field.element, kAXSelectedTextAttribute as CFString, &writable) == .success,
@@ -992,7 +1262,7 @@ final class WordCompletion {
                   infillContext(field)?.edit(for: edit.word) == edit else { return nil }
             return field
         }, write: { field in
-            TextReplacer.postSuggestion(edit.insertion, to: field.pid)
+            suggestion.isCurrent && !IsSecureEventInputEnabled() && TextReplacer.postSuggestion(edit.insertion, to: field.pid)
         }, verify: {
             guard let written = verify(advanced: false) else { return false }
             guard !edit.borrowedSpace.isEmpty else { return true }
@@ -1175,10 +1445,15 @@ final class WordCompletion {
     }
 
     private func show(_ candidate: inout Suggestion) -> Bool {
+        // The ordinal is presentation only. Neither the accepted string nor
+        // the text verified by AX can contain the separator or number.
+        candidate.displayedSuffix = candidate.suffix
+        let marker = candidate.marker
+        let title = candidate.displayedSuffix + marker
+        if let renderPreview { return renderPreview(title) }
         let caret = CaretLocator.flipToCocoa(candidate.field.bounds)
         guard let screen = NSScreen.screens.first(where: { $0.frame.intersects(caret.insetBy(dx: -1, dy: 0)) }) else { return false }
-        let label = NSTextField(labelWithString: candidate.suffix)
-        candidate.displayedSuffix = candidate.suffix
+        let label = NSTextField(labelWithString: title)
         label.font = candidate.field.geometry.font ?? .systemFont(ofSize: min(32, max(9, caret.height * 0.78)))
         label.textColor = .systemGray
         if candidate.trigger.isInfill {
@@ -1194,12 +1469,12 @@ final class WordCompletion {
         var fitted = fit()
         // Close to the right edge, show exactly the word the shortcut would accept.
         if fitted == nil {
-            label.stringValue = PredictionPhrase.firstChunk(candidate.suffix)
+            candidate.displayedSuffix = PredictionPhrase.firstChunk(candidate.suffix)
+            label.stringValue = candidate.displayedSuffix + marker
             fitted = fit()
         }
-        guard let frame = fitted else { return false }
+        guard let frame = fitted else { return !marker.isEmpty && showInfill(label, near: caret, on: screen) }
 
-        candidate.displayedSuffix = label.stringValue
         displayOverlay(label, frame: frame)
         return true
     }

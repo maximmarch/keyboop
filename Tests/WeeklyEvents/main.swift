@@ -147,4 +147,288 @@ PredictionUsageStore.shared.load { result in
     loaded = true
 }
 waitFor { loaded }
+let preferences = AppSettings.shared
+for manualOnly in [true, false] {
+    preferences.predictionManualOnly = manualOnly
+    preferences.predictionPaused = !manualOnly
+    for trigger: WordCompletion.Trigger in [.completion(useContext: false), .nextWord, .infill] {
+        completion.invalidate()
+        completion.schedule(trigger, useLocalModel: false, useInfill: false) { _ in true }
+        check(!completion.lookupActive, "no automatic lookup while \(manualOnly ? "manual" : "paused") — \(trigger)")
+        completion.invalidate()
+    }
+}
+preferences.predictionPaused = false
+preferences.predictionAppStyleEnabled = true
+completion.configurePersonalLearning(true)
+waitFor { PersonalPredictionStore.shared.session != nil }
+completion.teach("presentation")
+check(PersonalPredictionStore.shared.localSnapshot()?.learnedWords.isEmpty == true,
+      "app-only observations never enter the shared or exportable history")
+completion.configurePersonalLearning(false)
+
+preferences.predictionManualOnly = true
+preferences.predictionAppStyleEnabled = false
+preferences.nextWordEnabled = true
+preferences.predictionInfillEnabled = true
+let sites = WebsiteContextProvider.shared
+var labels: [String] = []
+let previews = WordCompletion { labels.append($0); return true }
+previews.seedLexicon()
+func editor(_ left: String, right: String = "") {
+    previews.invalidate()
+    TextReplacer.left = left
+    TextReplacer.right = right
+    labels = []
+}
+func allowed(_ trigger: WordCompletion.Trigger) -> Bool {
+    switch trigger {
+    case .completion: return preferences.wordCompletionEnabled
+    case .nextWord: return preferences.nextWordEnabled
+    case .infill: return preferences.predictionInfillEnabled
+    }
+}
+@discardableResult func ask(_ eligible: @escaping (WordCompletion.Trigger) -> Bool = allowed) -> Bool {
+    previews.requestSuggestion(pid: TextReplacer.pid, bundleID: TextReplacer.bundle, useLocalModel: false, isEligible: eligible)
+}
+func settled() {
+    waitFor { previews.resultSettled }
+}
+editor("pres")
+check(ask(), "manual request is eligible")
+settled()
+check(labels == ["entation  1/3"] && previews.currentSuffix == "entation" && TextReplacer.left == "pres",
+      "explicit request displays ranked variants without inserting")
+ask()
+settled()
+check(labels.last == "ident  2/3" && TextReplacer.left == "pres", "cycle changes only visible text")
+ask()
+settled()
+check(labels.last == "sure  3/3", "third candidate")
+ask()
+settled()
+check(labels.last == "entation  1/3", "circular order")
+var confirmed = false
+let consumed = previews.accept(.visiblePhrase, scope: nil, isEligible: allowed) { _ in confirmed = true }
+if consumed { waitFor { confirmed } }
+check(consumed && confirmed && TextReplacer.left == "presentation " && !previews.lookupActive,
+      "acceptance omits numbering and manual mode does not start a following lookup")
+editor("unused")
+ask()
+settled()
+check(labels.isEmpty, "miss consumes only the explicit request")
+previews.flushWorker()
+loaded = false
+PredictionUsageStore.shared.load { result in
+    let usage = try? result.get().first?.en
+    check(usage?.shown == 1 && usage?.requests == 2 && usage?.cycles == 3 && usage?.timed == 1,
+          "one timed display, one command, one miss, three independent switches")
+    loaded = true
+}
+waitFor { loaded }
+editor("for the ")
+ask()
+settled()
+ask()
+settled()
+check(labels == ["meeting  1/2", "project  2/2"], "next-word request uses both contexts")
+editor("say hello ", right: "world")
+ask()
+settled()
+check(labels.isEmpty, "gap pilot remains opt-in")
+preferences.predictionGapPilotEnabled = true
+ask()
+settled()
+check(labels == ["kind"], "manual gap uses the selected local algorithm")
+editor("pres")
+preferences.predictionPaused = true
+check(!ask() && !previews.lookupActive, "pause refuses manual request")
+preferences.predictionPaused = false
+sites.allowed = false
+check(!ask() && !previews.lookupActive, "unknown or private context cannot request")
+sites.allowed = true
+check(!ask { _ in false } && !previews.lookupActive, "all trigger permissions denied")
+TextReplacer.secure = true
+check(!ask() && !previews.lookupActive, "secure event input is never consumed")
+TextReplacer.secure = false
+TextReplacer.protectedField = true
+ask()
+settled()
+check(labels.isEmpty, "secure role cannot display")
+TextReplacer.protectedField = false
+ask()
+TextReplacer.Target.currentGeneration.focus += 1
+settled()
+check(labels.isEmpty, "focus changed before first asynchronous AX read")
+ask()
+settled()
+sites.revision += 1
+check(!previews.accept(.word, scope: nil, isEligible: allowed) { _ in } && TextReplacer.left == "pres",
+      "even the same editor, text and PID cannot transfer a request across tabs")
+editor("pres")
+ask()
+settled()
+TextReplacer.field = AXUIElementCreateApplication(12347)
+ask()
+settled()
+check(labels.count == 1 && !previews.hasSuggestion && TextReplacer.left == "pres", "stale field stops cycle")
+editor("pres")
+ask()
+settled()
+previews.invalidate()
+check(!previews.canDismiss && !previews.hasSuggestion, "dismiss returns normal keyboard behavior")
+editor("pres")
+preferences.wordCompletionEnabled = false
+ask()
+settled()
+check(labels.isEmpty, "manual key cannot activate a disabled trigger")
+preferences.wordCompletionEnabled = true
+editor("pres")
+TextReplacer.Target.observedEditor = .init()
+ask()
+TextReplacer.Target.observerRevision += 1
+check(!previews.canDismiss, "pending request cannot capture Escape from a new field")
+settled()
+check(labels.isEmpty, "AX programmatic focus change before first read blocks the manual request")
+TextReplacer.Target.observedEditor = .init()
+ask()
+settled()
+TextReplacer.Target.observerRevision += 1
+check(!previews.canDismiss, "old preview cannot capture Escape from a new field")
+TextReplacer.Target.observedEditor = nil
+editor("pres")
+ask()
+ask()
+settled()
+check(labels == ["entation  1/3", "ident  2/3"], "rapid command pair shares one lookup")
+ask()
+confirmed = false
+let quick = previews.accept(.word, scope: nil, isEligible: allowed) { _ in confirmed = true }
+ask()
+if quick { waitFor { confirmed } }
+check(quick && confirmed && TextReplacer.left == "pressure ", "a later request cannot change the word committed by Tab")
+editor("pres")
+preferences.predictionManualOnly = false
+previews.schedule(.completion(useContext: true), useLocalModel: false, useInfill: false, isEligible: allowed)
+settled()
+check(labels.isEmpty, "automatic threshold remains conservative even when a shortcut is set")
+editor("for the ")
+previews.schedule(.nextWord, useLocalModel: false, useInfill: false, isEligible: allowed)
+settled()
+ask()
+settled()
+check(labels == ["meeting", "project  2/2"], "switch from an automatic suggestion without restarting inference")
+preferences.predictionManualOnly = true
+preferences.predictionAdaptiveLength = true
+editor("inv")
+TextReplacer.bundle = "ru.keepcoder.Telegram"
+ask()
+settled()
+check(labels == ["oices"], "short preview in chat")
+editor("inv")
+TextReplacer.bundle = "com.apple.TextEdit"
+ask()
+settled()
+check(labels == ["oices due"], "phrase in editor")
+editor("inv")
+TextReplacer.bundle = "com.apple.Terminal"
+check(!ask() && !previews.lookupActive, "no manual terminal lookup")
+preferences.predictionAdaptiveLength = false
+TextReplacer.bundle = "fixture"
+preferences.predictionAppStyleEnabled = true
+previews.configurePersonalLearning(true)
+waitFor { PersonalPredictionStore.shared.session != nil }
+previews.teach("presentation")
+previews.teach("pressure", in: "chat")
+previews.teach("sensitive")
+editor("pres")
+ask()
+settled()
+check(labels == ["entation"], "editor style takes priority")
+editor("pres")
+TextReplacer.bundle = "chat"
+ask()
+settled()
+check(labels == ["sure"], "switching applications switches learned styles")
+editor("sen")
+TextReplacer.bundle = "fixture"
+ask()
+settled()
+check(labels.isEmpty && PersonalPredictionStore.shared.localSnapshot()?.learnedWords == [],
+      "reserved words are never learned in a style or exported")
+previews.resetPersonalStyle()
+editor("pres")
+ask()
+settled()
+check(labels == ["entation  1/3"], "learning reset clears app-specific ranking")
+previews.teach("pressure")
+preferences.predictionAppStyleEnabled = false
+previews.configurePersonalLearning(true)
+preferences.predictionAppStyleEnabled = true
+previews.configurePersonalLearning(true)
+editor("pres")
+ask()
+settled()
+check(labels == ["entation  1/3"], "switching app-specific consent off clears local style")
+previews.configurePersonalLearning(false)
+func totals(_ language: PredictionUsage.Language = .en) -> PredictionUsage.Counts {
+    previews.flushWorker()
+    var answer: PredictionUsage.Counts?
+    PredictionUsageStore.shared.load { result in answer = try! result.get().first![language] }
+    waitFor { answer != nil }
+    return answer!
+}
+editor("pres")
+ask()
+settled()
+let previous = totals()
+ask()
+previews.invalidate()
+let escaped = totals()
+check(escaped.netSaved == previous.netSaved - 1 && escaped.shown == previous.shown,
+      "an interrupted switch still costs one command")
+preferences.predictionManualOnly = false
+preferences.predictionAppStyleEnabled = false
+editor("pres")
+previews.schedule(.completion(useContext: true), useLocalModel: true, useInfill: false, isEligible: allowed)
+waitFor { PreviewProtocol.current != nil }
+let firstStream = previews.liveRequest!
+check(previews.requestSuggestion(pid: TextReplacer.pid, bundleID: TextReplacer.bundle,
+                                 useLocalModel: true, isEligible: allowed)
+      && !firstStream.isCancelled, "manual request adopts the live stream before its first token")
+if !firstStream.isCancelled {
+    PreviewProtocol.current!.send("prescription ")
+    settled()
+    check(labels == ["cription  1/3"], "numbering on a streaming preview")
+    ask()
+    settled()
+    PreviewProtocol.current!.send("today", last: true)
+    var done = false
+    previews.finishUsageRead { done = true }
+    waitFor { done }
+    let afterStream = totals()
+    check(labels == ["cription  1/3", "entation  2/3"] && !firstStream.isCancelled && PreviewProtocol.started == 1,
+          "late streaming tokens neither overwrite the chosen variant nor start another request")
+    check(afterStream.shown == escaped.shown + 1 && afterStream.netSaved == escaped.netSaved - 2,
+          "stream command and switch are billed once each, with one display")
+}
+previews.invalidate()
+preferences.predictionReplyContextEnabled = true
+preferences.predictionReferencePreferences.replyContext = true
+TextReplacer.bundle = "reply"
+let russianBefore = totals(.ru)
+editor("25 ")
+ask()
+settled()
+let russianDate = totals(.ru)
+check(labels == ["ноября"] && russianDate.shown == russianBefore.shown + 1
+      && russianDate.netSaved == russianBefore.netSaved - 1, "numeric prompt charges the displayed RU suggestion")
+let englishBefore = totals()
+editor("Проект ")
+ask()
+settled()
+let englishName = totals()
+check(labels == ["Orion"] && englishName.shown == englishBefore.shown + 1
+      && englishName.netSaved == englishBefore.netSaved - 1 && totals(.ru) == russianDate,
+      "a mixed-language reply charges the same language as its display")
 if failures > 0 { exit(1) }

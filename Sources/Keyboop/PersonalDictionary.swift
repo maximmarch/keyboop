@@ -11,6 +11,23 @@ struct PersonalTerm: Codable, Identifiable, Equatable {
     var bundleID = ""
     var project = ""
 
+    // Local validation and merge conflict detection share the same scoped
+    // uniqueness rules for spelling and spoken forms.
+    struct Lookup: Hashable {
+        let app: String, project: String, text: String
+        let spoken: Bool
+    }
+
+    var lookups: [Lookup] {
+        var result = [Lookup(app: bundleID, project: project, text: spelling.lowercased(), spoken: false)]
+        if dictation {
+            for word in Set([spelling.lowercased(), heard.lowercased()]) where !word.isEmpty {
+                result.append(Lookup(app: bundleID, project: project, text: word, spoken: true))
+            }
+        }
+        return result
+    }
+
     fileprivate var specificity: Int {
         (bundleID.isEmpty ? 0 : 1) + (project.isEmpty ? 0 : 2)
     }
@@ -19,7 +36,7 @@ struct PersonalTerm: Codable, Identifiable, Equatable {
         value.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
-    fileprivate func normalized() throws -> Self {
+    func normalized() throws -> Self {
         let fields = [heard, spelling, bundleID, project]
         guard dictation || suggestions || protection,
               fields.allSatisfy({ $0.count <= 128 && $0.rangeOfCharacter(from: .controlCharacters) == nil
@@ -218,10 +235,6 @@ final class PersonalDictionary {
         .appendingPathComponent("Keyboop/personal-dictionary/terms.json"))
     static let didChange = Notification.Name("KeyboopPersonalDictionaryChanged")
     enum Failure: Error { case invalidTerm, duplicate, unreadable, changed, write }
-    private struct Scope: Hashable {
-        let bundleID: String
-        let project: String
-    }
     private struct Archive: Codable {
         var version = 1
         var entries = [PersonalTerm]()
@@ -231,17 +244,10 @@ final class PersonalDictionary {
             guard version == 1, activeProject.isEmpty || entries.contains(where: { $0.project == activeProject })
             else { throw Failure.unreadable }
             var ids = Set<UUID>()
-            var spellings = [Scope: Set<String>]()
-            var spoken = [Scope: Set<String>]()
+            var used = Set<PersonalTerm.Lookup>()
             for term in entries {
                 guard try term.normalized() == term, ids.insert(term.id).inserted else { throw Failure.invalidTerm }
-                let scope = Scope(bundleID: term.bundleID, project: term.project)
-                guard spellings[scope, default: []].insert(term.spelling.lowercased()).inserted else { throw Failure.duplicate }
-                if term.dictation {
-                    for key in Set([term.spelling.lowercased(), term.heard.lowercased()]) where !key.isEmpty {
-                        guard spoken[scope, default: []].insert(key).inserted else { throw Failure.duplicate }
-                    }
-                }
+                guard term.lookups.allSatisfy({ used.insert($0).inserted }) else { throw Failure.duplicate }
             }
         }
 
@@ -301,6 +307,19 @@ final class PersonalDictionary {
     var revision: UInt64 { lock.withLock { generation } }
     var entries: [PersonalTerm] { lock.withLock { archive.entries } }
     var activeProject: String { lock.withLock { archive.activeProject } }
+
+    /// A stale editor or an unreadable archive must not be interpreted as deletions.
+    func syncEntries() throws -> [PersonalTerm] {
+        precondition(Thread.isMainThread)
+        guard !unreadable, try readArchive() == lastSaved else { throw Failure.changed }
+        return entries
+    }
+
+    func replaceSyncedEntries(_ updated: [PersonalTerm]) throws {
+        var next = lock.withLock { archive }
+        next.entries = updated
+        try save(next)
+    }
 
     func reservesForLearning(_ word: String) -> Bool {
         lock.withLock { reserved.contains(word.lowercased()) }

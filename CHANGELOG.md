@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Request suggestions with a custom shortcut, cycle through up to three choices, dismiss with Escape, or pause for 15 minutes. Add optional manual-only suggestions, app-specific length, in-memory learning per app and a local missing-word pilot.
+- Start a new measurement without losing previous results. Compare requests, cycles, net keystrokes saved per 100 displays, quick undo rate and p95 latency by language within one build or across builds. Add reproducible RU/EN dictionary and missing-word replays.
+- Opt in on each Mac to sync the personal dictionary, non-private snippets, app dictation profiles and 12 formatting, indicator and sound settings. Preserve conflicting edits and drafts, and require local approval before expanding received snippets.
+- Exercise delayed saves in the weekly summary UI test and wait for each observable result with a bounded timeout.
+
 - Open layout correction, suggestions, dictation, snippets and privacy from Basic settings. Advanced settings now group profiles and the personal dictionary. Opening a detailed section from a shortcut preserves your preferred mode.
 - Review seven days of corrections, keystrokes saved, dictated words and detected reverts. Privacy settings let you pause or clear these local counts independently of history and learning.
 - Distinguish deleting a trailing space from deleting and retyping a corrected word when detecting reverts.

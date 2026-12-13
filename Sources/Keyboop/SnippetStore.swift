@@ -158,6 +158,11 @@ enum SnippetStoreError: Error, Equatable {
 
 extension Notification.Name {
     static let keyboopSnippetsChanged = Notification.Name("KeyboopSnippetsChanged")
+    static let keyboopSnippetSharingRestricted = Notification.Name("KeyboopSnippetSharingRestricted")
+}
+
+protocol SnippetDraftSource: AnyObject {
+    var hasSnippetDraft: Bool { get }
 }
 
 /// Хранилище сниппетов автозамены: триггер -> текст или динамический шаблон KB-004.
@@ -173,6 +178,8 @@ final class SnippetStore {
     private let lock = NSLock()
 
     private(set) var archiveUnavailable = false
+    private var savedArchive: Data?
+    private let draftSources = NSHashTable<AnyObject>.weakObjects()
     private var orderedSnippets: [SnippetV2] = []
     private var byCanonical: [String: SnippetV2] = [:]
 
@@ -200,6 +207,7 @@ final class SnippetStore {
                 return
             }
             orderedSnippets = normalizeOrder(decoded)
+            savedArchive = raw
             rebuildIndex()
             return
         }
@@ -238,7 +246,10 @@ final class SnippetStore {
         orderedSnippets = normalizeOrder(migrated)
         rebuildIndex()
         // The legacy values are also a recovery source. Publish only the new format during migration.
-        if let encoded = try? JSONEncoder().encode(orderedSnippets) { d.set(encoded, forKey: v2Key) }
+        if let encoded = try? JSONEncoder().encode(orderedSnippets) {
+            d.set(encoded, forKey: v2Key)
+            savedArchive = encoded
+        }
     }
 
     private func loadLegacyPairsLocked() -> [(String, String)]? {
@@ -275,11 +286,12 @@ final class SnippetStore {
     }
 
     private func persistV2Locked() {
-        if let encoded = try? JSONEncoder().encode(orderedSnippets) {
-            d.set(encoded, forKey: v2Key)
-        }
+        savedArchive = try? JSONEncoder().encode(orderedSnippets)
+        if let savedArchive { d.set(savedArchive, forKey: v2Key) }
         // Поддерживаем также `snippetsOrdered` для обратной читаемости (без затирания при экспорте V2).
-        d.set(orderedSnippets.map { [$0.trigger, $0.body] }, forKey: legacyOrderedKey)
+        // The legacy format has no disabled bit. Never turn a disabled import
+        // into an active expansion when opening an older version of the app.
+        d.set(orderedSnippets.filter(\.enabled).map { [$0.trigger, $0.body] }, forKey: legacyOrderedKey)
     }
 
     // MARK: - Runtime Lookup
@@ -363,6 +375,39 @@ final class SnippetStore {
         return orderedSnippets
     }
 
+    private func checkedSnippetsLocked() throws -> [SnippetV2] {
+        guard !archiveUnavailable, let savedArchive, savedArchive == d.data(forKey: v2Key)
+        else { throw SnippetStoreError.unreadableArchive }
+        return orderedSnippets
+    }
+
+    func syncSnippets() throws -> [SnippetV2] {
+        try lock.withLock { try checkedSnippetsLocked() }
+    }
+
+    // Editors own their unfinished fields. Sync consults only a busy flag on
+    // the main thread and never obtains draft text or keeps an editor alive.
+    func registerDraftSource(_ editor: SnippetDraftSource) {
+        precondition(Thread.isMainThread)
+        draftSources.add(editor)
+    }
+
+    var hasSnippetDraft: Bool {
+        precondition(Thread.isMainThread)
+        return draftSources.allObjects.contains { ($0 as? SnippetDraftSource)?.hasSnippetDraft == true }
+    }
+
+    func replaceSyncedSnippets(_ updated: [SnippetV2], expected: [SnippetV2]) throws {
+        try lock.withLock {
+            guard try checkedSnippetsLocked() == expected, Set(updated.map(\.id)).count == updated.count
+            else { throw SnippetStoreError.unreadableArchive }
+            orderedSnippets = normalizeOrder(updated)
+            rebuildIndex()
+            persistV2Locked()
+        }
+        NotificationCenter.default.post(name: .keyboopSnippetsChanged, object: self)
+    }
+
     func snippet(id: UUID) -> SnippetV2? {
         lock.lock()
         defer { lock.unlock() }
@@ -394,11 +439,13 @@ final class SnippetStore {
             throw SnippetStoreError.triggerContainsWhitespace
         }
 
+        var restricted = cleaned.isPrivate || cleaned.allowClipboard
         if cleaned.kind == .template {
             let parsed = SnippetTemplateParser.parse(cleaned.body)
             if !parsed.isValid {
                 throw SnippetStoreError.invalidTemplateSyntax(parsed.diagnostics)
             }
+            restricted = restricted || parsed.usesClipboard
         }
 
         lock.lock()
@@ -412,7 +459,10 @@ final class SnippetStore {
             }
         }
 
+        var withdraw = false
         if let idx = orderedSnippets.firstIndex(where: { $0.id == cleaned.id }) {
+            let previous = orderedSnippets[idx]
+            withdraw = restricted && !previous.isPrivate && !previous.allowClipboard
             cleaned.sortOrder = orderedSnippets[idx].sortOrder
             orderedSnippets[idx] = cleaned
         } else {
@@ -424,6 +474,7 @@ final class SnippetStore {
         persistV2Locked()
         lock.unlock()
 
+        if withdraw { NotificationCenter.default.post(name: .keyboopSnippetSharingRestricted, object: self) }
         NotificationCenter.default.post(name: .keyboopSnippetsChanged, object: self)
     }
 

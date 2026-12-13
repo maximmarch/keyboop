@@ -15,7 +15,7 @@ private final class FlippedClipView: NSClipView { override var isFlipped: Bool {
 ///
 /// Инвариант: всегда ровно одна пустая строка в конце — «куда добавлять». Начал писать в неё → снизу
 /// появляется новая пустая. Триггер автозамены остаётся черновиком до окончания редактирования.
-final class SnippetsEditor: NSView, NSTextFieldDelegate {
+final class SnippetsEditor: NSView, NSTextFieldDelegate, SnippetDraftSource {
     private struct RowEntry {
         var id: UUID?
         var trigger: String
@@ -26,6 +26,11 @@ final class SnippetsEditor: NSView, NSTextFieldDelegate {
     }
 
     private var rows: [RowEntry] = []
+    private weak var editingField: NSTextField?
+    var hasSnippetDraft: Bool {
+        editingField != nil || rows.contains { $0.id == nil && (!$0.trigger.isEmpty || !$0.expansion.isEmpty) }
+    }
+
     /// Какой список редактируем. Их два и они не связаны: автозамена и сниппеты для вставки.
     private let store: PairListStore
     private let v2Store: SnippetStore?
@@ -89,6 +94,7 @@ final class SnippetsEditor: NSView, NSTextFieldDelegate {
         build()
         rebuild()
         if let v2Store {
+            v2Store.registerDraftSource(self)
             storeObserver = NotificationCenter.default.addObserver(
                 forName: .keyboopSnippetsChanged,
                 object: v2Store,
@@ -523,7 +529,12 @@ final class SnippetsEditor: NSView, NSTextFieldDelegate {
         return row
     }
 
+    func controlTextDidBeginEditing(_ obj: Notification) {
+        editingField = obj.object as? NSTextField
+    }
+
     func controlTextDidChange(_ obj: Notification) {
+        editingField = obj.object as? NSTextField
         guard let f = obj.object as? NSTextField, let row = syncField(f) else { return }
         if v2Store == nil || f.identifier?.rawValue != "trig" { save() }
         markDuplicateTriggers()
@@ -556,6 +567,7 @@ final class SnippetsEditor: NSView, NSTextFieldDelegate {
     }
 
     func controlTextDidEndEditing(_ obj: Notification) {
+        defer { editingField = nil }
         guard let f = obj.object as? NSTextField, let row = syncField(f) else { return }
         save()
         if f.identifier?.rawValue == "trig", let id = rows[row].id, let saved = v2Store?.snippet(id: id) {

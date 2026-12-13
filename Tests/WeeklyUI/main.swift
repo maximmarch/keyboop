@@ -4,7 +4,15 @@ import AppKit
 final class MemoryDefaults: Foundation.UserDefaults {
     var values: [String: Any] = ["other": 42]
     override func object(forKey key: String) -> Any? { values[key] }
-    override func set(_ value: Any?, forKey key: String) { values[key] = value }
+    // A cold write can outlast several main-loop iterations on a CI worker.
+    private var cold = true
+    override func set(_ value: Any?, forKey key: String) {
+        if cold {
+            cold = false
+            Thread.sleep(forTimeInterval: 0.12)
+        }
+        values[key] = value
+    }
     override func set(_ value: Bool, forKey key: String) { values[key] = value }
     override func removeObject(forKey key: String) { values[key] = nil }
 }
@@ -16,8 +24,17 @@ func check(_ result: Bool, _ message: String) {
     checks += 1
 }
 
-func drain() {
-    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
+// Observe AppKit itself. Reading the store here would flush the writer but
+// could still race the notification that redraws a particular card.
+func waitForUI(_ state: String, _ ready: () -> Bool, diagnostic: () -> String = { "" }) {
+    let deadline = DispatchTime.now() + .seconds(5)
+    while !ready() {
+        guard DispatchTime.now() < deadline else {
+            print("FAIL timed out waiting for", state, diagnostic())
+            exit(1)
+        }
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
+    }
 }
 
 extension NSView {
@@ -128,8 +145,10 @@ for (ru, dark, width) in [(true, false, CGFloat(560)), (false, true, 600),
         store.record(.words(series[2][i]), at: date(i))
         store.record(.reverted(series[3][i]), at: date(i))
     }
-    drain()
     let expected = series.map { String($0.reduce(0, +)) }
+    waitForUI(variant + " live totals in compact summary", {
+        totals() == expected && values() == series[0].map(String.init)
+    }, diagnostic: { "expected \(expected), displayed \(totals()), daily \(values())" })
     check(totals() == expected, "live totals in compact summary")
     let period = details.label("period")
     check(period.contains("6") && period.contains("12"), "inclusive dates")
@@ -168,7 +187,7 @@ for (ru, dark, width) in [(true, false, CGFloat(560)), (false, true, 600),
     }
     now = date(7)
     NotificationCenter.default.post(name: .NSCalendarDayChanged, object: nil)
-    drain()
+    waitForUI(variant + " midnight", { details.label("period") != period && totals()[0] == "60" })
     check(details.label("period") != period, "date range refresh at midnight")
     check(totals()[0] == "60", "oldest day drops out at midnight")
     check(values() == (Array(series[3].dropFirst()) + [0]).map(String.init), "refresh retains metric")
@@ -177,7 +196,7 @@ for (ru, dark, width) in [(true, false, CGFloat(560)), (false, true, 600),
     check(toggle.state == .on && toggle.accessibilityLabel()?.isEmpty == false, "labeled privacy switch")
     check(window.makeFirstResponder(toggle), "switch accepts keyboard focus")
     toggle.performClick(nil)
-    drain()
+    waitForUI(variant + " paused", { !summary.label("status").isEmpty && !details.label("status").isEmpty })
     check(!store.snapshot(at: now).enabled && totals()[0] == "60", "pause retains history")
     check(!summary.label("status").isEmpty && !details.label("status").isEmpty, "paused status")
     try capture(window, variant + "-paused")
@@ -195,27 +214,29 @@ for (ru, dark, width) in [(true, false, CGFloat(560)), (false, true, 600),
     check(store.snapshot(at: now).days.contains { $0.savedKeys > 0 }, "cancel retains history")
     reset.performClick(nil)
     privacy.button("confirm").performClick(nil)
-    drain()
+    waitForUI(variant + " clear", { totals() == zeros })
     check(totals() == zeros && !store.snapshot(at: now).enabled, "confirmed clear keeps setting")
     check(prefs.values["other"] as? Int == 42, "other settings untouched")
 
     let corrupt = Data("corrupt".utf8)
     prefs.values["weeklyActivity"] = corrupt
     NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: app)
-    drain()
+    waitForUI(variant + " invalid archive", { totals().allSatisfy { $0 == "—" } })
     check(totals() == Array(repeating: "—", count: 4), "unknown counts are not zeros")
     check(!privacy.label("description").isEmpty && values().allSatisfy { $0 == "—" }, "unknown state")
     try capture(window, variant + "-unavailable")
     reset.performClick(nil)
     check(prefs.values["weeklyActivity"] as? Data == corrupt, "unknown archive preserved until confirmation")
     privacy.button("confirm").performClick(nil)
-    drain()
+    waitForUI(variant + " recovery", { totals() == zeros })
     check(!store.snapshot(at: now).unavailable && totals() == zeros, "confirmed recovery")
 
     _ = toggle.accessibilityPerformPress()
     let large = Int.max / 7
     store.record(.corrections(large), at: now)
-    drain()
+    waitForUI(variant + " large value", {
+        summary.find("summary.0")?.toolTip?.filter(\.isNumber) == String(large)
+    })
     let corrections = details.button("metric.0")
     corrections.performClick(nil)
     window.contentView!.layoutSubtreeIfNeeded()

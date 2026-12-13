@@ -6,7 +6,8 @@ final class PredictionSync {
     static let shared: PredictionSync = {
         let ids = hostWriters()
         return PredictionSync(defaults: .standard, history: .shared, writer: ids.current, priorWriters: ids.prior,
-                              sharingDefaults: UserDefaults(suiteName: "ru.keyboop.prediction-sync.local"))
+                              sharingDefaults: UserDefaults(suiteName: "ru.keyboop.prediction-sync.local"),
+                              libraries: LibrarySyncStores(dictionary: .shared, snippets: .shared, profiles: .shared))
     }()
     static let changed = Notification.Name("KeyboopPredictionSyncChanged")
     static let importedSettings = Notification.Name("KeyboopPredictionSyncImportedSettings")
@@ -15,6 +16,8 @@ final class PredictionSync {
     private let defaults: UserDefaults
     private let sharingDefaults: UserDefaults
     private let history: PersonalPredictionStore
+    private let libraries: LibrarySync
+    private var snippetObserver: NSObjectProtocol?
     private let writer: UUID
     private let priorWriters: Set<UUID>
     private let worker = DispatchQueue(label: "ru.keyboop.prediction-sync", qos: .utility)
@@ -59,13 +62,24 @@ final class PredictionSync {
     private(set) var lastSuccess: Date?
 
     init(defaults: UserDefaults, history: PersonalPredictionStore, writer: UUID, priorWriters: Set<UUID> = [],
-         sharingDefaults: UserDefaults? = nil) {
+         sharingDefaults: UserDefaults? = nil, libraries: @autoclosure @escaping () -> LibrarySyncStores? = nil) {
         self.defaults = defaults
         self.sharingDefaults = sharingDefaults ?? defaults
         self.history = history
         self.writer = writer
         self.priorWriters = priorWriters.subtracting([writer])
+        self.libraries = LibrarySync(defaults: defaults, shared: sharingDefaults ?? defaults, writer: writer,
+                                     stores: libraries)
+        snippetObserver = NotificationCenter.default.addObserver(forName: .keyboopSnippetSharingRestricted, object: nil,
+                                                                 queue: .main) { [weak self] note in
+            guard let self, self.shares(.snippets), let store = note.object as? SnippetStore,
+                  self.libraries.stores?.snippets === store else { return }
+            self.libraries.requestRemoval(.snippets)
+            self.syncNow()
+        }
     }
+
+    deinit { if let snippetObserver { NotificationCenter.default.removeObserver(snippetObserver) } }
 
     // Both app variants use one personal history on this Mac. Retain their old writer IDs so
     // a disconnected folder or a delayed cloud copy can still withdraw its duplicate later.
@@ -100,6 +114,17 @@ final class PredictionSync {
 
     var enabled: Bool { defaults.bool(forKey: "predictionSyncEnabled") }
     var folderPath: String? { defaults.string(forKey: "predictionSyncFolderPath") }
+    var libraryReady: Bool { libraries.ready }
+    var needsReselection: Bool { libraries.needsReselection }
+    var libraryConflicts: Set<LibraryCategory> { libraries.conflicts }
+    var waitingForSnippetEditor: Bool { enabled && libraries.waitingForSnippetEditor }
+    var libraryWithdrawalPending: Bool { !libraries.pending.isEmpty }
+    func shares(_ category: LibraryCategory) -> Bool { libraries.shares(category) }
+    func setShares(_ category: LibraryCategory, _ value: Bool) {
+        guard !value || (enabled && libraryReady) else { return }
+        libraries.setShares(category, value)
+        start()
+    }
     // Consent follows the local history and destination across builds. A later launch of the
     // other variant must not republish a snapshot that the user just withdrew.
     private var consentKey: String? {
@@ -134,7 +159,8 @@ final class PredictionSync {
 
     func choose(_ url: URL) throws {
         let bookmark = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
-        if folderPath != url.path {
+        if folderPath != url.path || needsReselection {
+            libraries.forgetDestination()
             requestWithdrawal()
             if let consentKey { sharingDefaults.set(false, forKey: consentKey) }
             defaults.removeObject(forKey: "predictionSyncCheckpoint")
@@ -176,8 +202,9 @@ final class PredictionSync {
     func syncNow() {
         if sharesPersonal && !personalAllowed { requestWithdrawal() }
         let withdrawals = pendingWithdrawals
-        let bookmark = enabled ? defaults.data(forKey: "predictionSyncFolder") : nil
-        guard bookmark != nil || !withdrawals.isEmpty else { return }
+        let removals = libraries.pending
+        let bookmark = enabled && !needsReselection ? defaults.data(forKey: "predictionSyncFolder") : nil
+        guard bookmark != nil || !withdrawals.isEmpty || !removals.isEmpty else { return }
         if timer == nil {
             timer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in self?.syncNow() }
             timer?.tolerance = 2
@@ -192,6 +219,19 @@ final class PredictionSync {
         else { importedDigest = nil; history.clearPeerHistory() }
         worker.async {
             // Each old folder retries independently, even when preference sync is paused.
+            for ticket in removals {
+                guard self.active(token) else { break }
+                do {
+                    var stale = false
+                    let root = try Self.resolve(ticket.root, stale: &stale)
+                    let folder = try PredictionSyncFolder(root: root, writer: ticket.writer, createIfNeeded: false)
+                    guard folder.identity == ticket.identity else { continue }
+                    try folder.withdraw(ticket.category.suffix) { self.active(token) }
+                    DispatchQueue.main.sync {
+                        if self.active(token) { self.libraries.pending.removeAll { $0 == ticket } }
+                    }
+                } catch { continue }
+            }
             for withdrawal in withdrawals {
                 guard self.active(token) else { break }
                 do {
@@ -212,6 +252,33 @@ final class PredictionSync {
                 var stale = false
                 let root = try Self.resolve(bookmark, stale: &stale)
                 let folder = try PredictionSyncFolder(root: root, writer: self.writer)
+                let selected = DispatchQueue.main.sync {
+                    guard self.active(token) else { return false }
+                    guard self.libraries.bind(folder) else {
+                        self.libraries.forgetDestination(replaced: true)
+                        if let key = self.consentKey { self.sharingDefaults.set(false, forKey: key) }
+                        self.defaults.set(false, forKey: "predictionSyncPersonal")
+                        self.history.clearPeerHistory()
+                        return false
+                    }
+                    return true
+                }
+                guard selected else { throw CocoaError(.fileReadUnknown) }
+                var success = true
+                for category in LibraryCategory.allCases {
+                    guard self.active(token) else { break }
+                    do {
+                        if self.libraries.isWithdrawn(category, in: folder) {
+                            try folder.withdraw(category.suffix) {
+                                self.active(token) && self.libraries.isWithdrawn(category, in: folder)
+                            }
+                        } else {
+                            try self.libraries.exchange(category, in: folder, active: { self.active(token) },
+                                retry: { self.rerun = true },
+                                imported: { NotificationCenter.default.post(name: Self.importedSettings, object: self) })
+                        }
+                    } catch { success = false }
+                }
                 if !personal && !withdrawals.contains(bookmark) {
                     do {
                         try self.withdrawPersonal(in: folder, writers: self.priorWriters.union([self.writer])) {
@@ -230,7 +297,7 @@ final class PredictionSync {
                         self.active(token) && self.personalAllowed
                     }
                 }
-                self.finish(token, success: true, root: root, stale: stale)
+                self.finish(token, success: success, root: root, stale: stale)
             } catch { self.finish(token, success: false, root: nil, stale: false) }
         }
     }
@@ -259,9 +326,11 @@ final class PredictionSync {
 
         var peers: [PredictionSyncLedger] = []
         var published: PredictionSyncLedger?
+        var remaining = 64_000_000
         for url in urls {
             guard active(token) else { return }
-            let data = try folder.read(url, limit: 32_000_000)
+            let data = try folder.read(url, limit: min(remaining, 32_000_000))
+            remaining -= data.count
             let peer = try JSONDecoder().decode(PredictionSyncLedger.self, from: data)
             try peer.validate()
             peers.append(peer)
@@ -315,9 +384,11 @@ final class PredictionSync {
         var source: Data?
         var snapshots: [Data] = []
         var digest = SHA256()
+        var remaining = 64_000_000
         for url in urls {
             guard allowed() else { return false }
-            let data = try folder.read(url, limit: 16_000_000)
+            let data = try folder.read(url, limit: min(remaining, 16_000_000))
+            remaining -= data.count
             if url.lastPathComponent == own.lastPathComponent { source = data }
             else {
                 digest.update(data: Data(SHA256.hash(data: data)))
@@ -388,7 +459,8 @@ final class PredictionSync {
                         self.defaults.set(root.path, forKey: "predictionSyncFolderPath")
                     }
                 }
-                if !self.pendingWithdrawals.isEmpty { self.status = "sync.withdrawalPending" }
+                if !self.pendingWithdrawals.isEmpty || self.libraryWithdrawalPending { self.status = "sync.withdrawalPending" }
+                else if self.needsReselection { self.status = "sync.retry" }
                 else if !self.enabled {
                     self.timer?.invalidate()
                     self.timer = nil

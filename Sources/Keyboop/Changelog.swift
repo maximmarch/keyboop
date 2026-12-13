@@ -65,6 +65,9 @@ enum Changelog {
     static let releases: [Release] = [
         Release(version: nil,
             ru: [
+                "Назначьте сочетание для вызова подсказок и повторяйте его для выбора варианта. Можно отключить автоматический показ или поставить подсказки на паузу на 15 минут.",
+                "Длина подсказки и обучение могут зависеть от приложения. Попробуйте подбор пропущенного слова по соседям. В «Пользе подсказок» можно сравнить экономию нажатий и задержку p95 до и после изменения настроек.",
+                "Через общую папку можно отдельно передавать персональный словарь, неприватные сниппеты, профили и часть настроек. Полученные сниппеты включаются вручную после проверки.",
                 "В базовых настройках доступны раскладка, подсказки, диктовка, сниппеты и приватность. В расширенных появился раздел «Профили и словарь». Выбранный режим сохраняется.",
                 "В «Итогах недели» видны исправления, сэкономленные нажатия, надиктованные слова и отмены по дням. Сбор можно выключить, а итоги очистить в «Приватности».",
                 "В персональном словаре можно задать написание для диктовки и подсказок, защитить слово от автоисправлений и выбрать приложение или проект. Команда «Исправить и запомнить» добавляет правило из выделенного текста.",
@@ -83,6 +86,9 @@ enum Changelog {
                 "Потоковые пакеты обеих GigaAM обрабатывают речь порциями по 640 мс и дописывают последние слова при отпускании клавиши. Для смешанной диктовки у Multilingual v2 есть режим «Русский + английский»."
             ],
             en: [
+                "Assign a shortcut to request a suggestion and press it again to cycle through alternatives. Switch to requests only or pause suggestions for 15 minutes.",
+                "Try app-specific suggestion length, separate learning per app and a missing word pilot that uses both sides of the caret. Compare net keystroke savings and p95 latency before and after a setting change.",
+                "Choose whether to share your personal dictionary, non-private snippets, profiles and selected preferences through a shared folder. Review received snippets before enabling them locally.",
                 "Basic settings cover layout correction, suggestions, dictation, snippets and privacy. Advanced settings now include Profiles & Dictionary. Keyboop remembers your choice.",
                 "Weekly summary shows corrections, keystrokes saved, words dictated and detected reverts by day. Pause tracking or clear these local counts in Privacy.",
                 "The personal dictionary lets you choose spellings for dictation and typing, protect words from automatic corrections and set rules by app or project. Use Correct and Remember to add a rule from selected text.",

@@ -93,14 +93,16 @@ struct PredictionSyncLedger: Codable, Equatable {
 
 /// Each installation owns its files. Cloud providers can deliver two offline edits in either order.
 struct PredictionSyncFolder {
+    static let maxWriters = 32
     let directory: URL
     let writer: UUID
+    let identity: String
     private let fm = FileManager.default
     private let coordinated: Bool
 
-    init(root: URL, writer: UUID) throws {
+    init(root: URL, writer: UUID, createIfNeeded: Bool = true) throws {
         let info = try root.resourceValues(forKeys: [.isDirectoryKey, .isUbiquitousItemKey])
-        guard info.isDirectory == true else {
+        guard info.isDirectory == true, try root.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
             throw CocoaError(.fileReadNoSuchFile)
         }
         directory = root.lastPathComponent == "Keyboop Sync" ? root : root.appendingPathComponent("Keyboop Sync", isDirectory: true)
@@ -109,10 +111,39 @@ struct PredictionSyncFolder {
         coordinated = info.isUbiquitousItem == true || zip(components, components.dropFirst()).contains {
             $0 == "Library" && ($1 == "Mobile Documents" || $1 == "CloudStorage")
         }
-        do { try fm.createDirectory(at: directory, withIntermediateDirectories: false) }
-        catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileWriteFileExistsError {
-            let values = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            guard values.isDirectory == true, values.isSymbolicLink != true else { throw error }
+        if createIfNeeded {
+            do { try fm.createDirectory(at: directory, withIntermediateDirectories: false) }
+            catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileWriteFileExistsError {
+                let values = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                guard values.isDirectory == true, values.isSymbolicLink != true else { throw error }
+            }
+        }
+        identity = try Self.withDirectory(directory) { _, binding in binding }
+    }
+
+    private static func withDirectory<T>(_ url: URL, _ body: (Int32, String) throws -> T) throws -> T {
+        let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw CocoaError(.fileReadNoSuchFile) }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw CocoaError(.fileReadUnknown) }
+        let birth = info.st_birthtimespec
+        let binding = "\(url.resolvingSymlinksInPath().path)/\(info.st_dev)/\(info.st_ino)/\(birth.tv_sec)/\(birth.tv_nsec)"
+        return try body(fd, PredictionSyncLedger.key(binding))
+    }
+
+    var isCurrent: Bool {
+        (try? Self.withDirectory(directory) { _, current in current == identity }) == true
+    }
+
+    // Pin the actual directory for reads, atomic replacement and withdrawal. An
+    // untrusted provider may swap a path between validation and the operation.
+    private func withItem<T>(_ item: URL, requested: URL, _ body: (Int32, String) throws -> T) throws -> T {
+        try Self.withDirectory(item.deletingLastPathComponent()) { fd, current in
+            guard current == identity, item.lastPathComponent == requested.lastPathComponent else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            return try body(fd, item.lastPathComponent)
         }
     }
 
@@ -130,6 +161,7 @@ struct PredictionSyncFolder {
                 throw CocoaError(.fileReadUnknown)
             }
             result.append(url)
+            guard result.count <= Self.maxWriters else { throw CocoaError(.fileReadTooLarge) }
         }
         return result.sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
@@ -162,9 +194,18 @@ struct PredictionSyncFolder {
             }
             guard info.isRegularFile == true, info.isSymbolicLink != true,
                   let size = info.fileSize, size <= limit else { throw CocoaError(.fileReadCorruptFile) }
-            let data = try Data(contentsOf: item)
-            guard data.count <= limit else { throw CocoaError(.fileReadTooLarge) }
-            return data
+            return try withItem(item, requested: url) { directory, name in
+                let fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+                guard fd >= 0 else { throw CocoaError(.fileReadUnknown) }
+                defer { close(fd) }
+                var info = stat()
+                guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+                      info.st_nlink == 1, info.st_size == size else { throw CocoaError(.fileReadCorruptFile) }
+                let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+                let data = try handle.read(upToCount: size + 1) ?? Data()
+                guard data.count == size else { throw CocoaError(.fileReadUnknown) }
+                return data
+            }
         }
         // Ordinary and network folders use single-writer files and atomic rename.
         guard coordinated else { return try load(url) }
@@ -181,14 +222,22 @@ struct PredictionSyncFolder {
     func write(_ data: Data?, to url: URL, allowed: () -> Bool) throws {
         func save(_ item: URL) throws {
             guard allowed() else { return }
-            if let data { try data.write(to: item, options: .atomic) }
-            else {
-                // A provider conflict can put a directory under the expected filename.
-                // unlink removes a single file, and can never recursively remove that directory.
-                try item.withUnsafeFileSystemRepresentation { path in
-                    guard let path else { throw CocoaError(.fileWriteInvalidFileName) }
-                    if unlink(path) != 0 && errno != ENOENT { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            try withItem(item, requested: url) { directory, name in
+                guard let data else {
+                    // A provider conflict may be a directory. Never remove it recursively.
+                    if unlinkat(directory, name, 0) != 0 && errno != ENOENT {
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
+                    return
                 }
+                let temporary = ".keyboop-" + UUID().uuidString
+                let fd = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
+                guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+                defer { close(fd); unlinkat(directory, temporary, 0) }
+                let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+                try handle.write(contentsOf: data)
+                guard allowed(), isCurrent,
+                      renameat(directory, temporary, directory, name) == 0 else { throw CocoaError(.fileWriteUnknown) }
             }
         }
         guard coordinated else { return try save(url) }

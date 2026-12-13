@@ -138,7 +138,7 @@ struct PredictionRuntime {
     func waitForChatConnection() async throws -> Connection? { nil }
 }
 enum PredictionReferenceIndex {
-    struct Preferences { let useField: Bool, glossary: String, replyContext: Bool, replyOCR: Bool }
+    struct Preferences: Equatable { let useField: Bool, glossary: String, replyContext: Bool, replyOCR: Bool }
 }
 struct SageRuntime {
     static let shared = SageRuntime(), dictationBudget: Double = 1

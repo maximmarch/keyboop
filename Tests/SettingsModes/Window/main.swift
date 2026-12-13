@@ -38,6 +38,50 @@ func capture(_ window: NSWindow, _ name: String) throws {
 
 check(Bundle.main.bundleIdentifier?.hasPrefix("test.keyboop.settings.") == true, "unique app preferences")
 let settings = AppSettings.shared
+check(settings.predictionRequestKeyCode == -1 && !settings.predictionManualOnly && !settings.predictionPaused,
+      "no new global shortcut, mode or pause on upgrade")
+check(!settings.predictionAppStyleEnabled && !settings.predictionAdaptiveLength, "local pilots require opt-in")
+check(!HotkeyGuard.allowsBareKey(48, for: .predictionRequest), "a request must never steal Tab")
+settings.predictionManualOnly = true
+check(!settings.predictionManualOnly, "manual mode requires a usable shortcut")
+settings.predictionRequestKeyCode = 38
+settings.predictionRequestModifiers = CGEventFlags([.maskControl, .maskAlternate]).rawValue
+settings.wordCompletionEnabled = true
+check(HotkeyGuard.ourBusy(mode: "key", keyCode: 38, mods: settings.predictionRequestModifiers, excluding: .dictionary)
+      == L10n.t("completion.request"), "a request conflicts with another action")
+settings.predictionManualOnly = true
+check(settings.predictionManualOnly, "manual mode with a usable shortcut")
+settings.predictionRequestKeyCode = -1
+check(!settings.predictionManualOnly, "removing the shortcut restores automatic suggestions")
+settings.predictionRequestModifiers = 0
+settings.wordCompletionEnabled = false
+settings.setPredictionPause(seconds: 0.08)
+check(settings.predictionPaused && !Pause.active, "suggestion pause is independent")
+let pauseLimit = DispatchTime.now() + .seconds(3)
+while settings.predictionPaused && DispatchTime.now() < pauseLimit {
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+}
+check(!settings.predictionPaused, "pause expires")
+// Compare actual rows in the AppKit grid, using only the isolated test home.
+let usageStore = PredictionUsageStore.shared
+let usageFile = usageStore.directory.appendingPathComponent(PredictionUsageStore.filename)
+check(usageFile.resolvingSymlinksInPath().path.hasPrefix(home.path + "/"), "usage fixture inside test home")
+var live = usageStore.build
+var earlier = PredictionUsage.Build(id: "fixture-base", version: "0.6.2")
+for i in 0..<600 {
+    for language in PredictionUsage.Language.allCases {
+        earlier[language].record(.shown(latencyMS: 140))
+        live[language].record(.shown(latencyMS: 132))
+        if i.isMultiple(of: 5) {
+            earlier[language].record(.accepted(saved: 3))
+            live[language].record(.accepted(saved: language == .ru ? 4 : 3))
+        }
+        if i.isMultiple(of: 20) { live[language].record(.requested) }
+        if i.isMultiple(of: 30) { live[language].record(.cycled) }
+    }
+}
+try FileManager.default.createDirectory(at: usageStore.directory, withIntermediateDirectories: true)
+try JSONEncoder().encode([live, earlier]).write(to: usageFile, options: .withoutOverwriting)
 let store = WeeklyActivity.shared
 // Engine observes standard preferences on the main queue. An activity write
 // must never wait for that queue while the UI is refreshing a snapshot.
@@ -109,10 +153,23 @@ for (lang, dark) in [("ru", false), ("en", true), ("ru", true), ("en", false)] {
         }
         if page == .privacy { check(view.tree.contains { $0 is WeeklyPrivacyView }, "privacy settings") }
         if page == .suggestions {
-            for key in ["dictionary.correct", "completion.fullShortcut"] {
+            for key in ["dictionary.correct", "completion.fullShortcut", "completion.request"] {
                 let buttons = view.find(key)!.tree.compactMap { $0 as? NSButton }
                 check(buttons.contains { $0.cell?.accessibilityLabel()?.contains(L10n.t(key)) == true }, "AX shortcut " + key)
             }
+            let manual = view.find("completion.manual")!.tree.compactMap { $0 as? NSSwitch }.first!
+            check(!manual.isEnabled && manual.state == .off, "manual-only unavailable without a shortcut")
+            func togglePause() {
+                view.find("completion.pause")!.tree.compactMap { $0 as? NSButton }.first!.performClick(nil)
+                settle()
+            }
+            togglePause()
+            check(settings.predictionPaused && view.visibleTitles.contains(L10n.t("completion.resume")), "pause from settings")
+            let staleResume = view.find("completion.pause")!.tree.compactMap { $0 as? NSButton }.first!
+            togglePause()
+            check(!settings.predictionPaused, "resume from settings")
+            _ = staleResume.sendAction(staleResume.action, to: staleResume.target)
+            check(!settings.predictionPaused, "a stale Resume must never start a new pause")
         }
         if page == .dictation {
             check(view.visibleTitles.contains(L10n.t("basic.model")), "missing speech model")
@@ -163,6 +220,80 @@ for (lang, dark) in [("ru", false), ("en", true), ("ru", true), ("en", false)] {
     check(!settings.simpleMode && !settings.autoEnabled, "mode only changes presentation")
     check(view.tree.contains { $0 is WeeklyActivityView }, "weekly in advanced mode")
     try capture(window, prefix + "-advanced")
+    settings.predictionRequestKeyCode = 38
+    settings.predictionRequestModifiers = CGEventFlags([.maskControl, .maskAlternate]).rawValue
+    settings.wordCompletionEnabled = true
+    controller.navigate(to: .predictiveInput)
+    settle()
+    func setSwitch(_ key: String, to state: NSControl.StateValue) {
+        let toggle = view.find(key)!.tree.compactMap { $0 as? NSSwitch }.first!
+        check(toggle.isEnabled, "enabled " + key)
+        toggle.state = state
+        _ = toggle.sendAction(toggle.action, to: toggle.target)
+        settle()
+    }
+    setSwitch("completion.manual", to: .on)
+    setSwitch("completion.adaptive", to: .on)
+    check(!settings.predictionGapPilotEnabled && view.find("completion.gapPilot")?.alphaValue == 0.5,
+          "gap pilot is opt-in and requires infill")
+    setSwitch("completion.infill", to: .on)
+    setSwitch("completion.gapPilot", to: .on)
+    check(settings.predictionGapPilotEnabled, "pilot enabled")
+    setSwitch("completion.gapPilot", to: .off)
+    setSwitch("completion.infill", to: .off)
+    check(settings.predictionManualOnly && settings.predictionAdaptiveLength, "advanced suggestion controls")
+    try capture(window, prefix + "-prediction")
+    check(view.find("completion.appStyle")?.alphaValue == 0.5, "application style requires local learning")
+    setSwitch("completion.personal", to: .on)
+    setSwitch("completion.appStyle", to: .on)
+    check(settings.predictionAppStyleEnabled, "style explicitly enabled")
+    setSwitch("completion.personal", to: .off)
+    check(!settings.predictionAppStyleEnabled, "revoking learning also disables app style")
+    check(view.visibleTitles.contains(L10n.t("usage.p95")) && view.visibleTitles.contains(L10n.t("usage.netRate")),
+          "cost and latency are visible")
+    func reveal(_ part: NSView) {
+        let scroll = part.enclosingScrollView!
+        let doc = scroll.documentView!
+        let y = doc.convert(part.bounds, from: part).minY
+        doc.scroll(NSPoint(x: 0, y: y - 36))
+        settle()
+    }
+    for key in ["sync.dictionary", "sync.snippets", "sync.profiles", "sync.settings"] {
+        guard let box = view.find(key) as? NSButton else { print("FAIL missing", key); exit(1) }
+        check(box.state == .off && !box.isEnabled && box.accessibilityLabel() == box.title, "opt-in " + key)
+        check(box.frame.width + 1 >= box.intrinsicContentSize.width, "unclipped " + key)
+    }
+    let sync = view.tree.compactMap { $0 as? PredictionSyncView }.first!
+    reveal(sync)
+    try capture(window, prefix + "-sync")
+    let stats = view.tree.compactMap { $0 as? PredictionUsageView }.first!
+    let goal = L10n.t("usage.pilot")
+    let deadline = DispatchTime.now() + .seconds(5)
+    while !stats.visibleTitles.contains(where: { $0.hasPrefix(goal) }) && DispatchTime.now() < deadline { settle() }
+    let verdict = stats.visibleTitles.first { $0.hasPrefix(goal) } ?? ""
+    check(verdict.contains("RU · " + L10n.t("usage.met")) && verdict.contains("EN · " + L10n.t("usage.missed")),
+          "pilot goal is evaluated separately in each language")
+    check(stats.visibleTitles.contains("71.7") && stats.visibleTitles.contains("132"), "display net savings and p95")
+    reveal(stats)
+    try capture(window, prefix + "-metrics")
+    guard let again = stats.find("usage.new") as? NSButton else { print("FAIL new measurement"); exit(1) }
+    check(again.isEnabled && !again.title.isEmpty, "measurement can be saved")
+    if prefix == "en-light" {
+        again.performClick(nil)
+        let timeLimit = DispatchTime.now() + .seconds(5)
+        while !stats.visibleTitles.contains(where: { $0.contains("#2") }) && DispatchTime.now() < timeLimit { settle() }
+        check(stats.visibleTitles.contains(where: { $0.contains("#2") }) && !again.isEnabled,
+              "empty second measurement")
+        check(stats.visibleTitles.contains("71.7") && !stats.visibleTitles.contains("140"),
+              "previous interval automatically selected as baseline")
+        check(stats.visibleTitles.contains(where: { $0.contains(L10n.t("usage.more")) }),
+              "no verdict on an empty measurement")
+    }
+    setSwitch("completion.adaptive", to: .off)
+    view.find("completion.request")!.tree.compactMap { $0 as? NSButton }.last!.performClick(nil)
+    settle()
+    check(settings.predictionRequestKeyCode == -1 && !settings.predictionManualOnly, "clear request shortcut")
+    settings.wordCompletionEnabled = false
     for section in [SettingsSection.personalization, .privacy] {
         let button = view.tree.compactMap { $0 as? SidebarRow }.first { $0.label.stringValue == L10n.t(section.l10nKey) }!
         button.performClick(nil)

@@ -508,6 +508,9 @@ final class FeedbackWindowController: NSWindowController, NSWindowDelegate, NSTe
             c = ("typoUndo", t.undoHotkeyEnabled, "key", t.undoKeyCode, t.undoModifiers, "")
         case .wordCompletion:
             c = ("wordSuggestions", s.wordSuggestionsEnabled, "key", s.wordCompletionKeyCode, s.wordCompletionModifiers, "")
+        case .predictionRequest:
+            c = ("predictionRequest", s.wordSuggestionsEnabled && s.hasPredictionRequest, "key",
+                 s.predictionRequestKeyCode, s.predictionRequestModifiers, "")
         case .dictionary:
             c = ("dictionary", s.dictionaryKeyCode >= 0, "key", s.dictionaryKeyCode, s.dictionaryModifiers, "")
         case .phraseCompletion:

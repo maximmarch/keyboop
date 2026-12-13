@@ -772,6 +772,15 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             pause.submenu = sub
             menu.addItem(pause)
         }
+        if settings.wordSuggestionsEnabled || settings.predictionPaused {
+            let paused = settings.predictionPaused
+            let item = NSMenuItem(title: L10n.t(paused ? "completion.resumeMenu" : "completion.pauseMenu"),
+                                  action: #selector(toggleSuggestionPause), keyEquivalent: "")
+            item.image = icon(paused ? "play.circle" : "text.bubble")
+            item.tag = paused ? 0 : 15 * 60
+            item.target = self
+            menu.addItem(item)
+        }
 
         menu.addItem(.separator())
 
@@ -1043,6 +1052,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     func refreshAfterPauseChange() { applyIconStyle() }
 
     @objc private func resumePause() { Pause.stop() }
+    @objc private func toggleSuggestionPause(_ item: NSMenuItem) { AppSettings.shared.setPredictionPause(seconds: Double(item.tag)) }
 
     /// Минуты приходят в `tag` пункта — см. сборку подменю «Не мешать».
     ///

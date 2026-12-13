@@ -44,37 +44,50 @@ final class ExceptionStore {
     var learned = Set<String>()
     func addLearned(_ word: String) { learned.insert(word) }
 }
-struct AppSettings {
+final class AppSettings {
     static let shared = AppSettings()
-    let predictionReplyContextEnabled = false, predictionReplyOCREnabled = false
-    let nextWordEnabled = false, wordCompletionEnabled = true
+    var predictionReplyContextEnabled = false, predictionReplyOCREnabled = false
+    var nextWordEnabled = false, wordCompletionEnabled = true
+    var predictionManualOnly = false, predictionPaused = false
+    var predictionAdaptiveLength = false, predictionAppStyleEnabled = false
+    var predictionInfillEnabled = false, predictionGapPilotEnabled = false
+    var hasPredictionRequest = true
     let predictionSystemSpellingEnabled = false, predictiveLocalModelEnabled = false
-    let predictionReferencePreferences = PredictionReferenceIndex.Preferences(useField: false, glossary: "")
+    var predictionReferencePreferences = PredictionReferenceIndex.Preferences(useField: false, glossary: "")
 }
 struct PersonalDictionary {
     static let shared = PersonalDictionary()
     let revision: UInt64 = 0
-    func snapshot(for bundle: String) -> Self { fatalError() }
-    func completion(for prefix: String) -> String? { fatalError() }
-    func reservesForLearning(_ word: String) -> Bool { fatalError() }
+    func snapshot(for bundle: String) -> Self { self }
+    func completion(for prefix: String) -> String? { prefix == "inv" ? "invoices due" : nil }
+    func reservesForLearning(_ word: String) -> Bool { word.lowercased() == "sensitive" }
 }
-struct WebsiteContextProvider {
+final class WebsiteContextProvider {
     static let shared = WebsiteContextProvider()
-    struct LearningScope: Equatable { let bundleID: String }
-    func learningScope(in bundleID: String) -> LearningScope? { nil }
+    var allowed = true, revision = 0
+    struct LearningScope: Equatable { let bundleID: String; let revision: Int }
+    func learningScope(in bundleID: String) -> LearningScope? {
+        allowed ? LearningScope(bundleID: bundleID, revision: revision) : nil
+    }
     func blocksPrivateReplyContext(in bundleID: String) -> Bool { true }
 }
 enum ReplyMessageReader {
     enum Host { case browser, chatGPT, antigravity, mail, messages
-        init?(bundleID: String?) { return nil }
+        init?(bundleID: String?) {
+            guard bundleID == "reply" else { return nil }
+            self = .messages
+        }
     }
     struct Source {
-        let usedOCR = false, text = ""
-        func matches(_ current: Source?) -> Bool { false }
+        let usedOCR = false, text = "Встреча 25 ноября\nПроект Orion"
+        func matches(_ current: Source?) -> Bool { current?.text == text }
     }
     static func read(host: Host, editor: AXUIElement, pid: pid_t, position: Int, length: Int, caret: CGRect,
                      allowOCR: Bool, allowPrivateBrowser: Bool, previous: Source?,
-                     cancelled: @escaping () -> Bool) -> Source? { fatalError() }
+                     cancelled: @escaping () -> Bool) -> Source? {
+        precondition(!Thread.isMainThread && host == .messages)
+        return Source()
+    }
 }
 struct PredictionRuntime {
     static let shared = PredictionRuntime()
@@ -82,7 +95,38 @@ struct PredictionRuntime {
     struct Status { let messageKey = "" }
     let infillStatus = Status()
     func infillConnection() -> Endpoint? { fatalError() }
-    func connection() -> Endpoint? { fatalError() }
+    func connection() -> Endpoint? {
+        precondition(!Thread.isMainThread)
+        return Endpoint(apiKey: "test", baseURL: URL(string: "http://127.0.0.1:19111")!, modelID: nil)
+    }
+}
+// Intercept all traffic in the model's private session. Emit each stream
+// fragment by hand to exercise commands before and after the first token.
+final class PreviewProtocol: URLProtocol {
+    static var current: PreviewProtocol?
+    static var started = 0
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        precondition(request.url?.absoluteString == "http://127.0.0.1:19111/completion")
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                       headerFields: ["Content-Type": "text/event-stream"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        DispatchQueue.main.async {
+            Self.started += 1
+            Self.current = self
+        }
+    }
+    override func stopLoading() {}
+    func send(_ content: String, last: Bool = false) {
+        let event: [String: Any] = ["stop": last, "stop_type": "eos", "content": content,
+                                    "completion_probabilities": [["logprob": -0.05]]]
+        var line = Data("data: ".utf8)
+        line.append(try! JSONSerialization.data(withJSONObject: event))
+        line.append(Data("\n\n".utf8))
+        client?.urlProtocol(self, didLoad: line)
+        if last { client?.urlProtocolDidFinishLoading(self) }
+    }
 }
 struct PredictionDiagnostic {
     static let shared = PredictionDiagnostic()

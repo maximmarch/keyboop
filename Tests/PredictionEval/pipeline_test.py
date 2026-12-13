@@ -15,6 +15,18 @@ import time
 root = Path(__file__).resolve().parents[2]
 command = sys.argv[1:] or [str(root / "tools/benchmark-prediction")]
 
+with TemporaryDirectory() as directory:
+    report = Path(directory) / "measurements.json"
+    legacy = dict(shown=10, accepted=4, undone=1, saved=8, timed=10, totalMS=500)
+    modern = dict(legacy, requests=2, cycles=1, latencyBins={"40": 9, "140": 1})
+    report.write_text(json.dumps([dict(version="test", id="local#2", ru=modern, en=legacy)]))
+    exported = subprocess.check_output(command + ["--usage", str(report)], cwd=root, text=True)
+    ru, en = csv.DictReader(exported.splitlines(), delimiter="\t")
+    assert ru["build"] == "local#2" and ru["language"] == "ru"
+    assert (ru.get("requests"), ru.get("cycles"), ru.get("net_saved_keys")) == ("2", "1", "5"), ru
+    assert (ru["net_keys_per_100"], ru["undo_%"], ru["p95_key_to_show_ms"]) == ("50.0", "25.0", "140")
+    assert en["net_keys_per_100"] == "80.0" and en["p95_key_to_show_ms"] == "-"
+
 
 def run(*args):
     output = subprocess.check_output(command + list(args), cwd=root, text=True)
@@ -24,6 +36,20 @@ def run(*args):
 
 baseline = run("--dictionary")["dictionary", "all"]
 assert (baseline["cases"], baseline["shown"], baseline["wrong_shows"]) == ("38", "23", "10"), baseline
+gaps = run("--compare-gaps")
+for language in ("ru", "en"):
+    group = "language:" + language
+    direct = gaps["gap-dictionary", group]
+    assert (direct["cases"], direct["negative_cases"]) == ("64", "16"), direct
+    for mode in ("gap-hybrid", "gap-automatic"):
+        candidate = gaps[mode, group]
+        assert int(candidate["correct"]) > int(direct["correct"]), candidate
+        assert int(candidate["potential_saved_keys"]) > int(direct["potential_saved_keys"]), candidate
+        assert candidate["wrong_shows"] == candidate["negative_shows"] == "0", candidate
+        assert 0 <= float(candidate["lookup_p50_ms"]) <= float(candidate["lookup_p95_ms"])
+        assert float(candidate["table_load_ms"]) > 0
+        adjacent = gaps[mode, "adjacent:" + language]
+        assert (adjacent["cases"], adjacent["negative_cases"], adjacent["shown"]) == ("48", "48", "0")
 results = run("--pipeline")
 original = results["pipeline", "all"]
 assert (original["cases"], original["shown"], original["wrong_shows"], original["misses"]) == ("38", "23", "10", "14"), original

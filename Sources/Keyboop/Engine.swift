@@ -371,7 +371,7 @@ final class Engine: EventTapHandler {
             NotificationCenter.default.addObserver(
                 forName: PersonalPredictionStore.didReset, object: nil, queue: .main
             ) { [weak self] _ in
-                self?.wordCompletion.resetInferenceContext()
+                self?.wordCompletion.resetPersonalStyle()
             }
             NotificationCenter.default.addObserver(
                 forName: NSSpellChecker.didChangeAutomaticPeriodSubstitutionNotification,
@@ -1010,7 +1010,7 @@ final class Engine: EventTapHandler {
         return false   // по умолчанию клавишу НЕ глотаем (проглатываем только границу-раскрытие сниппета)
     }
 
-    private func canSuggestWord(_ trigger: WordCompletion.Trigger) -> Bool {
+    private func canSuggestWord(_ trigger: WordCompletion.Trigger, command: Bool = false) -> Bool {
         let enabled: Bool
         switch trigger {
         case .completion(let useContext):
@@ -1018,10 +1018,11 @@ final class Engine: EventTapHandler {
         case .nextWord: enabled = settings.nextWordEnabled
         case .infill: enabled = settings.predictionInfillEnabled && !frontAppIsRemote
         }
-        return enabled && !Pause.active
+        return enabled && !Pause.active && !settings.predictionPaused
+            && (!settings.predictionAdaptiveLength || frontAppPredictionLength != .disabled)
             && !resolvedContext.appHardExcluded && resolvedContext.effectiveExceptionMode.isEmpty
             && !muted && !VoiceGate.isActive && !SnippetPicker.shared.isOpen && !SnippetInsertionCoordinator.shared.isFormActive
-            && !IsSecureEventInputEnabled() && !HotkeyRecording.active
+            && !(command ? AppHealth.secureInputOn : IsSecureEventInputEnabled()) && !HotkeyRecording.active
     }
 
     func scheduleSageTyping(_ text: String, flags: CGEventFlags, at eventTime: TimeInterval) {
@@ -1058,7 +1059,7 @@ final class Engine: EventTapHandler {
     }
 
     func scheduleInfillAfterClick(at eventTime: TimeInterval) {
-        guard eventTime >= lastRealKeyAt, canSuggestWord(.infill) else { return }
+        guard !settings.predictionManualOnly, eventTime >= lastRealKeyAt, canSuggestWord(.infill) else { return }
         wordCompletion.schedule(.infill, useLocalModel: settings.predictiveLocalModelEnabled, useInfill: true) { [weak self] trigger in
             NSEvent.pressedMouseButtons == 0 && self?.canSuggestWord(trigger) == true
         }
@@ -1066,10 +1067,20 @@ final class Engine: EventTapHandler {
 
     private func scheduleWordSuggestion(_ trigger: WordCompletion.Trigger, typed: String) {
         if wordCompletion.continueTyping(typed, isEligible: { [weak self] in self?.canSuggestWord($0) ?? false }) { return }
-        guard canSuggestWord(trigger) else { return }
+        guard !settings.predictionManualOnly, canSuggestWord(trigger) else { return }
         wordCompletion.schedule(trigger, useLocalModel: settings.predictiveLocalModelEnabled,
                                 useInfill: canSuggestWord(.infill), typed: typed) { [weak self] actualTrigger in
             self?.canSuggestWord(actualTrigger) ?? false
+        }
+    }
+
+    func requestWordCompletion() -> Bool {
+        guard let pid = frontAppPID else { return false }
+        // Only cached focus/security on the command. The worker checks live
+        // Secure Input and the actual field before any lookup, preview or write.
+        return wordCompletion.requestSuggestion(pid: pid, bundleID: frontAppBID,
+                                                useLocalModel: settings.predictiveLocalModelEnabled) { [weak self] in
+            self?.canSuggestWord($0, command: true) ?? false
         }
     }
 
@@ -1157,6 +1168,7 @@ final class Engine: EventTapHandler {
 
     private var personalVocabulary = PersonalVocabulary.empty
     private var frontAppBID = ""
+    private var frontAppPredictionLength: PredictionLength = .phrase
     private var frontAppPID: pid_t?
     /// Иммутабельный снимок эффективных правил ввода (FR-4), пересчитанный на main.
     /// Горячий callback читает только его, без походов в UserDefaults/сокет/NSWorkspace.
@@ -1169,6 +1181,7 @@ final class Engine: EventTapHandler {
     func refreshFrontmostAppCache() {
         let bid = Engine.frontmostBundleID()
         frontAppBID = bid
+        frontAppPredictionLength = PredictionLength(bundleID: bid, adaptive: true)
         personalVocabulary = PersonalDictionary.shared.snapshot(for: bid)
         let frontApp = NSWorkspace.shared.frontmostApplication
         frontAppPID = frontApp?.processIdentifier

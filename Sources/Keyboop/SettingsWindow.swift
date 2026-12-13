@@ -1066,6 +1066,8 @@ final class DetailVC: NSViewController {
         super.init(nibName: nil, bundle: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(importedPredictionSettings),
                                                 name: PredictionSync.importedSettings, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(importedPredictionSettings),
+                                                name: .predictionPauseChanged, object: nil)
     }
 
     private weak var scrollBox: NSScrollView?
@@ -1597,6 +1599,12 @@ final class DetailVC: NSViewController {
         case .layout:
             return (L10n.t(settings.autoEnabled ? "basic.auto" : "basic.manual"), hotkeyDisplayString())
         case .suggestions:
+            if settings.predictionPaused { return (L10n.t("completion.paused"), "") }
+            if settings.wordSuggestionsEnabled && settings.predictionManualOnly {
+                let label = HotkeyRecorderPanel.parts(mods: CGEventFlags(rawValue: settings.predictionRequestModifiers),
+                    keyLabel: KeyLabels.symbol(forKeyCode: settings.predictionRequestKeyCode)).joined()
+                return (L10n.t("completion.manual"), label)
+            }
             let key: String
             switch (settings.wordCompletionEnabled, settings.nextWordEnabled) {
             case (true, true): key = "basic.both"
@@ -1820,15 +1828,64 @@ final class DetailVC: NSViewController {
     }
 
     private func suggestionControls() -> NSView {
-        card([
+        let paused = settings.predictionPaused
+        let pause = NSButton(title: L10n.t(paused ? "completion.resume" : "completion.pauseButton"),
+                             target: self, action: #selector(togglePredictionPause))
+        pause.tag = paused ? 0 : 15 * 60
+        let pauseLabel = L10n.t(paused ? "completion.resumeMenu" : "completion.pauseMenu")
+        pause.setAccessibilityLabel(pauseLabel)
+        pause.cell?.setAccessibilityLabel(pauseLabel)
+        let request = optionalShortcut(L10n.t("completion.request"), code: settings.predictionRequestKeyCode,
+                                       modifiers: settings.predictionRequestModifiers,
+                                       record: #selector(recordPredictionRequest), reset: #selector(clearPredictionRequest))
+        return card([
             switchRow(L10n.t("completion.title"), L10n.t("completion.subtitle"),
                       settings.wordCompletionEnabled, #selector(toggleWordCompletion), key: "completion.title"),
             switchRow(L10n.t("completion.nextWord"), L10n.t("completion.nextWordSubtitle"),
                       settings.nextWordEnabled, #selector(toggleNextWord), key: "completion.nextWord"),
             controlRow(L10n.t("completion.shortcut"), wordCompletionShortcut(),
                        help: L10n.t("completion.shortcutHelp"), key: "completion.shortcut"),
-            controlRow(L10n.t("completion.fullShortcut"), phraseCompletionShortcut(), key: "completion.fullShortcut")
+            controlRow(L10n.t("completion.fullShortcut"), phraseCompletionShortcut(), key: "completion.fullShortcut"),
+            controlRow(L10n.t("completion.request"), request, subtitle: L10n.t("completion.request.detail"),
+                       key: "completion.request", wraps: true),
+            switchRow(L10n.t("completion.manual"), L10n.t(settings.hasPredictionRequest
+                        ? "completion.manual.detail" : "completion.manual.setup"), settings.predictionManualOnly,
+                      #selector(togglePredictionManual), enabled: settings.hasPredictionRequest,
+                      key: "completion.manual", wraps: true),
+            controlRow(L10n.t(paused ? "completion.paused" : "completion.pause"),
+                       pause, key: "completion.pause")
         ], fillsWidth: true)
+    }
+
+    @objc private func recordPredictionRequest() {
+        startHotkeyRecording(what: L10n.t("completion.request"), slot: .predictionRequest) { [weak self] code, mods, _ in
+            self?.settings.predictionRequestKeyCode = code
+            self?.settings.predictionRequestModifiers = mods.rawValue
+        }
+    }
+
+    @objc private func clearPredictionRequest() {
+        settings.predictionRequestKeyCode = -1
+        settings.predictionRequestModifiers = 0
+        reshow()
+    }
+
+    @objc private func togglePredictionManual(_ sender: NSSwitch) {
+        settings.predictionManualOnly = sender.state == .on
+        sender.state = settings.predictionManualOnly ? .on : .off
+    }
+
+    @objc private func togglePredictionPause(_ sender: NSButton) {
+        settings.setPredictionPause(seconds: Double(sender.tag))
+    }
+
+    @objc private func toggleAdaptiveLength(_ sender: NSSwitch) {
+        settings.predictionAdaptiveLength = sender.state == .on
+    }
+
+    @objc private func toggleAppStyle(_ sender: NSSwitch) {
+        settings.predictionAppStyleEnabled = sender.state == .on
+        sender.state = settings.predictionAppStyleEnabled ? .on : .off
     }
 
     private func dictionaryControls() -> NSView {
@@ -1876,6 +1933,9 @@ final class DetailVC: NSViewController {
             dictionaryControls(),
             group(6),
             card([
+                switchRow(L10n.t("completion.adaptive"), L10n.t("completion.adaptive.detail"),
+                          settings.predictionAdaptiveLength, #selector(toggleAdaptiveLength),
+                          key: "completion.adaptive", wraps: true),
                 switchRow(L10n.t("completion.fieldWords"), L10n.t("completion.fieldWordsDetail"),
                           settings.predictionFieldWordsEnabled, #selector(togglePredictionFieldWords),
                           key: "completion.fieldWords", wraps: true),
@@ -1885,6 +1945,10 @@ final class DetailVC: NSViewController {
                                     action: #selector(editPredictionGlossary)),
                            key: "completion.glossary"),
                 personalPredictionRow(),
+                switchRow(L10n.t("completion.appStyle"), L10n.t(settings.personalPredictionEnabled
+                            ? "completion.appStyle.detail" : "completion.appStyle.setup"),
+                          settings.predictionAppStyleEnabled, #selector(toggleAppStyle),
+                          enabled: settings.personalPredictionEnabled, key: "completion.appStyle", wraps: true),
                 switchRow(L10n.t("completion.systemSpelling"), L10n.t("completion.systemSpelling.detail"),
                           settings.predictionSystemSpellingEnabled, #selector(togglePredictionSystemSpelling),
                           key: "completion.systemSpelling", wraps: true),
@@ -1894,6 +1958,10 @@ final class DetailVC: NSViewController {
             card([
                 switchRow(L10n.t("completion.infill"), L10n.t("completion.infill.detail"),
                           settings.predictionInfillEnabled, #selector(togglePredictionInfill), key: "completion.infill", wraps: true),
+                switchRow(L10n.t("completion.gapPilot"), L10n.t(settings.predictionInfillEnabled
+                            ? "completion.gapPilot.detail" : "completion.gapPilot.setup"),
+                          settings.predictionGapPilotEnabled, #selector(toggleGapPilot),
+                          enabled: settings.predictionInfillEnabled, key: "completion.gapPilot", wraps: true),
                 cardContent(modelSettingsLink(inset: 0))
             ], fillsWidth: true),
             group(6),
@@ -1933,6 +2001,7 @@ final class DetailVC: NSViewController {
     @objc private func togglePersonalPrediction(_ sender: NSSwitch) {
         settings.personalPredictionEnabled = sender.state == .on
         PredictionSync.shared.syncNow()
+        DispatchQueue.main.async { [weak self] in self?.reshow() }
     }
 
     @objc private func resetPersonalPrediction() {
@@ -2027,6 +2096,11 @@ final class DetailVC: NSViewController {
         guard canSetWordSuggestion(sender) else { return }
         settings.predictionInfillEnabled = sender.state == .on
         PredictionRuntime.shared.setInfillEnabled(settings.predictionInfillEnabled)
+        DispatchQueue.main.async { [weak self] in self?.reshow() }
+    }
+
+    @objc private func toggleGapPilot(_ sender: NSSwitch) {
+        settings.predictionGapPilotEnabled = sender.state == .on
     }
 
     @objc private func togglePredictiveLocalModel(_ sender: NSSwitch) {
@@ -2037,7 +2111,7 @@ final class DetailVC: NSViewController {
 
     private func canSetWordSuggestion(_ sender: NSSwitch) -> Bool {
         guard sender.state == .on else { return true }
-        for slot in [HotkeyGuard.Slot.wordCompletion, .phraseCompletion] {
+        for slot in [HotkeyGuard.Slot.wordCompletion, .phraseCompletion, .predictionRequest] {
             if let key = slot.configuredSuggestionShortcut,
                let busy = HotkeyGuard.ourBusy(mode: key.mode, keyCode: key.keyCode, mods: key.mods, excluding: slot) {
                 sender.state = .off
@@ -3194,6 +3268,10 @@ final class DetailVC: NSViewController {
                 self.hkRestartIfFrozen()
                 let keyCode = Int(e.keyCode)
                 let allowedBareKey = HotkeyGuard.allowsBareKey(keyCode, for: slot) && !e.modifierFlags.contains(.function)
+                if slot == .predictionRequest, mods.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty {
+                    self.hkWarn(L10n.t("completion.request.modifiers"), parts: HotkeyRecorderPanel.parts(mods: mods))
+                    return nil
+                }
                 guard !mods.isEmpty || allowedBareKey else {
                     self.hkWarn(L10n.t("snip.needMods"), parts: HotkeyRecorderPanel.parts(mods: mods))
                     return nil

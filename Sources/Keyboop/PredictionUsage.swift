@@ -24,6 +24,7 @@ enum PredictionUsage {
     }
 
     enum Event {
+        case requested, cycled
         case shown(latencyMS: Double?)
         case accepted(saved: Int)
         case undone(saved: Int)
@@ -36,15 +37,62 @@ enum PredictionUsage {
         var saved = 0
         var timed = 0
         var totalMS = 0.0
+        // Old builds saved six counters only. Never infer a percentile from a mean.
+        private(set) var requests: Int?
+        private(set) var cycles: Int?
+        private var latencyBins: [Int: Int]?
+        static let maxLatencyMS = 5_000
+        // Reserve headroom for arithmetic when opening an existing local file.
+        fileprivate var valid: Bool {
+            let limit = Int.max / 4
+            return [shown, accepted, undone, timed, requests ?? 0, cycles ?? 0].allSatisfy { (0...limit).contains($0) }
+                && (-limit...limit).contains(saved) && timed <= shown && totalMS.isFinite && totalMS >= 0
+                && (latencyBins == nil || p95MS != nil)
+        }
         var acceptancePercent: Double? { shown > 0 ? 100 * Double(accepted) / Double(shown) : nil }
         var meanMS: Double? { timed > 0 ? totalMS / Double(timed) : nil }
+        var undoPercent: Double? { accepted > 0 ? 100 * Double(undone) / Double(accepted) : nil }
+        var netSaved: Int { saved - (requests ?? 0) - (cycles ?? 0) }
+        var netPerHundred: Double? { shown > 0 ? 100 * Double(netSaved) / Double(shown) : nil }
+
+        // Millisecond histogram, with one overflow bin. Only aggregate numbers go to disk.
+        var p95MS: Int? {
+            guard timed > 0, let bins = latencyBins else { return nil }
+            var rank = timed - timed / 20
+            var remaining = timed
+            var result: Int?
+            for ms in bins.keys.sorted() {
+                guard (0...Self.maxLatencyMS + 1).contains(ms),
+                      let count = bins[ms], count > 0, count <= remaining else { return nil }
+                remaining -= count
+                if result == nil {
+                    if count >= rank { result = ms } else { rank -= count }
+                }
+            }
+            return remaining == 0 ? result : nil
+        }
+
+        /// A descriptive pilot comparison, never an automatic model or mode switch.
+        func meetsPilotGoal(comparedTo base: Self) -> Bool? {
+            guard min(shown, base.shown) >= 500, min(timed, base.timed) >= 500,
+                  let net = netPerHundred, let previous = base.netPerHundred, previous > 0,
+                  let rate = undoPercent, let previousRate = base.undoPercent,
+                  let ms = p95MS, let previousMS = base.p95MS, previousMS > 0,
+                  max(ms, previousMS) <= Self.maxLatencyMS else { return nil }
+            return net * 100 >= previous * 115 && rate <= previousRate + 1 && ms * 10 <= previousMS * 11
+        }
 
         mutating func record(_ event: Event) {
             switch event {
+            case .requested: requests = (requests ?? 0) + 1
+            case .cycled: cycles = (cycles ?? 0) + 1
             case let .shown(latency):
                 shown += 1
                 if let latency, latency.isFinite, latency >= 0 {
                     totalMS += latency
+                    let ms = Int(min(latency.rounded(.up), Double(Self.maxLatencyMS + 1)))
+                    if latencyBins == nil { latencyBins = [:] }
+                    latencyBins?[ms, default: 0] += 1
                     timed += 1
                 }
             case let .accepted(keys):
@@ -62,6 +110,12 @@ enum PredictionUsage {
         let version: String
         var ru = Counts()
         var en = Counts()
+
+        // The original linker UUID remains the key of the first measurement.
+        // Additional measurements use the same aggregate-only schema.
+        var binary: String { String(id.prefix { $0 != "#" }) }
+        var number: Int { Int(id.dropFirst(binary.count + 1)) ?? 1 }
+        var hasShows: Bool { ru.shown > 0 || en.shown > 0 }
 
         subscript(_ language: Language) -> Counts {
             get { language == .ru ? ru : en }
@@ -100,6 +154,7 @@ final class PredictionUsageStore {
     let directory: URL
     let build: PredictionUsage.Build
     private let queue = DispatchQueue(label: "ru.keyboop.prediction-usage", qos: .utility)
+    private var acceptanceRun: [PredictionUsage.Language: String] = [:]  // queue only
 
     init(directory: URL, build: PredictionUsage.Build = .current) {
         self.directory = directory
@@ -108,7 +163,12 @@ final class PredictionUsageStore {
 
     static func read(_ url: URL) throws -> [PredictionUsage.Build] {
         do {
-            return try JSONDecoder().decode([PredictionUsage.Build].self, from: Data(contentsOf: url))
+            let rows = try JSONDecoder().decode([PredictionUsage.Build].self, from: Data(contentsOf: url))
+            guard Set(rows.map(\.id)).count == rows.count, rows.allSatisfy({
+                !$0.binary.isEmpty && ($0.id == $0.binary || ($0.number >= 2 && $0.id == "\($0.binary)#\($0.number)"))
+                    && $0.ru.valid && $0.en.valid
+            }) else { throw CocoaError(.fileReadCorruptFile) }
+            return rows
         } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
             return []
         }
@@ -121,10 +181,53 @@ final class PredictionUsageStore {
         }
     }
 
+    func active(in rows: [PredictionUsage.Build]) -> PredictionUsage.Build {
+        rows.first { $0.binary == build.id } ?? build
+    }
+
+    func beginMeasurement(_ completion: @escaping (Bool) -> Void) {
+        queue.async {
+            let started: Bool
+            do {
+                started = try self.update { rows in
+                    let live = self.active(in: rows)
+                    guard live.hasShows, live.number < Int.max else { return false }
+                    let id = "\(self.build.id)#\(live.number + 1)"
+                    guard !rows.contains(where: { $0.id == id }) else { return false }
+                    rows.insert(.init(id: id, version: self.build.version), at: 0)
+                    return true
+                }
+            } catch {
+                started = false
+            }
+            DispatchQueue.main.async {
+                completion(started)
+                if started { NotificationCenter.default.post(name: Self.changed, object: self) }
+            }
+        }
+    }
+
     func record(_ event: PredictionUsage.Event, language: PredictionUsage.Language) {
         queue.async {
             do {
-                try self.write(event, language: language)
+                var acceptedIn: String?
+                _ = try self.update { rows in
+                    // An undo can arrive within two seconds of starting another
+                    // measurement. Amend the original without making it active.
+                    if case .undone = event, let id = self.acceptanceRun[language],
+                       let index = rows.firstIndex(where: { $0.id == id }) {
+                        rows[index][language].record(event)
+                        return true
+                    }
+                    let index = rows.firstIndex { $0.binary == self.build.id }
+                    var live = index.map { rows.remove(at: $0) } ?? self.build
+                    live[language].record(event)
+                    if case .accepted = event { acceptedIn = live.id }
+                    rows.insert(live, at: 0)
+                    return true
+                }
+                if case .accepted = event { self.acceptanceRun[language] = acceptedIn }
+                if case .undone = event { self.acceptanceRun[language] = nil }
             } catch {
                 NSLog("Keyboop: could not update prediction usage (%ld)", (error as NSError).code)
             }
@@ -133,7 +236,7 @@ final class PredictionUsageStore {
     }
 
     // Dev and release may run concurrently. The lock covers the complete read/modify/rename.
-    private func write(_ event: PredictionUsage.Event, language: PredictionUsage.Language) throws {
+    private func update(_ edit: (inout [PredictionUsage.Build]) -> Bool) throws -> Bool {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let lock = open(directory.appendingPathComponent(".prediction-usage.lock").path, O_CREAT | O_RDWR, 0o600)
         guard lock >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
@@ -143,10 +246,8 @@ final class PredictionUsageStore {
         }
         let url = directory.appendingPathComponent(Self.filename)
         var builds = try Self.read(url)
-        let index = builds.firstIndex { $0.id == build.id }
-        var entry = index.map { builds.remove(at: $0) } ?? build
-        entry[language].record(event)
-        builds.insert(entry, at: 0)
+        guard edit(&builds) else { return false }
         try JSONEncoder().encode(builds).write(to: url, options: .atomic)
+        return true
     }
 }

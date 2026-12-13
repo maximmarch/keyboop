@@ -15,6 +15,7 @@ final class WordCompletionRequest {
     private var typed = ""
 
     var isCancelled: Bool { lock.withLock { cancelled } }
+    var hasInference: Bool { lock.withLock { inference != nil } }
     var typedAhead: String { lock.withLock { typed } }
 
     /// Additional physical input during this lookup. Bound stale work during long bursts.

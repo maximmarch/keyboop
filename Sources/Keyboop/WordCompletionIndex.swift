@@ -102,6 +102,36 @@ struct WordCompletionIndex {
         return candidate.map { uppercase ? $0.uppercased() : String($0) }
     }
 
+    /// On explicit request, close competitors may be useful even when none
+    /// has the lead required for an unsolicited completion. Keep only the
+    /// three strongest matches, in index order for identical weights.
+    func rankedSuffixes(for prefix: String) -> [String] {
+        let normalized = prefix.precomposedStringWithCanonicalMapping
+        let key = Self.key(normalized)
+        let length = key.count
+        let uppercase = normalized == normalized.uppercased()
+        guard length >= 3, Self.isWord(key),
+              uppercase || normalized == key || normalized.dropFirst() == key.dropFirst() else { return [] }
+        let start = Self.lowerBound(of: key, in: words)
+        guard start < words.count, words[start] != key else { return [] }
+        let weights = languageWeights[Language(word: key)] ?? defaultWeights
+        var best: [(word: String, score: Int, secondary: Int)] = []
+        for word in words[start...] {
+            guard word.hasPrefix(key) else { break }
+            guard word.count >= length + 3 else { continue }
+            let score = weights.counts[word] ?? 0
+            let secondary = weights.corroborating[word] ?? 0
+            let rank = best.firstIndex { score > $0.score || (score == $0.score && secondary > $0.secondary) } ?? best.endIndex
+            guard rank < 3 else { continue }
+            best.insert((word, score, secondary), at: rank)
+            if best.count > 3 { best.removeLast() }
+        }
+        return best.map {
+            let suffix = $0.word.dropFirst(length)
+            return uppercase ? suffix.uppercased() : String(suffix)
+        }
+    }
+
     static func prefix(before: String, after: String, startsAtFieldStart: Bool) -> String? {
         // Keep dots, slashes, digits and sigils in the token so paths, addresses and code fail isWord.
         let separator = before.lastIndex(where: \.isWhitespace)

@@ -1,5 +1,30 @@
 
 extension WordCompletion {
+    var lookupActive: Bool { request != nil }
+    var resultSettled: Bool { request == nil || (hasSuggestion && pendingCycles == 0 && queuedCommands == 0) }
+    var currentSuffix: String? { suggestion?.displayedSuffix }
+    var liveRequest: WordCompletionRequest? { request }
+    func flushWorker() { worker.sync {} }
+    func seedLexicon() {
+        worker.sync {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [PreviewProtocol.self]
+            localModel = PredictiveLocalModel(configuration: configuration)
+            let counts = ["presentation": 100, "president": 99, "pressure": 75, "schedule": 15]
+            index = WordCompletionIndex(words: Set(counts.keys), frequencies: counts)
+            nextWordIndex = NextWordIndex(one: ["the": "project", "hello": "kind", "good": "morning"],
+                                          two: ["for the": "meeting", "say hello": "kind", "hello kind": "world"])
+            infillWords = ["good everyone": "morning"]
+        }
+    }
+    func teach(_ word: String, in app: String = "fixture") {
+        let session = PersonalPredictionStore.shared.session!
+        for _ in 0..<3 {
+            savePersonalObservation(PersonalPredictionObservation(word: word, context: ["notify"])!,
+                                    session: session, scope: WebsiteContextProvider.shared.learningScope(in: app)!)
+        }
+        worker.sync {}
+    }
     private final class FixtureKeyboard {}
     private static func TISCopyCurrentKeyboardInputSource() -> Unmanaged<FixtureKeyboard>? { .passRetained(FixtureKeyboard()) }
     private static func TISGetInputSourceProperty(_ source: FixtureKeyboard, _ key: CFString) -> UnsafeMutableRawPointer? {

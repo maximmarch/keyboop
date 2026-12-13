@@ -4,6 +4,16 @@ struct NextWordIndex: Decodable {
     let one: [String: String]
     let two: [String: String]
 
+    /// Independent predictions for a pair of words and for the last word alone.
+    /// Reuse all normal token, language and repetition checks in both cases.
+    func alternatives(before: String, startsAtFieldStart: Bool) -> [String] {
+        guard let first = predict(before: before, startsAtFieldStart: startsAtFieldStart) else { return [] }
+        let single = Self(one: one, two: [:])
+        guard let second = single.predict(before: before, startsAtFieldStart: startsAtFieldStart),
+              second != first else { return [first] }
+        return [first, second]
+    }
+
     func predict(before: String, startsAtFieldStart: Bool, expectedLastWord: String? = nil) -> String? {
         guard before.last == " " else { return nil }
         let context = before.dropLast()

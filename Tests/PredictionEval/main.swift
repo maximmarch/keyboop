@@ -11,6 +11,16 @@ func milliseconds(_ n: Double?) -> String {
 do {
     enum Mode: String { case pipeline = "--pipeline", compare = "--compare-completion", confidence = "--tune-confidence" }
     var args = Array(CommandLine.arguments.dropFirst())
+    let resources = URL(fileURLWithPath: "Sources/Keyboop/Resources")
+    if args.first == "--compare-gaps" {
+        guard args.count == 1 || (args.count == 2 && !args[1].hasPrefix("--")) else {
+            throw NSError(domain: "KeyboopEvaluation", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Expected --compare-gaps [traces.json]"])
+        }
+        let file = args.count == 2 ? args[1] : "Tests/PredictionEval/gap_holdout.json"
+        try GapEvaluation.report(traces: URL(fileURLWithPath: file), resources: resources)
+        exit(0)
+    }
     if args.first == "--usage" {
         guard args.count <= 2 else {
             throw NSError(domain: "KeyboopEvaluation", code: 1,
@@ -20,13 +30,18 @@ do {
             : PredictionUsageStore.shared.directory.appendingPathComponent(PredictionUsageStore.filename)
         if args.count == 2, !FileManager.default.fileExists(atPath: url.path) { throw CocoaError(.fileNoSuchFile) }
         let builds = try PredictionUsageStore.read(url)
-        print("version\tbuild\tlanguage\tshown\taccepted\taccepted_%\tundone\tsaved_keys\ttimed_shows\tmean_key_to_show_ms")
+        print("version\tbuild\tlanguage\tshown\taccepted\taccepted_%\tundone\tsaved_keys\ttimed_shows\tmean_key_to_show_ms"
+              + "\trequests\tcycles\tnet_saved_keys\tnet_keys_per_100\tundo_%\tp95_key_to_show_ms")
         for build in builds {
             for language in PredictionUsage.Language.allCases {
                 let c = build[language]
-                print([build.version, build.id, language.rawValue, String(c.shown), String(c.accepted),
-                       number(c.acceptancePercent), String(c.undone), String(c.saved), String(c.timed),
-                       milliseconds(c.meanMS)].joined(separator: "\t"))
+                let p95 = c.p95MS.map { $0 > PredictionUsage.Counts.maxLatencyMS
+                    ? ">\(PredictionUsage.Counts.maxLatencyMS)" : String($0) } ?? "-"
+                let fields = [build.version, build.id, language.rawValue, String(c.shown), String(c.accepted),
+                              number(c.acceptancePercent), String(c.undone), String(c.saved), String(c.timed),
+                              milliseconds(c.meanMS), String(c.requests ?? 0), String(c.cycles ?? 0),
+                              String(c.netSaved), number(c.netPerHundred), number(c.undoPercent), p95]
+                print(fields.joined(separator: "\t"))
             }
         }
         exit(0)
@@ -83,7 +98,6 @@ do {
     let sourceHeader = "\tnegative_cases\tnegative_shows\tmisses\tdictionary_shows\tmodel_shows\thistory_shows\tmodel_p95_ms"
     let includeSourceMetrics = mode != nil
     print(includeSourceMetrics ? header + sourceHeader : header)
-    let resources = URL(fileURLWithPath: "Sources/Keyboop/Resources")
     let edges = URL(fileURLWithPath: "Tests/PredictionEval/pipeline_traces.json")
     let apiKey = ProcessInfo.processInfo.environment["KEYBOOP_EVAL_API_KEY"]
     func report(_ summaries: [PredictionComparison.Summary]) {

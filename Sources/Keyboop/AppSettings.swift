@@ -47,6 +47,7 @@ extension Notification.Name {
     static let keyboopSlapSettingsChanged = Notification.Name("keyboopSlapSettingsChanged")
     /// Живой статус встроенного датчика изменился. Это не настройка и на диск не пишется.
     static let keyboopSlapAvailabilityChanged = Notification.Name("keyboopSlapAvailabilityChanged")
+    static let predictionPauseChanged = Notification.Name("KeyboopPredictionPauseChanged")
 }
 
 /// Настройки в UserDefaults.
@@ -92,6 +93,7 @@ final class AppSettings {
             "predictionInfillEnabled": false,
             "predictiveLocalModelEnabled": false,
             "wordCompletionKeyCode": 48,
+            "predictionRequestKeyCode": -1,
             "phraseCompletionKeyCode": -1,
             "dictionaryKeyCode": -1,
             "wordCompletionModifiers": Int(CGEventFlags.maskAlternate.rawValue),
@@ -144,6 +146,7 @@ final class AppSettings {
         if !ReleaseFeatures.slap {
             d.set(false, forKey: "slapEnabled")
         }
+        if predictionPaused { schedulePredictionResume() }
     }
 
     var autoEnabled: Bool { get { d.bool(forKey: Key.auto) } set { d.set(newValue, forKey: Key.auto) } }
@@ -184,12 +187,67 @@ final class AppSettings {
         get { d.bool(forKey: "predictionInfillEnabled") }
         set { d.set(newValue, forKey: "predictionInfillEnabled") }
     }
+    var predictionGapPilotEnabled: Bool {
+        get { predictionInfillEnabled && d.bool(forKey: "predictionGapPilotEnabled") }
+        set { d.set(newValue && predictionInfillEnabled, forKey: "predictionGapPilotEnabled") }
+    }
     var wordSuggestionsEnabled: Bool {
         wordCompletionEnabled || nextWordEnabled || predictionInfillEnabled
     }
     var personalPredictionEnabled: Bool {
         get { d.bool(forKey: "personalPredictionEnabled") }
-        set { d.set(newValue, forKey: "personalPredictionEnabled") }
+        set {
+            if !newValue { predictionAppStyleEnabled = false }
+            d.set(newValue, forKey: "personalPredictionEnabled")
+        }
+    }
+    var predictionAppStyleEnabled: Bool {
+        get { personalPredictionEnabled && d.bool(forKey: "predictionAppStyleEnabled") }
+        set { d.set(newValue && personalPredictionEnabled, forKey: "predictionAppStyleEnabled") }
+    }
+    var predictionAdaptiveLength: Bool {
+        get { d.bool(forKey: "predictionAdaptiveLength") }
+        set { d.set(newValue, forKey: "predictionAdaptiveLength") }
+    }
+    var predictionRequestKeyCode: Int {
+        get { d.integer(forKey: "predictionRequestKeyCode") }
+        set {
+            if newValue < 0 { predictionManualOnly = false }
+            d.set(newValue, forKey: "predictionRequestKeyCode")
+        }
+    }
+    var predictionRequestModifiers: UInt64 {
+        get { UInt64(truncatingIfNeeded: d.integer(forKey: "predictionRequestModifiers")) }
+        set { d.set(Int(truncatingIfNeeded: newValue), forKey: "predictionRequestModifiers") }
+    }
+    var hasPredictionRequest: Bool {
+        predictionRequestKeyCode >= 0 && !CGEventFlags(rawValue: predictionRequestModifiers)
+            .intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty
+    }
+    var predictionManualOnly: Bool {
+        get { d.bool(forKey: "predictionManualOnly") && hasPredictionRequest }
+        set { d.set(newValue && hasPredictionRequest, forKey: "predictionManualOnly") }
+    }
+
+    // The event tap checks the deadline directly. The timer only refreshes open controls.
+    private var predictionPauseEnd = UserDefaults.standard.double(forKey: "predictionPauseEnd")
+    var predictionPaused: Bool { predictionPauseEnd > Date().timeIntervalSince1970 }
+
+    func setPredictionPause(seconds: TimeInterval) {
+        predictionPauseEnd = seconds > 0 ? Date().timeIntervalSince1970 + seconds : 0
+        d.set(predictionPauseEnd, forKey: "predictionPauseEnd")
+        if predictionPaused { schedulePredictionResume() }
+        NotificationCenter.default.post(name: .predictionPauseChanged, object: self)
+    }
+
+    private func schedulePredictionResume() {
+        let end = predictionPauseEnd
+        let remaining = min(900, max(0, end - Date().timeIntervalSince1970))
+        DispatchQueue.main.asyncAfter(wallDeadline: .now() + remaining) { [weak self] in
+            guard let self, self.predictionPauseEnd == end else { return }
+            if self.predictionPaused { self.schedulePredictionResume() }
+            else { self.setPredictionPause(seconds: 0) }
+        }
     }
     var predictionFieldWordsEnabled: Bool {
         get { d.bool(forKey: "predictionFieldWordsEnabled") }
@@ -211,9 +269,19 @@ final class AppSettings {
         .init(useField: predictionFieldWordsEnabled, glossary: predictionGlossary,
               replyContext: predictionReplyContextEnabled, replyOCR: predictionReplyOCREnabled)
     }
-    var wordSuggestionPreferences: (Bool, Bool, Bool, Int, UInt64, PredictionReferenceIndex.Preferences) {
-        (wordCompletionEnabled, nextWordEnabled, predictiveLocalModelEnabled,
-         wordCompletionKeyCode, wordCompletionModifiers, predictionReferencePreferences)
+    struct SuggestionPreferences: Equatable {
+        let completion, next, model, manual, paused, adaptive, style, gapPilot: Bool
+        let acceptanceCode, requestCode: Int
+        let acceptanceMods, requestMods: UInt64
+        let references: PredictionReferenceIndex.Preferences
+    }
+    var wordSuggestionPreferences: SuggestionPreferences {
+        .init(completion: wordCompletionEnabled, next: nextWordEnabled, model: predictiveLocalModelEnabled,
+              manual: predictionManualOnly, paused: predictionPaused, adaptive: predictionAdaptiveLength,
+              style: predictionAppStyleEnabled, gapPilot: predictionGapPilotEnabled,
+              acceptanceCode: wordCompletionKeyCode, requestCode: predictionRequestKeyCode,
+              acceptanceMods: wordCompletionModifiers, requestMods: predictionRequestModifiers,
+              references: predictionReferencePreferences)
     }
     var wordCompletionKeyCode: Int {
         get { d.integer(forKey: "wordCompletionKeyCode") }

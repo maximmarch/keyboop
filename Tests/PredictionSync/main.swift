@@ -352,3 +352,47 @@ wait { switched.status == "sync.done" }
 precondition(!switched.sharesPersonal && !fm.fileExists(atPath: newPublication.path))
 switched.setEnabled(false)
 print("PASS withdrawal remains effective when relaunching the other app variant")
+
+// Simulate a provider replacing a checked directory at the last approval callback.
+let swapRoot = root.appendingPathComponent("swap")
+try fm.createDirectory(at: swapRoot, withIntermediateDirectories: false)
+let original = try PredictionSyncFolder(root: swapRoot, writer: UUID())
+let publication = original.own(".test")
+let previous = root.appendingPathComponent("old-directory")
+var swapped = false
+do {
+    try original.write(Data("protected".utf8), to: publication) {
+        if !swapped {
+            try! fm.moveItem(at: original.directory, to: previous)
+            try! fm.createDirectory(at: original.directory, withIntermediateDirectories: false)
+            swapped = true
+        }
+        return true
+    }
+} catch { /* Expected. The same path no longer identifies the selected directory. */ }
+guard swapped, !fm.fileExists(atPath: publication.path) else {
+    fputs("FAIL A replacement folder received data without consent\n", stderr)
+    exit(1)
+}
+let outside = root.appendingPathComponent("local-only")
+try Data("private".utf8).write(to: outside)
+try fm.linkItem(at: outside, to: publication)
+let replacement = try PredictionSyncFolder(root: swapRoot, writer: UUID())
+precondition((try? replacement.read(publication, limit: 100)) == nil)
+print("PASS last-moment folder substitution and hard-linked input rejected")
+
+// Bound legacy peer enumeration too. A folder may contain many valid small
+// files, each harmless in isolation but unbounded when merged together.
+let crowded = Mac(root)
+defer { crowded.sync.setEnabled(false); crowded.prefs.removePersistentDomain(forName: crowded.domain) }
+let crowdedRoot = root.appendingPathComponent("crowded")
+try fm.createDirectory(at: crowdedRoot, withIntermediateDirectories: false)
+let crowdedFolder = try PredictionSyncFolder(root: crowdedRoot, writer: crowded.id)
+let small = try JSONEncoder().encode(PredictionSyncLedger())
+for _ in 0..<33 {
+    try small.write(to: crowdedFolder.directory.appendingPathComponent(UUID().uuidString + ".preferences.json"))
+}
+try crowded.sync.choose(crowdedRoot)
+wait { crowded.sync.status != "sync.working" }
+guard crowded.sync.status == "sync.retry" else { fputs("FAIL Unbounded legacy peer files\n", stderr); exit(1) }
+print("PASS bounded legacy peer files")
