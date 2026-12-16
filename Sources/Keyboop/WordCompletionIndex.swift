@@ -102,10 +102,21 @@ struct WordCompletionIndex {
         return candidate.map { uppercase ? $0.uppercased() : String($0) }
     }
 
-    /// On explicit request, close competitors may be useful even when none
-    /// has the lead required for an unsolicited completion. Keep only the
-    /// three strongest matches, in index order for identical weights.
-    func rankedSuffixes(for prefix: String) -> [String] {
+    struct Candidate: Equatable {
+        let word: String
+        let suffix: String
+        let primaryWeight: Int
+        let auxiliaryWeight: Int
+        let hasPrimaryWeight: Bool
+        let hasAuxiliaryWeight: Bool
+        let isRankedScale: Bool
+    }
+
+    /// Multi-candidate completion lookup returning up to `limit` suffix-only forms
+    /// with primary and auxiliary (corroborating) weights, preserving casing,
+    /// exact-match, minimum-length, and suffix-only rules.
+    func candidates(for prefix: String, limit: Int = 5) -> [Candidate] {
+        guard limit > 0 else { return [] }
         let normalized = prefix.precomposedStringWithCanonicalMapping
         let key = Self.key(normalized)
         let length = key.count
@@ -115,21 +126,43 @@ struct WordCompletionIndex {
         let start = Self.lowerBound(of: key, in: words)
         guard start < words.count, words[start] != key else { return [] }
         let weights = languageWeights[Language(word: key)] ?? defaultWeights
-        var best: [(word: String, score: Int, secondary: Int)] = []
+        var best: [Candidate] = []
+        best.reserveCapacity(limit + 1)
         for word in words[start...] {
             guard word.hasPrefix(key) else { break }
             guard word.count >= length + 3 else { continue }
-            let score = weights.counts[word] ?? 0
-            let secondary = weights.corroborating[word] ?? 0
-            let rank = best.firstIndex { score > $0.score || (score == $0.score && secondary > $0.secondary) } ?? best.endIndex
-            guard rank < 3 else { continue }
-            best.insert((word, score, secondary), at: rank)
-            if best.count > 3 { best.removeLast() }
+            let primary = weights.counts[word]
+            let auxiliary = weights.corroborating[word]
+            let score = primary ?? 0
+            let secondary = auxiliary ?? 0
+            let rank = best.firstIndex {
+                score > $0.primaryWeight || (score == $0.primaryWeight && secondary > $0.auxiliaryWeight)
+            } ?? best.endIndex
+            guard rank < limit else { continue }
+            let rawSuffix = word.dropFirst(length)
+            let suffix = uppercase ? rawSuffix.uppercased() : String(rawSuffix)
+            best.insert(
+                Candidate(
+                    word: word,
+                    suffix: suffix,
+                    primaryWeight: score,
+                    auxiliaryWeight: secondary,
+                    hasPrimaryWeight: primary != nil,
+                    hasAuxiliaryWeight: auxiliary != nil,
+                    isRankedScale: weights.ranked
+                ),
+                at: rank
+            )
+            if best.count > limit { best.removeLast() }
         }
-        return best.map {
-            let suffix = $0.word.dropFirst(length)
-            return uppercase ? suffix.uppercased() : String(suffix)
-        }
+        return best
+    }
+
+    /// On explicit request, close competitors may be useful even when none
+    /// has the lead required for an unsolicited completion. Keep only the
+    /// three strongest matches, in index order for identical weights.
+    func rankedSuffixes(for prefix: String) -> [String] {
+        candidates(for: prefix, limit: 3).map(\.suffix)
     }
 
     static func prefix(before: String, after: String, startsAtFieldStart: Bool) -> String? {
