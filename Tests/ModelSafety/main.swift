@@ -134,9 +134,18 @@ try legacyFixture.write(to: legacyWhisper)
 checkInstalled("small", at: legacyWhisper)
 
 let custom = directory.appendingPathComponent("custom.gguf")
-let ggufHeader = Data("GGUF".utf8) + words([3, 1, 0, 1, 0])
-for invalid in [Data([1]), Data(repeating: 0, count: 80), ggufHeader,
-                Data("GGUF".utf8) + words([3, 0, 0, 0, 0]) + Data(repeating: 0, count: 48)] {
+let ggufMagic = Data("GGUF".utf8)
+let ggufHeader = ggufMagic + words([3, 1, 0, 1, 0])
+let ggufV1 = ggufMagic + words([1, 1, 0, 0, 0]) + Data(repeating: 0, count: 64)
+let ggufV4 = ggufMagic + words([4, 1, 0, 0, 0]) + Data(repeating: 0, count: 64)
+let ggufV2Truncated = ggufMagic + words([2, 1, 0, 1, 0])
+let ggufZeroTensors = ggufMagic + words([3, 0, 0, 0, 0]) + Data(repeating: 0, count: 48)
+let safetensorsPayload = Data("{\"format\":\"safetensors\"}".utf8) + Data(repeating: 0, count: 64)
+let invalidCustomGGUFs: [Data] = [
+    Data([1]), Data(repeating: 0, count: 80), ggufHeader,
+    ggufV1, ggufV4, ggufV2Truncated, ggufZeroTensors, safetensorsPayload
+]
+for invalid in invalidCustomGGUFs {
     try invalid.write(to: custom)
     checkInstalled("custom", at: nil)
 }
