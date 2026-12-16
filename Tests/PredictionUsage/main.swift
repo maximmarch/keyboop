@@ -495,7 +495,22 @@ let corruptSnap = waitSnapshot(invStore)
 precondition(corruptSnap.builds[0].ru.shown == 2, "v1 updates continue cleanly even when telemetry file is corrupted")
 precondition(corruptSnap.breakdown(for: "inv-b") == .corrupted)
 
-// 10. Non-blocking keystroke-path overhead benchmark (zero synchronous I/O on caller thread)
+// 10. discardActive() drops an opportunity cleanly (e.g. Keyboop's own preview box) without emitting v1 or telemetry events
+let discardDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+defer { try? FileManager.default.removeItem(at: discardDir) }
+let discardStore = PredictionUsageStore(directory: discardDir, build: Usage.Build(id: "discard-build", version: "0.6.2"))
+let discardTracker = Telemetry.SessionTracker(store: discardStore)
+let dOpp = discardTracker.beginOpportunity(task: .completion, trigger: .manual, language: .ru,
+                                           profile: .baseline062, model: .none, keyUptime: 1.0)
+discardTracker.recordManualRequest(correlationID: dOpp, language: .ru, v1Language: .ru)
+discardTracker.discardActive()
+discardTracker.recordDismissEsc(correlationID: dOpp)
+discardTracker.recordUnshownOutcome(.typingCancelled, correlationID: dOpp, isLate: true)
+let discardSnap = waitSnapshot(discardStore)
+precondition(discardSnap.builds.isEmpty && discardSnap.breakdown(for: "discard-build") == .unavailable,
+             "discardActive() must prevent any v1 or telemetry writes")
+
+// 11. Non-blocking keystroke-path overhead benchmark (zero synchronous I/O on caller thread)
 let benchDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 defer { try? FileManager.default.removeItem(at: benchDir) }
 let benchStore = PredictionUsageStore(directory: benchDir, build: Usage.Build(id: "bench-build", version: "0.6.2"))

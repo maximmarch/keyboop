@@ -649,6 +649,11 @@ final class WordCompletion {
                       let attribution = displayed.telemetryAttribution {
                 let telLang = displayed.telemetryLanguage ?? PredictionTelemetry.Language.classify(
                     prefix: displayed.prefix, suffix: visibleText, before: displayed.field.before)
+                if manualLookup != nil {
+                    telemetry.recordManualRequest(correlationID: oppID, language: telLang,
+                                                  v1Language: displayed.usageLanguage ?? originLanguage)
+                    manualLookup = nil
+                }
                 // Stream updates, partial typing and layout reflows keep the same impression.
                 _ = telemetry.recordShow(correlationID: oppID, language: telLang,
                                          task: Self.telemetryTask(for: displayed.trigger),
@@ -657,12 +662,11 @@ final class WordCompletion {
                                          shownUptime: ProcessInfo.processInfo.systemUptime,
                                          v1Language: displayed.usageLanguage)
             }
-        }
-        if manualLookup != nil {
-            if let language = displayed.usageLanguage ?? originLanguage {
-                PredictionUsageStore.shared.record(.requested, language: language)
-            }
+        } else {
+            // Keyboop's own Settings preview field must never charge v1 or emit telemetry.
             manualLookup = nil
+            telemetry.discardActive()
+            activeOpportunityID = nil
         }
         suggestion = displayed
         typingTrigger = nil
@@ -869,15 +873,24 @@ final class WordCompletion {
         typingTrigger = trigger.isInfill || command != nil ? nil : trigger
         let telemetryTrigger: PredictionTelemetry.Trigger = command != nil ? .manual : .auto
         activeOpportunityTrigger = telemetryTrigger
-        let oppID = telemetry.beginOpportunity(
-            task: Self.telemetryTask(for: trigger),
-            trigger: telemetryTrigger,
-            language: .other,
-            profile: .current,
-            model: .none,
-            keyUptime: lastUsageKeyTime
-        )
-        activeOpportunityID = oppID
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let initialPID = command?.binding.pid ?? anchor?.pid ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let oppID: UInt64?
+        if initialPID != selfPID {
+            oppID = telemetry.beginOpportunity(
+                task: Self.telemetryTask(for: trigger),
+                trigger: telemetryTrigger,
+                language: .other,
+                profile: .current,
+                model: .none,
+                keyUptime: lastUsageKeyTime
+            )
+            activeOpportunityID = oppID
+        } else {
+            oppID = nil
+            telemetry.discardActive()
+            activeOpportunityID = nil
+        }
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.request === request else { return }
             self.debounce = nil
@@ -889,11 +902,16 @@ final class WordCompletion {
                   let app = NSWorkspace.shared.frontmostApplication,
                   anchor.map({ $0.pid == app.processIdentifier && anchorSource == source }) ?? true else {
                 PredictionDiagnostic.shared.record("prediction.ineligible")
+                self.telemetry.discardActive()
                 self.invalidate(reason: .superseded)
                 self.activeOpportunityID = nil
                 return
             }
             let pid = app.processIdentifier
+            if pid == selfPID {
+                self.telemetry.discardActive()
+                self.activeOpportunityID = nil
+            }
             let length = PredictionLength(bundleID: app.bundleIdentifier ?? "", adaptive: settings.predictionAdaptiveLength)
             let references = settings.predictionReferencePreferences
             let host = ReplyMessageReader.Host(bundleID: app.bundleIdentifier)
@@ -902,6 +920,7 @@ final class WordCompletion {
             let offerAlternatives = command != nil || settings.hasPredictionRequest
             let binding = offerAlternatives || separate ? scope.map { Binding(pid: pid, scope: $0) } : nil
             guard length != .disabled, command == nil || command?.binding == binding && command?.binding.isCurrent == true else {
+                self.telemetry.discardActive()
                 self.invalidate(reason: .superseded)
                 self.activeOpportunityID = nil
                 return
@@ -928,10 +947,12 @@ final class WordCompletion {
                                                  delayMS: 15, anchor: origin, anchorSource: source, isEligible: isEligible)
                             } else {
                                 PredictionDiagnostic.shared.record(reason)
-                                self.recordUnshownFailure(reason: reason, origin: origin, typed: typed,
-                                                          request: request, oppID: oppID)
+                                if let oppID, pid != selfPID {
+                                    self.recordUnshownFailure(reason: reason, origin: origin, typed: typed,
+                                                              request: request, oppID: oppID)
+                                }
                                 self.invalidate(reason: .superseded)
-                                if self.activeOpportunityID == oppID { self.activeOpportunityID = nil }
+                                if let oppID, self.activeOpportunityID == oppID { self.activeOpportunityID = nil }
                             }
                             return
                         }

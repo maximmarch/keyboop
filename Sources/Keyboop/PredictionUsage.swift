@@ -951,6 +951,11 @@ enum PredictionTelemetry {
             for event in events { store.recordTelemetry(event) }
         }
 
+        /// Discards an in-memory opportunity without recording any outcome (e.g. Keyboop's own preview box or ineligible input).
+        func discardActive() {
+            lock.withLock { active = nil }
+        }
+
         private func nextKeyTimingEventLocked(_ opp: inout Opportunity, keyUptime: TimeInterval,
                                               key: SliceKey) -> StoreEvent? {
             guard !opp.recordedNextKey, let origin = opp.keyUptime else { return nil }
