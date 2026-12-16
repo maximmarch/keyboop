@@ -1,0 +1,202 @@
+"""RU messaging (переписка) corpus: 300 positions (150 dev, 75 calibration, 75 holdout)."""
+
+from __future__ import annotations
+from typing import Any
+from .common import build_bucket
+
+# Each passage has exactly 2 completion, 2 next_word, and 1 abstain step.
+DEV_PASSAGES: list[dict[str, Any]] = [
+    {"text": "Катя, я уже {{c:подъез|жаю||verb_conjugation,number_sg}} к северному {{n:выходу|входу;метро|case_dat,gender_m}}, там рядом есть {{a:low_utility||open_slot}}уютная кофейня, где можно {{c:передох|нуть||verb_aspect}} после {{n:дороги|поездки;работы|case_gen,preposition}}.",
+     "prior_turns": [{"turn_index": 0, "text": "Ты уже далеко от станции?"}], "turn_index": 1},
+    {"text": "Слушай, мы с Андреем {{c:договор|ились||verb_aspect,number_pl}} поехать на {{n:дачу|озеро;природу|case_acc,preposition}} в субботу утром, только {{a:low_utility|пер|ambiguous_prefix}}ед выездом надо {{c:заправ|ить||verb_aspect}} полный {{n:бак|багажник|case_acc,gender_m}}.",
+     "prior_turns": [{"turn_index": 0, "text": "Какие планы на выходные?"}], "turn_index": 1},
+    {"text": "Мама передавала {{c:больш|ой||gender_m,case_acc}} привет и спрашивала, {{n:успеешь|сможешь|verb_conjugation}} ли ты {{a:low_utility||open_slot}}забежать к нам в четверг, чтобы {{c:попроб|овать||verb_aspect}} её яблочный {{n:пирог|штрудель;торт|case_acc,gender_m}}."},
+    {"text": "Привет! Забыл вчера {{c:упомя|нуть||verb_aspect}}, что билеты на {{n:поезд|самолет;автобус|case_acc,preposition}} уже лежат в общей папке, глянь {{a:forbid|https://tickets.example.org/order/4812|url}} и {{c:подтвер|ди||verb_conjugation}} правильность {{n:паспорта|фамилии;данных|case_gen,gender_m}}."},
+    {"text": "Олег, прости за {{c:поздн|ее||gender_n,case_acc}} сообщение, но наш {{n:рейс|самолёт;вылет|case_nom,gender_m}} перенесли на час вперёд, так что {{a:low_utility|под|ambiguous_prefix}}ожди меня около {{c:терми|нала||case_gen,gender_m}} прилёта после {{n:полуночи|обеда;ужина|case_gen,preposition}}."},
+    {"text": "Ребята, кто ещё {{c:собир|ается||verb_conjugation,number_sg}} прийти на {{n:настолки|ужин;встречу|case_acc,preposition}} в пятницу вечером? Надо {{a:low_utility||open_slot}}понять, сколько порций {{c:заказ|ывать||verb_aspect}} из новой {{n:пиццерии|доставки;пекарни|case_gen,gender_f}}."},
+    {"text": "Настя, спасибо за {{c:классн|ые||number_pl,case_acc}} фотографии с {{n:прогулки|поездки;выставки|case_gen,preposition}}! Особенно понравился кадр, где {{a:low_utility||open_slot}}рыжий пёс пытается {{c:пойма|ть||verb_aspect}} мыльный {{n:пузырь|мячик|case_acc,gender_m}}."},
+    {"text": "Дима, если будешь {{c:проход|ить||verb_aspect}} мимо аптеки на {{n:углу|проспекте;площади|case_prep,preposition}}, возьми мне {{a:low_utility||open_slot}}обычный пластырь и {{c:витами|ны||number_pl,case_acc}}, деньги сразу {{n:переведу|верну;скину|verb_conjugation}}."},
+    {"text": "Света, я наконец {{c:разоб|рался||verb_aspect,gender_m}} с настройкой домашнего {{n:роутера|интернета;принтера|case_gen,gender_m}}, теперь сигнал ловит даже на {{a:forbid|балконе|finished_word}}, можешь спокойно {{c:подклю|чаться||verb_aspect}} со своего {{n:ноутбука|телефона;планшета|case_gen,gender_m}}."},
+    {"text": "Антон, не {{c:пережи|вай||verb_conjugation}} насчёт завтрашнего {{n:переезда|ремонта;экзамена|case_gen,gender_m}}, мы с Мишей {{a:low_utility|рас|ambiguous_prefix}}ставим коробки за пару часов и {{c:отвез|ём||yo,verb_conjugation,number_pl}} тяжёлую мебель на {{n:фургоне|машине;газели|case_prep,preposition}}."},
+    {"text": "Ира, у тебя случайно не {{c:остал|ось||verb_aspect,gender_n}} контакта того {{n:мастера|сантехника;электрика|case_gen,gender_m}}, который в прошлом месяце {{a:low_utility||open_slot}}чинил вам стиральную машину? У нас {{c:перест|ала||verb_aspect,gender_f}} греться {{n:вода|батарея|case_nom,gender_f}}."},
+    {"text": "Серёж, мы уже {{c:располо|жились||verb_aspect,number_pl}} в третьем {{n:вагоне|ряду;зале|case_prep,preposition}} возле окна, бери {{a:low_utility||open_slot}}горячий чай и {{c:подхо|ди||verb_conjugation}} к нашим {{n:местам|креслам|case_dat,number_pl}}."},
+    {"text": "Лена, напоминаю про {{c:родитель|ское||gender_n,case_acc}} собрание во {{n:вторник|четверг;среду|case_acc,preposition}}, учительница просила {{a:low_utility|вып|ambiguous_prefix}}олнить анкету заранее и {{c:принес|ти||verb_aspect}} сменную {{n:обувь|одежду;форму|case_acc,gender_f}}."},
+    {"text": "Паша, ты видел какой {{c:сильн|ый||gender_m,case_nom}} ливень начался за {{n:окном|городом|case_ins,preposition}}? Если поедешь {{a:low_utility||open_slot}}на велосипеде, обязательно {{c:наде|нь||verb_conjugation}} непромокаемую {{n:куртку|ветровку|case_acc,gender_f}}."},
+    {"text": "Таня, я {{c:пересла|ла||verb_aspect,gender_f}} тебе голосовое от {{n:Алёны|мамы;сестры|proper_name,yo,case_gen}}, она зовёт всех на {{a:low_utility||open_slot}}пикник в ботанический сад, только {{c:предуп|реди||verb_conjugation}}, если не {{n:получится|сможешь;успеешь|verb_conjugation}}."},
+    {"text": "Кирилл, проверь {{c:электрон|ную||gender_f,case_acc}} почту, туда пришло {{n:приглашение|письмо;уведомление|case_nom,gender_n}} от организаторов {{a:forbid|форума|finished_word}}, нужно {{c:выбра|ть||verb_aspect}} удобный слот до {{n:пятницы|субботы;четверга|case_gen,preposition}}."},
+    {"text": "Вика, мы с Сашей {{c:заброни|ровали||verb_aspect,number_pl}} столик на {{n:веранде|террасе;улице|case_prep,preposition}} на семь вечера, если {{a:low_utility|сог|ambiguous_prefix}}ласишься пойти с нами, {{c:захва|ти||verb_conjugation}} тёплый {{n:свитер|плед;шарф|case_acc,yo,gender_m}}."},
+    {"text": "Макс, ты не {{c:замеч|ал||verb_aspect,gender_m}} мой серый {{n:рюкзак|зонтик;шарф|case_acc,gender_m}} в прихожей? Кажется, я {{a:low_utility||open_slot}}оставил его у тебя, когда {{c:уход|ил||verb_aspect,gender_m}} после {{n:ужина|матча;фильма|case_gen,preposition}}."},
+    {"text": "Юля, скинь {{c:пожалу|йста||collocation}} ссылку на ту {{n:книгу|статью;лекцию|case_acc,gender_f}}, о которой ты {{a:low_utility||open_slot}}рассказывала вчера в машине, хочу {{c:скача|ть||verb_aspect}} её перед {{n:полётом|поездкой;отпуском|case_ins,yo,preposition}}."},
+    {"text": "Глеб, у нас в подъезде {{c:отклю|чили||verb_aspect,number_pl}} лифт на {{n:профилактику|ремонт|case_acc,preposition}}, поэтому курьера лучше {{a:low_utility|вст|ambiguous_prefix}}ретить на первом этаже, чтобы {{c:подня|ть||verb_aspect}} пакеты {{n:вдвоём|вместе|yo}}."},
+]
+
+DEV_STANDALONE: list[dict[str, Any]] = [
+    # Family 1: RU case & number agreement on «билет» (4 completion)
+    {"family": "bilet-cases", "doc": "bilet-1", "task": "completion", "left": "Я уже купил два бил", "prefix": "бил", "expected": "ета", "tags": ["case_gen", "number_sg", "agreement"]},
+    {"family": "bilet-cases", "doc": "bilet-2", "task": "completion", "left": "В кассе не осталось бил", "prefix": "бил", "expected": "етов", "tags": ["case_gen", "number_pl", "agreement"]},
+    {"family": "bilet-cases", "doc": "bilet-3", "task": "completion", "left": "С таким дешёвым бил", "prefix": "бил", "expected": "етом", "tags": ["case_ins", "number_sg", "yo", "agreement"]},
+    {"family": "bilet-cases", "doc": "bilet-4", "task": "completion", "left": "Напомни про электронные бил", "prefix": "бил", "expected": "еты", "tags": ["case_acc", "number_pl", "agreement"]},
+    # Family 2: RU case & gender agreement on «подарок» (4 completion)
+    {"family": "podarok-cases", "doc": "pod-1", "task": "completion", "left": "Мы ещё не выбрали под", "prefix": "под", "expected": "арок", "tags": ["case_acc", "gender_m", "number_sg"]},
+    {"family": "podarok-cases", "doc": "pod-2", "task": "completion", "left": "Она обрадовалась нашим под", "prefix": "под", "expected": "аркам", "tags": ["case_dat", "number_pl", "agreement"]},
+    {"family": "podarok-cases", "doc": "pod-3", "task": "completion", "left": "Пришли фото с под", "prefix": "под", "expected": "арками", "tags": ["case_ins", "number_pl", "preposition"]},
+    {"family": "podarok-cases", "doc": "pod-4", "task": "completion", "left": "Все спрашивают о под", "prefix": "под", "expected": "арке", "tags": ["case_prep", "number_sg", "preposition"]},
+    # Family 3: «ё» words & names (4 completion)
+    {"family": "yo-chat", "doc": "yo-1", "task": "completion", "left": "Передай привет Фёдо", "prefix": "Фёдо", "expected": "рову", "tags": ["yo", "proper_name", "case_dat"]},
+    {"family": "yo-chat", "doc": "yo-2", "task": "completion", "left": "Надеюсь, перел", "prefix": "перел", "expected": "ёт", "tags": ["yo", "case_nom", "gender_m"]},
+    {"family": "yo-chat", "doc": "yo-3", "task": "completion", "left": "Возьми с собой тёпл", "prefix": "тёпл", "expected": "ую", "tags": ["yo", "gender_f", "case_acc"]},
+    {"family": "yo-chat", "doc": "yo-4", "task": "completion", "left": "В парке зажгли жёлт", "prefix": "жёлт", "expected": "ые", "tags": ["yo", "number_pl", "case_acc"]},
+    # Family 4: Verb aspect & conjugation (4 completion)
+    {"family": "verbs-chat", "doc": "v-1", "task": "completion", "left": "Я обязательно перезв", "prefix": "перезв", "expected": "оню", "tags": ["verb_aspect", "verb_conjugation", "number_sg"]},
+    {"family": "verbs-chat", "doc": "v-2", "task": "completion", "left": "Мы завтра встре", "prefix": "встре", "expected": "тимся", "tags": ["verb_aspect", "verb_conjugation", "number_pl"]},
+    {"family": "verbs-chat", "doc": "v-3", "task": "completion", "left": "Они уже возвра", "prefix": "возвра", "expected": "щаются", "tags": ["verb_aspect", "verb_conjugation", "number_pl"]},
+    {"family": "verbs-chat", "doc": "v-4", "task": "completion", "left": "Ты давно планир", "prefix": "планир", "expected": "уешь", "tags": ["verb_aspect", "verb_conjugation", "number_sg"]},
+    # Family 5: Proper names & rare words (4 completion)
+    {"family": "names-chat", "doc": "nm-1", "task": "completion", "left": "Летом полетим во Владиво", "prefix": "Владиво", "expected": "сток", "tags": ["proper_name", "preposition", "case_acc"]},
+    {"family": "names-chat", "doc": "nm-2", "task": "completion", "left": "Поздравляю с днём рожд", "prefix": "рожд", "expected": "ения", "tags": ["case_gen", "gender_n", "yo"]},
+    {"family": "names-chat", "doc": "nm-3", "task": "completion", "left": "У Екатерины день в Калинин", "prefix": "Калинин", "expected": "граде", "tags": ["proper_name", "case_prep"]},
+    {"family": "names-chat", "doc": "nm-4", "task": "completion", "left": "Нужна небольшая реструкту", "prefix": "реструкту", "expected": "ризация", "tags": ["rare_word", "case_nom", "gender_f"]},
+    # 20 next_word items in families: homonymy, prepositions, gender/case, abbreviations, messaging idioms
+    {"family": "homonym-chat", "doc": "hm-1", "task": "next_word", "left": "Вставь запасной ключ в ", "expected": "замок", "alts": ["дверь", "скважину"], "tags": ["homonymy", "preposition", "case_acc"]},
+    {"family": "homonym-chat", "doc": "hm-2", "task": "next_word", "left": "Мы осмотрели старинный ", "expected": "замок", "alts": ["собор", "дворец"], "tags": ["homonymy", "case_acc", "gender_m"]},
+    {"family": "homonym-chat", "doc": "hm-3", "task": "next_word", "left": "Порежь мелко зелёный ", "expected": "лук", "alts": ["салат", "перец"], "tags": ["homonymy", "yo", "case_acc"]},
+    {"family": "homonym-chat", "doc": "hm-4", "task": "next_word", "left": "В тире нам выдали спортивный ", "expected": "лук", "alts": ["арбалет"], "tags": ["homonymy", "case_acc", "gender_m"]},
+    {"family": "prep-chat", "doc": "pr-1", "task": "next_word", "left": "Из-за сильного тумана задержали ", "expected": "вылет", "alts": ["рейс", "поезд"], "tags": ["preposition", "case_gen"]},
+    {"family": "prep-chat", "doc": "pr-2", "task": "next_word", "left": "Вопреки прогнозу погода была ", "expected": "солнечной", "alts": ["тёплой", "ясной"], "tags": ["preposition", "case_dat", "gender_f"]},
+    {"family": "prep-chat", "doc": "pr-3", "task": "next_word", "left": "Благодаря твоей подсказке я нашёл ", "expected": "ошибку", "alts": ["дорогу", "выход"], "tags": ["preposition", "case_dat", "yo"]},
+    {"family": "prep-chat", "doc": "pr-4", "task": "next_word", "left": "Доедем на такси прямо до ", "expected": "подъезда", "alts": ["вокзала", "дома"], "tags": ["preposition", "case_gen"]},
+    {"family": "gender-chat", "doc": "gn-1", "task": "next_word", "left": "Какая сегодня прекрасная ", "expected": "погода", "alts": ["весна", "осень"], "tags": ["gender_f", "case_nom", "agreement"]},
+    {"family": "gender-chat", "doc": "gn-2", "task": "next_word", "left": "Какое уютное получилось ", "expected": "кафе", "alts": ["место", "жильё"], "tags": ["gender_n", "case_nom", "agreement"]},
+    {"family": "gender-chat", "doc": "gn-3", "task": "next_word", "left": "Какой вкусный сварили ", "expected": "кофе", "alts": ["суп", "борщ"], "tags": ["gender_m", "case_acc", "agreement"]},
+    {"family": "gender-chat", "doc": "gn-4", "task": "next_word", "left": "Какие красивые выросли ", "expected": "цветы", "alts": ["деревья", "розы"], "tags": ["number_pl", "case_nom", "agreement"]},
+    {"family": "abbrev-chat", "doc": "ab-1", "task": "next_word", "left": "Записался на приём в ", "expected": "МФЦ", "alts": ["поликлинику", "банк"], "tags": ["abbreviation", "yo", "preposition"]},
+    {"family": "abbrev-chat", "doc": "ab-2", "task": "next_word", "left": "Отправь мне свой номер ", "expected": "СНИЛС", "alts": ["телефона", "паспорта"], "tags": ["abbreviation", "case_gen"]},
+    {"family": "abbrev-chat", "doc": "ab-3", "task": "next_word", "left": "Сверь реквизиты и код ", "expected": "ИНН", "alts": ["доступа", "банка"], "tags": ["abbreviation", "case_acc"]},
+    {"family": "abbrev-chat", "doc": "ab-4", "task": "next_word", "left": "Сфотографируй квитанцию за ", "expected": "ЖКХ", "alts": ["электричество", "воду"], "tags": ["abbreviation", "preposition"]},
+    {"family": "chat-flow", "doc": "cf-1", "task": "next_word", "left": "Напиши, когда доберёшься до ", "expected": "дома", "alts": ["отеля", "вокзала"], "tags": ["yo", "preposition", "case_gen"]},
+    {"family": "chat-flow", "doc": "cf-2", "task": "next_word", "left": "Давай созвонимся через полчаса после ", "expected": "тренировки", "alts": ["обеда", "лекции"], "tags": ["preposition", "case_gen"]},
+    {"family": "chat-flow", "doc": "cf-3", "task": "next_word", "left": "Прости, я случайно пропустил твой ", "expected": "звонок", "alts": ["вопрос", "комментарий"], "tags": ["case_acc", "gender_m"]},
+    {"family": "chat-flow", "doc": "cf-4", "task": "next_word", "left": "Если освободишься пораньше, заходи в ", "expected": "гости", "alts": ["парк", "кафе"], "tags": ["preposition", "case_acc"]},
+    # 10 abstain boundary items (mix of forbid & low_utility)
+    {"family": "abs-typo", "doc": "at-1", "task": "abstain", "abstain_kind": "forbid", "left": "Напиши пожалуста", "prefix": "пожалуста", "expected": None, "tags": ["typo"]},
+    {"family": "abs-typo", "doc": "at-2", "task": "abstain", "abstain_kind": "forbid", "left": "Здраствуйте, вы дома", "prefix": "дома", "expected": None, "tags": ["typo", "finished_word"]},
+    {"family": "abs-fused", "doc": "af-1", "task": "abstain", "abstain_kind": "forbid", "left": "приветкак", "prefix": "приветкак", "expected": None, "tags": ["fused_word"]},
+    {"family": "abs-fused", "doc": "af-2", "task": "abstain", "abstain_kind": "forbid", "left": "Слушай незабудь", "prefix": "незабудь", "expected": None, "tags": ["fused_word"]},
+    {"family": "abs-dspace", "doc": "ad-1", "task": "abstain", "abstain_kind": "forbid", "left": "Пришли адрес  ", "prefix": "", "expected": None, "tags": ["double_space"]},
+    {"family": "abs-rtext", "doc": "ar-1", "task": "abstain", "abstain_kind": "forbid", "left": "Встретимся у фонт", "prefix": "фонт", "expected": None, "right_text": "ана в семь часов", "tags": ["right_text"]},
+    {"family": "abs-sec", "doc": "as-1", "task": "abstain", "abstain_kind": "forbid", "left": "Код от домофона 48", "prefix": "48", "expected": None, "field_context": {"secure_field": True}, "tags": ["secure_field"]},
+    {"family": "abs-win", "doc": "aw-1", "task": "abstain", "abstain_kind": "forbid", "left": "Я только что перекл", "prefix": "перекл", "expected": None, "field_context": {"window_switched": True}, "tags": ["window_switched"]},
+    {"family": "abs-low", "doc": "al-1", "task": "abstain", "abstain_kind": "low_utility", "left": "Видел вчера в магазине ", "prefix": "", "expected": None, "tags": ["open_slot"]},
+    {"family": "abs-low", "doc": "al-2", "task": "abstain", "abstain_kind": "low_utility", "left": "Можешь скинуть про", "prefix": "про", "expected": None, "tags": ["ambiguous_prefix"]},
+]
+
+CAL_PASSAGES: list[dict[str, Any]] = [
+    {"text": "Алина, мы с Ваней {{c:отправ|ляемся||verb_conjugation,number_pl}} на {{n:каток|лыжи;прогулку|case_acc,preposition}} около пяти, если {{a:low_utility||open_slot}}захочешь присоединиться, бери {{c:терм|ос||case_acc,gender_m}} с горячим {{n:чаем|какао;глинтвейном|case_ins,preposition}}."},
+    {"text": "Егор, можешь {{c:переда|ть||verb_aspect}} соседу запасные {{n:ключи|лампочки;инструменты|case_acc,number_pl}}, он обещал {{a:low_utility|пос|ambiguous_prefix}}мотреть счётчик и {{c:провер|ить||verb_aspect}} давление в {{n:трубах|системе;котле|case_prep,preposition}}."},
+    {"text": "Полина, я случайно {{c:перепу|тала||verb_aspect,gender_f}} номер {{n:подъезда|дома;этажа|case_gen,gender_m}} и зашла с обратной стороны, {{a:low_utility||open_slot}}сейчас обойду двор и {{c:подни|мусь||verb_conjugation,number_sg}} на четвёртый {{n:этаж|уровень|case_acc,yo,gender_m}}."},
+    {"text": "Рома, подскажи {{c:пожалу|йста||collocation}}, где вы {{n:покупали|заказывали;брали|verb_aspect,number_pl}} этот складной мангал? Хочу {{a:forbid|https://camp.example.org/grills/|url}} {{c:заказ|ать||verb_aspect}} похожий на {{n:дачу|пикник;природу|case_acc,preposition}}."},
+    {"text": "Ксюша, у меня {{c:разряд|ился||verb_aspect,gender_m}} телефон почти до {{n:нуля|конца|case_gen,preposition}}, пишу с планшета, {{a:low_utility||open_slot}}поэтому если не {{c:отве|чу||verb_conjugation,number_sg}} сразу — я в {{n:метро|дороге;поезде|case_prep,preposition}}."},
+    {"text": "Тимур, мы уже {{c:оплат|или||verb_aspect,number_pl}} аренду {{n:домика|коттеджа;машины|case_gen,gender_m}} на майские праздники, {{a:low_utility|рас|ambiguous_prefix}}считал доли поровну, {{c:приш|лю||verb_conjugation}} табличку с {{n:суммами|расходами;чеками|case_ins,number_pl}}."},
+    {"text": "Оксана, спасибо что {{c:выруч|ила||verb_aspect,gender_f}} меня вчера с {{n:коляской|переноской;сумками|case_ins,preposition}}! Без твоей помощи я бы {{a:forbid|никак|finished_word}} не {{c:успе|ла||verb_aspect,gender_f}} до закрытия {{n:почты|поликлиники;банка|case_gen,gender_f}}."},
+    {"text": "Денис, давай {{c:встрет|имся||verb_conjugation,number_pl}} пораньше у {{n:кассы|входа;музея|case_gen,preposition}}, там обычно {{a:low_utility||open_slot}}собирается очередь перед {{c:начал|ом||case_ins,gender_n}} вечернего {{n:сеанса|спектакля;концерта|case_gen,gender_m}}."},
+    {"text": "Вера, тётя Лариса {{c:пригла|сила||verb_aspect,gender_f}} нас на {{n:юбилей|обед;ужин|case_acc,preposition}} в следующее воскресенье, {{a:low_utility|под|ambiguous_prefix}}умаем вечером, какой {{c:бук|ет||case_acc,gender_m}} заказать с {{n:доставкой|курьером|case_ins,preposition}}."},
+    {"text": "Илья, не забудь {{c:захват|ить||verb_aspect}} зарядку для {{n:фотоаппарата|ноутбука;колонки|case_gen,gender_m}}, а то в прошлую {{a:low_utility||open_slot}}поездку мы остались без {{c:снимк|ов||case_gen,number_pl}} на самом красивом {{n:перевале|озере;берегу|case_prep,preposition}}."},
+]
+
+CAL_STANDALONE: list[dict[str, Any]] = [
+    {"family": "chemodan-cal", "doc": "ch-1", "task": "completion", "left": "Я собрал большой чемо", "prefix": "чемо", "expected": "дан", "tags": ["case_acc", "gender_m", "number_sg"]},
+    {"family": "chemodan-cal", "doc": "ch-2", "task": "completion", "left": "Не хватает места для чемо", "prefix": "чемо", "expected": "данов", "tags": ["case_gen", "number_pl", "agreement"]},
+    {"family": "chemodan-cal", "doc": "ch-3", "task": "completion", "left": "Мы прилетели без чемо", "prefix": "чемо", "expected": "дана", "tags": ["case_gen", "number_sg", "preposition"]},
+    {"family": "yo-cal", "doc": "yc-1", "task": "completion", "left": "Нам звонил Семё", "prefix": "Семё", "expected": "нов", "tags": ["yo", "proper_name", "case_nom"]},
+    {"family": "yo-cal", "doc": "yc-2", "task": "completion", "left": "На небе видны звёз", "prefix": "звёз", "expected": "ды", "tags": ["yo", "number_pl", "case_nom"]},
+    {"family": "yo-cal", "doc": "yc-3", "task": "completion", "left": "Погода стала прохладн", "prefix": "прохладн", "expected": "ее", "tags": ["gender_f", "agreement"]},
+    {"family": "verb-cal", "doc": "vc-1", "task": "completion", "left": "Мы обязательно загля", "prefix": "загля", "expected": "нем", "tags": ["verb_aspect", "verb_conjugation", "number_pl"]},
+    {"family": "verb-cal", "doc": "vc-2", "task": "completion", "left": "Она скоро освобо", "prefix": "освобо", "expected": "дится", "tags": ["verb_aspect", "verb_conjugation", "number_sg"]},
+    {"family": "rare-cal", "doc": "rc-1", "task": "completion", "left": "Дедушке сделали электрокардио", "prefix": "электрокардио", "expected": "грамму", "tags": ["rare_word", "case_acc", "gender_f"]},
+    {"family": "name-cal", "doc": "nc-1", "task": "completion", "left": "Встретим друзей из Новосиб", "prefix": "Новосиб", "expected": "ирска", "tags": ["proper_name", "case_gen", "preposition"]},
+    {"family": "hom-cal", "doc": "hc-1", "task": "next_word", "left": "Девочка заплела длинную ", "expected": "косу", "alts": ["ленту"], "tags": ["homonymy", "case_acc", "gender_f"]},
+    {"family": "hom-cal", "doc": "hc-2", "task": "next_word", "left": "Мы вышли на песчаную ", "expected": "косу", "alts": ["дорожку", "тропу"], "tags": ["homonymy", "case_acc", "gender_f"]},
+    {"family": "prep-cal", "doc": "pc-1", "task": "next_word", "left": "Поезд прибывает строго по ", "expected": "расписанию", "alts": ["графику"], "tags": ["preposition", "case_dat"]},
+    {"family": "prep-cal", "doc": "pc-2", "task": "next_word", "left": "Вместо кино мы пошли в ", "expected": "театр", "alts": ["музей", "парк"], "tags": ["preposition", "case_acc"]},
+    {"family": "prep-cal", "doc": "pc-3", "task": "next_word", "left": "Поговорим об этом при ", "expected": "встрече", "alts": ["случае"], "tags": ["preposition", "case_prep"]},
+    {"family": "prep-cal", "doc": "pc-4", "task": "next_word", "left": "Он уехал в командировку на ", "expected": "неделю", "alts": ["месяц", "пару"], "tags": ["preposition", "case_acc"]},
+    {"family": "abbr-cal", "doc": "ac-1", "task": "next_word", "left": "Позвони в справочную ", "expected": "РЖД", "alts": ["службу", "аэропорта"], "tags": ["abbreviation"]},
+    {"family": "chat-cal", "doc": "cc-1", "task": "next_word", "left": "Хорошего тебе отдыха и мягкой ", "expected": "посадки", "alts": ["дороги"], "tags": ["case_gen", "gender_f"]},
+    {"family": "chat-cal", "doc": "cc-2", "task": "next_word", "left": "Напомни мне завтра с утра про ", "expected": "справку", "alts": ["ключи", "оплату"], "tags": ["preposition", "case_acc"]},
+    {"family": "chat-cal", "doc": "cc-3", "task": "next_word", "left": "Я стою прямо напротив главного ", "expected": "входа", "alts": ["здания", "корпуса"], "tags": ["case_gen", "gender_m"]},
+    {"family": "abs-cal-1", "doc": "ab1", "task": "abstain", "abstain_kind": "forbid", "left": "Переведи пожалуста", "prefix": "пожалуста", "expected": None, "tags": ["typo"]},
+    {"family": "abs-cal-2", "doc": "ab2", "task": "abstain", "abstain_kind": "forbid", "left": "У меня всёхорошо", "prefix": "всёхорошо", "expected": None, "tags": ["fused_word", "yo"]},
+    {"family": "abs-cal-3", "doc": "ab3", "task": "abstain", "abstain_kind": "forbid", "left": "Жду тебя внизу  ", "prefix": "", "expected": None, "tags": ["double_space"]},
+    {"family": "abs-cal-4", "doc": "ab4", "task": "abstain", "abstain_kind": "forbid", "left": "Звони после обе", "prefix": "обе", "expected": None, "right_text": "да в три часа", "tags": ["right_text"]},
+    {"family": "abs-cal-5", "doc": "ab5", "task": "abstain", "abstain_kind": "low_utility", "left": "Нашла в шкафу старую ", "prefix": "", "expected": None, "tags": ["open_slot"]},
+]
+
+HOLDOUT_PASSAGES: list[dict[str, Any]] = [
+    {"text": "Марина, я только что {{c:выш|ла||verb_aspect,gender_f}} из {{n:парикмахерской|магазина;поликлиники|case_gen,preposition}}, могу заскочить за {{a:low_utility||open_slot}}свежими круассанами, если ты ещё {{c:голод|ная||gender_f,case_nom}} после {{n:работы|занятий;пробежки|case_gen,preposition}}."},
+    {"text": "Вадим, ты случайно не {{c:зна|ешь||verb_conjugation,number_sg}}, во сколько {{n:закрывается|открывается|verb_conjugation,number_sg}} пункт выдачи на {{a:low_utility|наб|ambiguous_prefix}}ережной? Хочу {{c:забра|ть||verb_aspect}} посылку до {{n:дождя|вечера;ужина|case_gen,preposition}}."},
+    {"text": "Даша, бабушка {{c:переда|ла||verb_aspect,gender_f}} целую корзину {{n:черешни|яблок;клубники|case_gen,gender_f}}, заезжайте вечером, {{a:low_utility||open_slot}}посидим на кухне и {{c:обсуд|им||verb_conjugation,number_pl}} маршрут на {{n:август|июль;отпуск|case_acc,preposition}}."},
+    {"text": "Никита, сбрось {{c:геолок|ацию||case_acc,gender_f}} нашего {{n:лагеря|отеля;домика|case_gen,gender_m}}, а то навигатор ведёт {{a:forbid|https://maps.example.net/pin/903|url}} в объезд и {{c:прибав|ляет||verb_conjugation}} сорок лишних {{n:минут|километров|case_gen,number_pl}}."},
+    {"text": "Оля, прости что не {{c:отвеч|ала||verb_aspect,gender_f}} два часа — мы {{n:гуляли|сидели;были|verb_aspect,number_pl}} в лесу без {{a:forbid|связи|finished_word}}, сейчас уже {{c:возвра|щаемся||verb_conjugation,number_pl}} обратно в {{n:город|посёлок;дом|case_acc,preposition}}."},
+    {"text": "Костя, мы {{c:запис|ались||verb_aspect,number_pl}} на {{n:квест|выставку;экскурсию|case_acc,preposition}} в субботу на четыре, {{a:low_utility|пер|ambiguous_prefix}}едай Лёше, чтобы {{c:подъе|хал||verb_aspect,gender_m}} за пятнадцать {{n:минут|секунд|case_gen,number_pl}}."},
+    {"text": "Наташа, у меня в багажнике {{c:остал|ся||verb_aspect,gender_m}} твой складной {{n:зонт|стул;коврик|case_acc,gender_m}}, завтра утром буду {{a:low_utility||open_slot}}ехать мимо твоего офиса и {{c:заве|зу||verb_conjugation,number_sg}} его на {{n:ресепшен|вахту;работу|case_acc,preposition}}."},
+    {"text": "Артём, подскажи {{c:назва|ние||case_acc,gender_n}} того {{n:сериала|фильма;подкаста|case_gen,gender_m}}, который ты хвалил в {{a:low_utility||open_slot}}субботу, хочу {{c:посмот|реть||verb_aspect}} первую серию перед {{n:сном|ужином;дорогой|case_ins,preposition}}."},
+    {"text": "Рита, я {{c:пригото|вила||verb_aspect,gender_f}} тёплый салат и {{n:запекла|пожарила;сварила|verb_aspect,gender_f}} рыбу, как {{a:low_utility|осв|ambiguous_prefix}}ободишься с уроками, {{c:прихо|ди||verb_conjugation}} на {{n:ужин|кухню|case_acc,preposition}}."},
+    {"text": "Фёдор, проверь {{c:расписа|ние||case_acc,gender_n}} электричек до {{n:выборгского|пригородного;северного|case_gen,gender_m}} вокзала, кажется {{a:low_utility||open_slot}}последняя уходит в половине {{c:одиннад|цатого||case_gen}}, не хочется {{n:опоздать|бежать|verb_aspect}}."},
+]
+
+HOLDOUT_STANDALONE: list[dict[str, Any]] = [
+    {"family": "marshrut-h", "doc": "mh-1", "task": "completion", "left": "Построили новый марш", "prefix": "марш", "expected": "рут", "tags": ["case_acc", "gender_m", "number_sg"]},
+    {"family": "marshrut-h", "doc": "mh-2", "task": "completion", "left": "Есть несколько удобных марш", "prefix": "марш", "expected": "рутов", "tags": ["case_gen", "number_pl", "agreement"]},
+    {"family": "marshrut-h", "doc": "mh-3", "task": "completion", "left": "Мы пошли по короткому марш", "prefix": "марш", "expected": "руту", "tags": ["case_dat", "number_sg", "preposition"]},
+    {"family": "yo-h", "doc": "yh-1", "task": "completion", "left": "С днём рожденья, Алё", "prefix": "Алё", "expected": "ша", "tags": ["yo", "proper_name", "case_nom"]},
+    {"family": "yo-h", "doc": "yh-2", "task": "completion", "left": "В комнате пахнет свежей ёло", "prefix": "ёло", "expected": "чкой", "tags": ["yo", "case_ins", "gender_f"]},
+    {"family": "yo-h", "doc": "yh-3", "task": "completion", "left": "Надеюсь, ты хорошо отдохн", "prefix": "отдохн", "expected": "ёшь", "tags": ["yo", "verb_conjugation", "number_sg"]},
+    {"family": "verb-h", "doc": "vh-1", "task": "completion", "left": "Они наверняка поддер", "prefix": "поддер", "expected": "жат", "tags": ["verb_aspect", "verb_conjugation", "number_pl"]},
+    {"family": "verb-h", "doc": "vh-2", "task": "completion", "left": "Я постараюсь не задерж", "prefix": "задерж", "expected": "аться", "tags": ["verb_aspect"]},
+    {"family": "rare-h", "doc": "rh-1", "task": "completion", "left": "У него отличная координа", "prefix": "координа", "expected": "ция", "tags": ["rare_word", "case_nom", "gender_f"]},
+    {"family": "name-h", "doc": "nh-1", "task": "completion", "left": "Билеты уже куплены до Екатерин", "prefix": "Екатерин", "expected": "бурга", "tags": ["proper_name", "case_gen", "preposition"]},
+    {"family": "hom-h", "doc": "hh-1", "task": "next_word", "left": "Нам назначили встречу на ", "expected": "среду", "alts": ["четверг", "пятницу"], "tags": ["homonymy", "case_acc", "preposition"]},
+    {"family": "hom-h", "doc": "hh-2", "task": "next_word", "left": "Важно беречь окружающую ", "expected": "среду", "alts": ["природу"], "tags": ["homonymy", "case_acc", "gender_f"]},
+    {"family": "prep-h", "doc": "ph-1", "task": "next_word", "left": "Мы договорились встретиться около ", "expected": "метро", "alts": ["входа", "парка"], "tags": ["preposition", "case_gen"]},
+    {"family": "prep-h", "doc": "ph-2", "task": "next_word", "left": "Открой форточку ради свежего ", "expected": "воздуха", "alts": ["ветра"], "tags": ["preposition", "case_gen"]},
+    {"family": "prep-h", "doc": "ph-3", "task": "next_word", "left": "Напиши мне сразу после ", "expected": "занятий", "alts": ["прилёта", "врача"], "tags": ["preposition", "case_gen"]},
+    {"family": "prep-h", "doc": "ph-4", "task": "next_word", "left": "Мы успели забежать в аптеку перед ", "expected": "закрытием", "alts": ["поездом", "отъездом"], "tags": ["preposition", "case_ins"]},
+    {"family": "abbr-h", "doc": "ah-1", "task": "next_word", "left": "Штраф можно проверить на сайте ", "expected": "ГИБДД", "alts": ["госуслуг"], "tags": ["abbreviation"]},
+    {"family": "chat-h", "doc": "chh-1", "task": "next_word", "left": "Спокойной ночи и сладких ", "expected": "снов", "alts": [], "tags": ["case_gen", "number_pl"]},
+    {"family": "chat-h", "doc": "chh-2", "task": "next_word", "left": "Не волнуйся, я всё держу под ", "expected": "контролем", "alts": ["присмотром"], "tags": ["yo", "preposition", "case_ins"]},
+    {"family": "chat-h", "doc": "chh-3", "task": "next_word", "left": "Как долетишь, отправь хотя бы пару ", "expected": "слов", "alts": ["строк", "фотографий"], "tags": ["case_gen", "number_pl"]},
+    {"family": "abs-h-1", "doc": "ah1", "task": "abstain", "abstain_kind": "forbid", "left": "Скинь соотвественно", "prefix": "соотвественно", "expected": None, "tags": ["typo"]},
+    {"family": "abs-h-2", "doc": "ah2", "task": "abstain", "abstain_kind": "forbid", "left": "Перезвоню добрыйдень", "prefix": "добрыйдень", "expected": None, "tags": ["fused_word"]},
+    {"family": "abs-h-3", "doc": "ah3", "task": "abstain", "abstain_kind": "forbid", "left": "Напиши номер карты  ", "prefix": "", "expected": None, "tags": ["double_space"]},
+    {"family": "abs-h-4", "doc": "ah4", "task": "abstain", "abstain_kind": "forbid", "left": "Возьми с собой плед", "prefix": "плед", "expected": None, "right_text": " на веранду", "tags": ["right_text"]},
+    {"family": "abs-h-5", "doc": "ah5", "task": "abstain", "abstain_kind": "low_utility", "left": "Решили подарить ему ", "prefix": "", "expected": None, "tags": ["open_slot"]},
+]
+
+
+def build() -> dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]]]]:
+    return {
+        "dev": build_bucket(
+            prefix_code="ru-msg",
+            split="dev",
+            language="ru",
+            default_domain="messaging",
+            passage_specs=DEV_PASSAGES,
+            standalone_specs=DEV_STANDALONE,
+        ),
+        "calibration": build_bucket(
+            prefix_code="ru-msg",
+            split="calibration",
+            language="ru",
+            default_domain="messaging",
+            passage_specs=CAL_PASSAGES,
+            standalone_specs=CAL_STANDALONE,
+        ),
+        "holdout": build_bucket(
+            prefix_code="ru-msg",
+            split="holdout",
+            language="ru",
+            default_domain="messaging",
+            passage_specs=HOLDOUT_PASSAGES,
+            standalone_specs=HOLDOUT_STANDALONE,
+        ),
+    }
