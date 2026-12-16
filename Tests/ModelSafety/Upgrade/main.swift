@@ -294,7 +294,10 @@ let nextBytes = Data(repeating: 2, count: 128)
 let firstFile = try offer("voice-1.gguf", bytes: firstBytes)
 precondition(try! download(firstBytes))
 let nextFile = try offer("voice-2.gguf", bytes: nextBytes)
+// Incomplete file (truncated by 1 byte) and wrong SHA-256 (exact byte count) must both fail without displacing installed weights.
+precondition(try! !download(Data(nextBytes.dropLast())), "An incomplete download must fail")
 precondition(try! !download(firstBytes), "An incorrect digest must fail")
+precondition((try? Data(contentsOf: firstFile)) == firstBytes && !fm.fileExists(atPath: nextFile.path))
 precondition(try! !download(nextBytes) {
     try fm.createDirectory(at: nextFile, withIntermediateDirectories: false)
 })
