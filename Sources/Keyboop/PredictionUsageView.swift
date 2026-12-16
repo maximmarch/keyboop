@@ -8,13 +8,21 @@ final class PredictionUsageView: NSStackView {
     private let grid = NSGridView()
     private let detail = WrappingLabel(string: "")
     private let goal = WrappingLabel(string: "")
-    private let store = PredictionUsageStore.shared
+    private let breakdownTitle = NSTextField(labelWithString: L10n.t("usage.breakdown.title"))
+    private let breakdownNote = WrappingLabel(string: "")
+    private let taskTitle = NSTextField(labelWithString: L10n.t("usage.breakdown.byTask"))
+    private let taskGrid = NSGridView()
+    private let sourceTitle = NSTextField(labelWithString: L10n.t("usage.breakdown.bySource"))
+    private let sourceGrid = NSGridView()
+    private let store: PredictionUsageStore
     private var builds: [PredictionUsage.Build] = []
+    private var snapshot: PredictionUsageStore.Snapshot?
     private var reading = false
     private var needsRead = false
     private var starting = false
 
-    init() {
+    init(store: PredictionUsageStore = .shared) {
+        self.store = store
         super.init(frame: .zero)
         orientation = .vertical
         alignment = .leading
@@ -51,6 +59,32 @@ final class PredictionUsageView: NSStackView {
         detail.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         detail.textColor = .secondaryLabelColor
         addFullWidthRow(detail)
+
+        breakdownTitle.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+        breakdownTitle.textColor = .labelColor
+        breakdownTitle.identifier = .init("usage.breakdown.title")
+        addArrangedSubview(breakdownTitle)
+        breakdownNote.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        breakdownNote.textColor = .secondaryLabelColor
+        breakdownNote.identifier = .init("usage.breakdown.note")
+        addFullWidthRow(breakdownNote)
+
+        taskTitle.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+        taskTitle.textColor = .secondaryLabelColor
+        addArrangedSubview(taskTitle)
+        taskGrid.columnSpacing = 12
+        taskGrid.rowSpacing = 4
+        taskGrid.identifier = .init("usage.breakdown.taskGrid")
+        addArrangedSubview(taskGrid)
+
+        sourceTitle.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+        sourceTitle.textColor = .secondaryLabelColor
+        addArrangedSubview(sourceTitle)
+        sourceGrid.columnSpacing = 12
+        sourceGrid.rowSpacing = 4
+        sourceGrid.identifier = .init("usage.breakdown.sourceGrid")
+        addArrangedSubview(sourceGrid)
+
         NotificationCenter.default.addObserver(self, selector: #selector(refresh), name: PredictionUsageStore.changed, object: nil)
         render()
     }
@@ -60,6 +94,10 @@ final class PredictionUsageView: NSStackView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil { refresh() }
+    }
+
+    func reloadNow() {
+        refresh()
     }
 
     private func title(_ build: PredictionUsage.Build) -> String {
@@ -84,14 +122,16 @@ final class PredictionUsageView: NSStackView {
         guard window != nil else { return }
         if reading { needsRead = true; return }
         reading = true
-        store.load { [weak self] result in
+        store.loadSnapshot { [weak self] result in
             guard let self else { return }
             self.reading = false
             switch result {
-            case let .success(saved):
+            case let .success(loaded):
+                let saved = loaded.builds
                 let previous = self.store.active(in: self.builds)
                 let live = self.store.active(in: saved)
                 self.builds = saved
+                self.snapshot = loaded
                 let selected = live.id != previous.id && previous.hasShows
                     ? previous.id : self.comparison.selectedItem?.representedObject as? String
                 let alternatives = saved.filter { $0.id != live.id && $0.hasShows }
@@ -146,6 +186,132 @@ final class PredictionUsageView: NSStackView {
             for (row, value) in values.enumerated() {
                 (grid.cell(atColumnIndex: index + 1, rowIndex: row + 1).contentView as? NSTextField)?.stringValue = value
             }
+        }
+        renderBreakdown(live: live, baseline: baseline)
+    }
+
+    private func renderBreakdown(live: PredictionUsage.Build, baseline: PredictionUsage.Build?) {
+        let status = snapshot?.breakdown(for: live.id) ?? .unavailable
+        let baseUnavailable: Bool
+        if let baseline, let snapshot {
+            if case .unavailable = snapshot.breakdown(for: baseline.id) { baseUnavailable = true }
+            else { baseUnavailable = false }
+        } else {
+            baseUnavailable = false
+        }
+
+        let breakdown: PredictionTelemetry.PeriodBreakdown?
+        var notes: [String] = []
+        switch status {
+        case .unavailable:
+            breakdown = nil
+            notes.append(L10n.t("usage.breakdown.unavailable"))
+        case .corrupted:
+            breakdown = nil
+            notes.append(L10n.t("usage.breakdown.corrupted"))
+        case let .incomplete(period):
+            breakdown = period
+            notes.append(L10n.t("usage.breakdown.incomplete"))
+        case let .available(period):
+            breakdown = period
+            if period.slices.isEmpty {
+                notes.append(L10n.t("usage.breakdown.empty"))
+            }
+        }
+        if baseUnavailable {
+            notes.append(L10n.t("usage.breakdown.baseUnavailable"))
+        }
+
+        breakdownNote.stringValue = notes.joined(separator: "\n")
+        breakdownNote.isHidden = notes.isEmpty
+
+        guard let breakdown, !breakdown.slices.isEmpty else {
+            taskTitle.isHidden = true
+            taskGrid.isHidden = true
+            sourceTitle.isHidden = true
+            sourceGrid.isHidden = true
+            clearGrid(taskGrid)
+            clearGrid(sourceGrid)
+            return
+        }
+
+        let taskRows = breakdown.summaryByTask().filter { $0.task != .infill || $0.metrics.shown > 0 || $0.metrics.totalOutcomes > 0 }
+        let sourceRows = breakdown.summaryBySource()
+
+        taskTitle.isHidden = taskRows.isEmpty
+        taskGrid.isHidden = taskRows.isEmpty
+        rebuildGrid(taskGrid,
+                    headers: [L10n.t("usage.breakdown.task"), L10n.t("usage.breakdown.sample"),
+                              L10n.t("usage.accepted"), L10n.t("usage.breakdown.net"),
+                              L10n.t("usage.p95"), L10n.t("usage.breakdown.late")],
+                    rows: taskRows.map { row in
+                        let sample = row.metrics.shown > 0 ? row.metrics.shown : row.metrics.totalOutcomes
+                        let p95 = row.metrics.keyToFirstShow.p95MS.map {
+                            $0 > PredictionTelemetry.LatencyHistogram.maxMS
+                                ? ">\(PredictionTelemetry.LatencyHistogram.maxMS)" : String($0)
+                        } ?? "—"
+                        let late = row.metrics.latePercent.map { String(format: "%.1f%%", $0) } ?? "—"
+                        return [
+                            L10n.t("usage.task." + row.task.rawValue),
+                            "n=\(sample)",
+                            String(row.metrics.accepted),
+                            String(row.metrics.netSaved),
+                            p95,
+                            late
+                        ]
+                    })
+
+        sourceTitle.isHidden = sourceRows.isEmpty
+        sourceGrid.isHidden = sourceRows.isEmpty
+        rebuildGrid(sourceGrid,
+                    headers: [L10n.t("usage.breakdown.source"), L10n.t("usage.breakdown.sample"),
+                              L10n.t("usage.accepted"), L10n.t("usage.breakdown.net"),
+                              L10n.t("usage.p95")],
+                    rows: sourceRows.map { row in
+                        let sample = max(row.metrics.shown, row.metrics.accepted)
+                        let p95 = row.metrics.keyToFirstShow.p95MS.map {
+                            $0 > PredictionTelemetry.LatencyHistogram.maxMS
+                                ? ">\(PredictionTelemetry.LatencyHistogram.maxMS)" : String($0)
+                        } ?? "—"
+                        return [
+                            L10n.t("usage.source." + row.source.rawValue),
+                            "n=\(sample)",
+                            String(row.metrics.accepted),
+                            String(row.metrics.netSaved),
+                            p95
+                        ]
+                    })
+    }
+
+    private func clearGrid(_ target: NSGridView) {
+        while target.numberOfRows > 0 {
+            target.removeRow(at: target.numberOfRows - 1)
+        }
+    }
+
+    private func rebuildGrid(_ target: NSGridView, headers: [String], rows: [[String]]) {
+        clearGrid(target)
+        guard !rows.isEmpty else { return }
+        let headerFields = headers.map { title -> NSTextField in
+            let field = NSTextField(labelWithString: title)
+            field.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+            field.textColor = .secondaryLabelColor
+            return field
+        }
+        target.addRow(with: headerFields)
+        for row in rows {
+            let cells = row.enumerated().map { col, text -> NSTextField in
+                let field = NSTextField(labelWithString: text)
+                field.textColor = .labelColor
+                field.font = col == 0
+                    ? .systemFont(ofSize: NSFont.smallSystemFontSize)
+                    : .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+                return field
+            }
+            target.addRow(with: cells)
+        }
+        for col in 1..<target.numberOfColumns {
+            target.column(at: col).xPlacement = .trailing
         }
     }
 }

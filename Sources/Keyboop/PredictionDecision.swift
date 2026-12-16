@@ -22,12 +22,137 @@ enum PredictionDecision {
         case spellcheck = "prediction.spellcheck"
     }
 
+    enum Origin: String, CaseIterable, Hashable {
+        case personalTerm
+        case glossary
+        case fieldContext
+        case incomingReply
+        case learnedHistory
+        case frequencyDict
+        case nextWordPhrases
+        case localModel
+
+        static let precedence: [Origin] = [
+            .personalTerm, .glossary, .fieldContext, .incomingReply,
+            .learnedHistory, .frequencyDict, .nextWordPhrases, .localModel
+        ]
+    }
+
+    struct SourceAttribution: Equatable, Hashable {
+        let primary: Origin
+        let agreeing: Set<Origin>
+
+        var hasMultiSourceAgreement: Bool { agreeing.count > 1 }
+    }
+
     enum Choice: Equatable {
         case skip(Suppression)
         case dictionary(prefix: String, suffix: String)
         case reference(prefix: String, suffix: String, source: PredictionReferenceIndex.Source)
         case personal(prefix: String, suffix: String)
         case model(before: String, prefix: String, contextWord: String)
+
+        func origin(for trigger: Trigger) -> Origin? {
+            switch self {
+            case .skip: return nil
+            case .dictionary:
+                if case .nextWord = trigger { return .nextWordPhrases }
+                return .frequencyDict
+            case let .reference(_, _, source):
+                switch source {
+                case .personalDictionary: return .personalTerm
+                case .glossary: return .glossary
+                case .field: return .fieldContext
+                case .reply: return .incomingReply
+                }
+            case .personal: return .learnedHistory
+            case .model: return .localModel
+            }
+        }
+    }
+
+    /// Assigns one primary source by fixed precedence and detects agreeing fast sources
+    /// without altering routing or double-counting impressions.
+    static func attribute(_ choice: Choice, trigger: Trigger, before rawBefore: String, after: String,
+                          startsAtFieldStart: Bool, endsAtFieldEnd: Bool = true,
+                          index: @autoclosure () -> WordCompletionIndex,
+                          next: @autoclosure () -> NextWordIndex?,
+                          references: @autoclosure () -> PredictionReferenceIndex? = nil,
+                          useFieldReferences: Bool = false,
+                          personal: @autoclosure () -> PersonalPredictionHistory? = nil,
+                          preparedNextWord: String? = nil,
+                          resolvedSuffix: String? = nil) -> SourceAttribution? {
+        guard let initialOrigin = choice.origin(for: trigger) else { return nil }
+        let prefix: String
+        let suffix: String
+        switch choice {
+        case .skip: return nil
+        case let .dictionary(p, s), let .reference(p, s, _), let .personal(p, s):
+            prefix = p
+            suffix = s
+        case let .model(_, p, _):
+            guard let resolvedSuffix, !resolvedSuffix.isEmpty else {
+                return SourceAttribution(primary: initialOrigin, agreeing: [initialOrigin])
+            }
+            prefix = p
+            suffix = resolvedSuffix
+        }
+
+        var agreeing: Set<Origin> = [initialOrigin]
+        let before = rawBefore.replacingOccurrences(of: "\u{00A0}", with: " ")
+        let targetKey = WordCompletionIndex.key(prefix + suffix)
+
+        switch trigger {
+        case let .completion(useContext):
+            let preceding = prefix.isEmpty ? before : String(before.dropLast(prefix.count))
+            let preferred = useContext ? next()?.predict(before: preceding, startsAtFieldStart: startsAtFieldStart) : nil
+            if let preferred, WordCompletionIndex.key(preferred) == targetKey {
+                agreeing.insert(.nextWordPhrases)
+            }
+            if initialOrigin != .frequencyDict,
+               let dictSuffix = index().suffix(for: prefix, preferredWord: preferred),
+               WordCompletionIndex.key(prefix + dictSuffix) == targetKey {
+                agreeing.insert(.frequencyDict)
+            }
+            if initialOrigin != .learnedHistory, let personal = personal(), !PredictionReferenceIndex.isInsideCode(before) {
+                let context = useContext ? PersonalPredictionObservation.context(before: preceding,
+                                                                                 startsAtFieldStart: startsAtFieldStart) : []
+                if let histSuffix = personal.completion(for: prefix, after: context),
+                   WordCompletionIndex.key(prefix + histSuffix) == targetKey {
+                    agreeing.insert(.learnedHistory)
+                }
+            }
+            if initialOrigin != .glossary && initialOrigin != .fieldContext,
+               let references = references(), useFieldReferences || !references.isEmpty,
+               !PredictionReferenceIndex.isInsideCode(before) {
+                if case let .suggestion(refSuffix, refSource) = references.lookup(prefix: prefix, before: before, after: after,
+                                                                                  startsAtFieldStart: startsAtFieldStart,
+                                                                                  endsAtFieldEnd: endsAtFieldEnd,
+                                                                                  useField: useFieldReferences),
+                   WordCompletionIndex.key(prefix + refSuffix) == targetKey {
+                    agreeing.insert(refSource == .glossary ? .glossary : .fieldContext)
+                }
+            }
+        case .nextWord:
+            if initialOrigin != .nextWordPhrases,
+               let nextWord = preparedNextWord ?? next()?.predict(before: before, startsAtFieldStart: startsAtFieldStart),
+               WordCompletionIndex.key(nextWord) == targetKey {
+                agreeing.insert(.nextWordPhrases)
+            }
+            if initialOrigin != .learnedHistory, before.last == " ", before.dropLast().last?.isWhitespace == false,
+               let personal = personal(), !PredictionReferenceIndex.isInsideCode(before) {
+                let context = PersonalPredictionObservation.context(before: before, startsAtFieldStart: startsAtFieldStart)
+                if let histWord = personal.nextWord(after: context),
+                   WordCompletionIndex.key(histWord) == targetKey {
+                    agreeing.insert(.learnedHistory)
+                }
+            }
+        case .infill:
+            break
+        }
+
+        let primary = Origin.precedence.first(where: { agreeing.contains($0) }) ?? initialOrigin
+        return SourceAttribution(primary: primary, agreeing: agreeing)
     }
 
     /// A matching typed burst can turn a next-word suggestion into a personal

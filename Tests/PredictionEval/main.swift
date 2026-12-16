@@ -44,6 +44,57 @@ do {
                 print(fields.joined(separator: "\t"))
             }
         }
+        let telemetryURL = url.deletingLastPathComponent().appendingPathComponent(PredictionUsageStore.breakdownFilename)
+        if FileManager.default.fileExists(atPath: telemetryURL.path) {
+            print("")
+            print("period\tstatus\tprofile\tmodel\tlanguage\ttask\ttrigger\tsource\tshown\tmulti_source_agreed"
+                  + "\taccepted_primary\taccepted_alt\tswitched_away\tunconfirmed\tundone\tsaved_keys\tnet_saved_keys"
+                  + "\tkey_show_p50_ms\tkey_show_p95_ms\tkey_show_p99_ms\tcompute_p95_ms\tnext_key_p50_ms\tlate_%"
+                  + "\tno_candidate\tlow_confidence\ttimed_out\tmodel_not_ready\ttyping_cancelled\tno_room"
+                  + "\tdismissed_esc\tmanual_match\tdiverged\tunknown")
+            do {
+                let archive = try PredictionUsageStore.readTelemetry(telemetryURL)
+                let byID = Dictionary(uniqueKeysWithValues: archive.periods.map { ($0.periodID, $0) })
+                let snapshot = PredictionUsageStore.Snapshot(builds: builds, breakdowns: byID, telemetryCorrupted: false)
+                func fmtMS(_ ms: Int?) -> String {
+                    ms.map { $0 > PredictionTelemetry.LatencyHistogram.maxMS
+                        ? ">\(PredictionTelemetry.LatencyHistogram.maxMS)" : String($0) } ?? "-"
+                }
+                for build in builds {
+                    switch snapshot.breakdown(for: build.id) {
+                    case .unavailable:
+                        print("\(build.id)\tunavailable\t-\t-\t-\t-\t-\t-\t0\t0\t0\t0\t0\t0\t0\t0\t0\t-\t-\t-\t-\t-\t-\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0")
+                    case .corrupted:
+                        print("\(build.id)\tcorrupted\t-\t-\t-\t-\t-\t-\t0\t0\t0\t0\t0\t0\t0\t0\t0\t-\t-\t-\t-\t-\t-\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0")
+                    case let .available(period), let .incomplete(period):
+                        let statusLabel: String
+                        if case .incomplete = snapshot.breakdown(for: build.id) { statusLabel = "incomplete" }
+                        else { statusLabel = "available" }
+                        for entry in period.slices {
+                            let k = entry.key
+                            let m = entry.metrics
+                            let row = [
+                                build.id, statusLabel, k.profile.rawValue, k.model.rawValue,
+                                k.language.rawValue, k.task.rawValue, k.trigger.rawValue, k.source.rawValue,
+                                String(m.shown), String(m.multiSourceAgreed),
+                                String(m.acceptedAsPrimary), String(m.acceptedAsAlternate), String(m.switchedAwayAccepted),
+                                String(m.unconfirmedAccepts), String(m.undone), String(m.saved), String(m.netSaved),
+                                fmtMS(m.keyToFirstShow.p50MS), fmtMS(m.keyToFirstShow.p95MS), fmtMS(m.keyToFirstShow.p99MS),
+                                fmtMS(m.computeToReady.p95MS), fmtMS(m.timeToNextKey.p50MS), number(m.latePercent),
+                                String(m.outcome(.noCandidate)), String(m.outcome(.lowConfidence)),
+                                String(m.outcome(.timedOut)), String(m.outcome(.modelNotReady)),
+                                String(m.outcome(.typingCancelled)), String(m.outcome(.noRoom)),
+                                String(m.outcome(.dismissedEsc)), String(m.outcome(.manualTypedMatch)),
+                                String(m.outcome(.diverged)), String(m.outcome(.unknown))
+                            ]
+                            print(row.joined(separator: "\t"))
+                        }
+                    }
+                }
+            } catch {
+                print("-\tcorrupted\t-\t-\t-\t-\t-\t-\t0\t0\t0\t0\t0\t0\t0\t0\t0\t-\t-\t-\t-\t-\t-\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0")
+            }
+        }
         exit(0)
     }
     let mode = args.first.flatMap(Mode.init(rawValue:))
