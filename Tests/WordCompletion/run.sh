@@ -13,3 +13,4 @@ swiftc -O -swift-version 5 -module-cache-path "$test_dir/modules" \
   Sources/Keyboop/{WordCompletionIndex,PredictionReferenceIndex,ReplyMessageText,ReplyChatSurface,ReplyMessageReader,ReplyMessageOCR,PredictionPhrase,WordCompletionRequest}.swift \
   Tests/ReplyMessages/main.swift -o "$test_dir/reply-tests"
 "$test_dir/reply-tests"
+python3 Tests/WordCompletion/test_import_dictionaries.py
