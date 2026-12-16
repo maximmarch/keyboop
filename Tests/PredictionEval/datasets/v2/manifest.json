@@ -1,0 +1,287 @@
+{
+  "dataset_version": "2.0.0",
+  "schema_version": "2.0",
+  "created_at": "2026-12-17",
+  "provenance": "Freshly authored synthetic original realistic corpus constructed specifically for Keyboop Task 1.3. Zero personal user messages, zero user history, zero external scraped private text, and zero overlap with tools/next-word-phrases.json, prior Tests/PredictionEval fixtures, or spec.md open regression examples.",
+  "license": "Project-internal synthetic evaluation benchmark (same license terms as Keyboop repository)",
+  "holdout_policy": "holdout_sealed.json is strictly sealed before parameter/threshold tuning. Do not open, inspect, or iterate on holdout_sealed.json during Stages 2-3 development or calibration. If holdout errors are ever disclosed for re-tuning, author a fresh independent holdout set.",
+  "builder_script": "Tests/PredictionEval/datasets/build_dataset.py",
+  "builder_sha256": "836f66f71a377e6d45599997a03daa6851d809c65953c4787f3c49c17363a9ff",
+  "anti_leakage_checked_sources_sha256": {
+    "tools/next-word-phrases.json": "b95d5f047262cda0289b698b13fe9ff99b5bc701e9318427d402707ac50e2311",
+    "Sources/Keyboop/Resources/prediction_benchmark.json": "293afec1956e249b2b2afebd863a78140a3b8145a639a4cc4ed426071cea522a",
+    "Tests/PredictionEval/completion_holdout.json": "20e21665504db55bb43625d6f11effe5dd431343b2b16a9f4ffa3b56b977cad6",
+    "Tests/PredictionEval/completion_traces.json": "bf7d7a735536dd541e18ea0731d346735c208914f949dd933d2fd05501965d0c",
+    "Tests/PredictionEval/model_holdout.json": "587af3f39e0cfabb661287b425ecd2204d7dfbd5ccf2ee4dc6d110766e5a6e97",
+    "Tests/PredictionEval/pipeline_traces.json": "9d8fdf573db531d00db1f956f6434df584aa579b7d01e000bd727b855b233ca1",
+    "Tests/PredictionEval/gap_holdout.json": "ec4fe8b5c7764384eb350e48272e9ecf5c774c22569c1209ca6774747868b1f3",
+    "Tests/PredictionEval/infill_traces.json": "ae9291df5dc2f6d9136fa32090a5163b542abd24e9d51e816887b6a94022f691"
+  },
+  "stats": {
+    "total_positions": 1800,
+    "total_passages": 232,
+    "positions_in_passages": 1160,
+    "overall_by_language_task": {
+      "en": {
+        "abstain": 60,
+        "completion": 120,
+        "next_word": 120
+      },
+      "ru": {
+        "abstain": 240,
+        "completion": 480,
+        "next_word": 480
+      },
+      "ru_en": {
+        "abstain": 60,
+        "completion": 120,
+        "next_word": 120
+      }
+    },
+    "ru_by_domain_task": {
+      "assistant": {
+        "abstain": 60,
+        "completion": 120,
+        "next_word": 120
+      },
+      "everyday": {
+        "abstain": 60,
+        "completion": 120,
+        "next_word": 120
+      },
+      "messaging": {
+        "abstain": 60,
+        "completion": 120,
+        "next_word": 120
+      },
+      "work": {
+        "abstain": 60,
+        "completion": 120,
+        "next_word": 120
+      }
+    },
+    "abstain_kinds": {
+      "forbid": 140,
+      "low_utility": 220
+    },
+    "phenomena_counts": {
+      "abbreviation": 37,
+      "adjective": 11,
+      "adverb": 6,
+      "agreement": 49,
+      "ambiguous_prefix": 81,
+      "brand": 84,
+      "case_acc": 313,
+      "case_dat": 47,
+      "case_gen": 283,
+      "case_ins": 51,
+      "case_nom": 57,
+      "case_prep": 60,
+      "casing": 121,
+      "cli_flag": 3,
+      "collocation": 55,
+      "double_space": 17,
+      "email": 1,
+      "en_to_ru": 91,
+      "file_path": 8,
+      "finished_word": 26,
+      "fused_word": 18,
+      "gender_f": 175,
+      "gender_m": 190,
+      "gender_n": 64,
+      "homonymy": 39,
+      "noun": 62,
+      "number_pl": 242,
+      "number_sg": 57,
+      "open_slot": 139,
+      "preposition": 206,
+      "proper_name": 31,
+      "rare_word": 22,
+      "right_text": 16,
+      "ru_to_en": 164,
+      "secure_field": 5,
+      "tech_term": 93,
+      "typo": 23,
+      "url": 23,
+      "verb_aspect": 153,
+      "verb_conjugation": 77,
+      "verb_gerund": 9,
+      "verb_inf": 15,
+      "verb_tense": 12,
+      "window_switched": 1,
+      "yo": 82
+    },
+    "splits": {
+      "dev": {
+        "total_positions": 900,
+        "passages": 116,
+        "families": 254,
+        "documents": 436,
+        "by_language_task": {
+          "en": {
+            "abstain": 30,
+            "completion": 60,
+            "next_word": 60
+          },
+          "ru": {
+            "abstain": 120,
+            "completion": 240,
+            "next_word": 240
+          },
+          "ru_en": {
+            "abstain": 30,
+            "completion": 60,
+            "next_word": 60
+          }
+        },
+        "ru_by_domain_task": {
+          "assistant": {
+            "abstain": 30,
+            "completion": 60,
+            "next_word": 60
+          },
+          "everyday": {
+            "abstain": 30,
+            "completion": 60,
+            "next_word": 60
+          },
+          "messaging": {
+            "abstain": 30,
+            "completion": 60,
+            "next_word": 60
+          },
+          "work": {
+            "abstain": 30,
+            "completion": 60,
+            "next_word": 60
+          }
+        },
+        "abstain_kinds": {
+          "forbid": 68,
+          "low_utility": 112
+        }
+      },
+      "calibration": {
+        "total_positions": 450,
+        "passages": 58,
+        "families": 155,
+        "documents": 218,
+        "by_language_task": {
+          "en": {
+            "abstain": 15,
+            "completion": 30,
+            "next_word": 30
+          },
+          "ru": {
+            "abstain": 60,
+            "completion": 120,
+            "next_word": 120
+          },
+          "ru_en": {
+            "abstain": 15,
+            "completion": 30,
+            "next_word": 30
+          }
+        },
+        "ru_by_domain_task": {
+          "assistant": {
+            "abstain": 15,
+            "completion": 30,
+            "next_word": 30
+          },
+          "everyday": {
+            "abstain": 15,
+            "completion": 30,
+            "next_word": 30
+          },
+          "messaging": {
+            "abstain": 15,
+            "completion": 30,
+            "next_word": 30
+          },
+          "work": {
+            "abstain": 15,
+            "completion": 30,
+            "next_word": 30
+          }
+        },
+        "abstain_kinds": {
+          "forbid": 36,
+          "low_utility": 54
+        }
+      },
+      "holdout": {
+        "total_positions": 450,
+        "passages": 58,
+        "families": 155,
+        "documents": 218,
+        "by_language_task": {
+          "en": {
+            "abstain": 15,
+            "completion": 30,
+            "next_word": 30
+          },
+          "ru": {
+            "abstain": 60,
+            "completion": 120,
+            "next_word": 120
+          },
+          "ru_en": {
+            "abstain": 15,
+            "completion": 30,
+            "next_word": 30
+          }
+        },
+        "ru_by_domain_task": {
+          "assistant": {
+            "abstain": 15,
+            "completion": 30,
+            "next_word": 30
+          },
+          "everyday": {
+            "abstain": 15,
+            "completion": 30,
+            "next_word": 30
+          },
+          "messaging": {
+            "abstain": 15,
+            "completion": 30,
+            "next_word": 30
+          },
+          "work": {
+            "abstain": 15,
+            "completion": 30,
+            "next_word": 30
+          }
+        },
+        "abstain_kinds": {
+          "forbid": 36,
+          "low_utility": 54
+        }
+      }
+    }
+  },
+  "files": {
+    "dev.json": {
+      "bytes": 703192,
+      "positions": 900,
+      "passages": 116,
+      "sealed": false,
+      "sha256": "a5b35d6cd02900931d0c9bfa43ddfa5a276c8362394c713a0a8108b9f50a4306"
+    },
+    "calibration.json": {
+      "bytes": 368359,
+      "positions": 450,
+      "passages": 58,
+      "sealed": false,
+      "sha256": "7bb55780c0fc4fbcc664236c1b763fb8e007dada038362b8e7b235d6357f1fb1"
+    },
+    "holdout_sealed.json": {
+      "bytes": 358268,
+      "positions": 450,
+      "passages": 58,
+      "sealed": true,
+      "sha256": "16eed9aca104a6d2dc7f78fe7dfe38955ab206c1be01597024e1b0e3f3d3133a"
+    }
+  }
+}
