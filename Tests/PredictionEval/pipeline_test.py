@@ -69,6 +69,62 @@ for group in ("personal-future", "personal-copy", "personal-document", "personal
     row = results["pipeline-history", group]
     assert row["cases"] == "1" and row["history_shows"] == "0", row
 
+# Task 1.4: v2 benchmark CLI, sealed-holdout guard, per-position dump, and sequential replay checks
+with TemporaryDirectory() as v2_dir:
+    v2_tmp = Path(v2_dir)
+    sealed_named = v2_tmp / "synthetic_holdout_case.json"
+    sealed_named.write_text(json.dumps({
+        "schema_version": "2.0", "dataset_version": "2.0.0", "split": "dev",
+        "sealed": False, "passages": [], "positions": []
+    }))
+    proc_named = subprocess.run(command + ["--v2-eval", str(sealed_named)], cwd=root, capture_output=True, text=True)
+    assert proc_named.returncode != 0, "must refuse *holdout* filename without --allow-sealed-holdout"
+
+    sealed_flag = v2_tmp / "renamed_dataset.json"
+    sealed_flag.write_text(json.dumps({
+        "schema_version": "2.0", "dataset_version": "2.0.0", "split": "holdout",
+        "sealed": True, "passages": [], "positions": []
+    }))
+    proc_flag = subprocess.run(command + ["--v2-eval", str(sealed_flag)], cwd=root, capture_output=True, text=True)
+    assert proc_flag.returncode != 0, "must refuse sealed=true without --allow-sealed-holdout"
+
+    proc_override = subprocess.run(
+        command + ["--v2-eval", str(sealed_flag), "--allow-sealed-holdout"],
+        cwd=root, capture_output=True, text=True
+    )
+    assert proc_override.returncode == 0, proc_override.stderr
+
+    json_out = v2_tmp / "v2_dev_report.json"
+    pos_out = v2_tmp / "v2_dev_positions.tsv"
+    v2_dev = root / "Tests/PredictionEval/datasets/v2/dev.json"
+    v2_stdout = subprocess.check_output(
+        command + ["--v2-eval", str(v2_dev), "--speed", "200", "--policy", "baseline",
+                   "--json-out", str(json_out), "--positions-out", str(pos_out)],
+        cwd=root, text=True
+    )
+    assert "sim_net_per_1000_chars" in v2_stdout and "editor_measured_p95_ms" in v2_stdout
+    v2_json = json.loads(json_out.read_text(encoding="utf-8"))
+    assert v2_json["datasetSplit"] == "dev" and v2_json["speed"] == "200ms"
+    assert v2_json["latencyMeasurementSource"] == "simulated_cli"
+    assert v2_json["readyTimeMS"] > 0 and v2_json["peakRSSMB"] > 0
+    assert len(v2_json["positions"]) == 900
+    strat_by_group = {row["group"]: row for row in v2_json["stratified"]}
+    for required_group in ("all", "lang:ru", "lang:ru_en", "lang:en",
+                           "task:completion", "task:next_word", "task:abstain",
+                           "abstain_kind:forbid", "abstain_kind:low_utility"):
+        assert required_group in strat_by_group, required_group
+    all_strat = strat_by_group["all"]
+    assert all_strat["totalPositions"] == 900 and all_strat["positives"] == 720 and all_strat["negatives"] == 180
+    assert all_strat["candidateAvailable"] >= all_strat["hit3Exact"] >= all_strat["top1Exact"], all_strat
+    passage_by_group = {row["group"]: row for row in v2_json["passageSummaries"]}
+    all_passages = passage_by_group["all"]
+    assert all_passages["passages"] == 116 and all_passages["targetChars"] > 0
+    assert all_passages.get("editorMeasuredP95MS") is None
+    assert 0.0 <= all_passages["lateRatePercent"] <= 100.0, all_passages
+    assert 0.0 <= all_passages["cancelRatePercent"] <= 100.0, all_passages
+    pos_lines = pos_out.read_text(encoding="utf-8").splitlines()
+    assert len(pos_lines) == 901, len(pos_lines)
+
 
 class ModelServer(BaseHTTPRequestHandler):
     prompts = []
