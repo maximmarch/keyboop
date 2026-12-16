@@ -337,7 +337,8 @@ def truncate_context_safely(
     if budget <= 0:
         return None, {"budget": budget, "reason": "zero_budget"}
 
-    # Protected tail: active prefix (and its immediate leading space if present), or last word + trailing space.
+    # Protected tail: active prefix (and its immediate leading space if present),
+    # or last context word + any trailing punctuation + trailing space.
     if completing and before.endswith(context_word):
         prefix_start = len(before) - len(context_word)
         if prefix_start > 0 and before[prefix_start - 1] == " ":
@@ -345,7 +346,11 @@ def truncate_context_safely(
         else:
             protected_start = prefix_start
     else:
-        protected_start = max(0, len(before) - (len(context_word) + 1))
+        idx = before.rfind(context_word)
+        if idx >= 0:
+            protected_start = idx
+        else:
+            protected_start = max(0, len(before) - (len(context_word) + 1))
 
     protected_tail = before[protected_start:]
     tail_tokens = len(tokenize_fn(protected_tail))
@@ -583,13 +588,22 @@ def run_self_test() -> int:
     bad_repeat = extract_completion_from_stream(ruto_comp, "согласовасогласования", [(0, 42, -0.1)], complete=True)
     assert not bad_repeat["ok"] and bad_repeat["repeated_prefix"]
 
-    # 4. 128-token safe left truncation (never truncates active prefix)
+    # 4. 128-token safe left truncation (never truncates active prefix or punctuated tail word)
     approx_tok = lambda s: re.findall(r"\S+\s*|\s+", s)
     long_text = " ".join(f"слово{i}" for i in range(140)) + " согласова"
     trimmed, meta = truncate_context_safely(long_text, "согласова", True, approx_tok, model_max_ctx=128)
     assert trimmed is not None and trimmed.endswith(" согласова")
     assert meta["truncated"] and meta["final_tokens"] <= 106
     assert len(approx_tok(trimmed)) <= 106
+
+    # Punctuated next-word truncation must preserve the entire last word + punctuation + trailing space.
+    long_punct = " ".join(f"слово{i}" for i in range(140)) + " Готово. "
+    trimmed_punct, meta_punct = truncate_context_safely(long_punct, "Готово", False, approx_tok, model_max_ctx=128)
+    assert trimmed_punct is not None and trimmed_punct.endswith("Готово. "), trimmed_punct
+    assert meta_punct["truncated"] and meta_punct["final_tokens"] <= 106
+    # Even when budget (=1) only fits the protected tail, the last word must never be sliced mid-word.
+    tight_punct, _ = truncate_context_safely(long_punct, "Готово", False, approx_tok, model_max_ctx=23, reserve_gen_tokens=20, reserve_special_tokens=2)
+    assert tight_punct == "Готово. ", tight_punct
 
     print("ruto_probe --self-test: GGUF v2 parser, trailing-delimiter adapter, 13 edge cases, leak guards, and 128-token truncation PASSED")
     return 0

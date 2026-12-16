@@ -179,8 +179,8 @@ Run these direct commands (no shell wrappers; stores weights ONLY in `/tmp/keybo
 ### 4.1 Prepare Directory & Reuse Already-Local Queue A Weights (Read-Only Symlink or Direct Path)
 
 Already present on this Mac (do **not** modify):
-- `/Users/maximmarchuk/Library/Application Support/Keyboop/prediction-models/qwen3-0.6b-base-q4_k_m.gguf` (`396,704,512` B, expected SHA-256 `218d3f063193b40008d4e63d90cf83e7dc6d33a8c6c1c647589f868a8fc74492`)
-- `/Users/maximmarchuk/Library/Application Support/Keyboop/prediction-models/gemma-4-E2B-it-Q4_K_M.gguf` (`3,427,880,384` B, expected SHA-256 `71e6e8cb64a76da1a734fb8f6ba389d2784950d9902f5e87244fca0a15190c94`)
+- `~/Library/Application Support/Keyboop/prediction-models/qwen3-0.6b-base-q4_k_m.gguf` (`396,704,512` B, expected SHA-256 `218d3f063193b40008d4e63d90cf83e7dc6d33a8c6c1c647589f868a8fc74492`)
+- `~/Library/Application Support/Keyboop/prediction-models/gemma-4-E2B-it-Q4_K_M.gguf` (`3,427,880,384` B, expected SHA-256 `71e6e8cb64a76da1a734fb8f6ba389d2784950d9902f5e87244fca0a15190c94`)
 
 ### 4.2 Download Missing GGUFs into `/tmp/keyboop-eval-models/`
 
