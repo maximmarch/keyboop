@@ -115,6 +115,7 @@ final class WordCompletion {
         var usesTerm = false
         var binding: Binding?
         var alternatives: [String] = []
+        var alternativeSources: [PredictionTelemetry.Source] = []
         var choice: Int?
         var marker: String {
             guard let choice, alternatives.count > 1 else { return "" }
@@ -126,6 +127,20 @@ final class WordCompletion {
         var displayedSuffix = ""
         var typedRevision = ""
         var usageLanguage: PredictionUsage.Language?
+        var telemetryAttribution: PredictionTelemetry.SourceAttribution? = nil
+        var currentSource: PredictionTelemetry.Source = .none
+        var modelCategory: PredictionTelemetry.ModelCategory = .none
+        var telemetryLanguage: PredictionTelemetry.Language? = nil
+        var telemetryCorrelationID: UInt64? = nil
+        var readyUptime: TimeInterval? = nil
+    }
+
+    enum InvalidationReason {
+        case unknown
+        case typingCancelled
+        case accepted
+        case superseded
+        case dismissedEsc
     }
 
     enum Insertion {
@@ -183,6 +198,7 @@ final class WordCompletion {
         let saved: Int
         let acceptedUptime: TimeInterval
         let acceptedAt = Date()
+        let telemetryToken: PredictionTelemetry.UndoToken?
     }
     private var pendingUndo: UndoObservation?
     private var undoAtKeyDown: UndoObservation?
@@ -195,10 +211,18 @@ final class WordCompletion {
     private var pendingTail: TypedTail?
     private var keySeed: TypedTail?
     private var overlay: NSPanel?
+    private let telemetry = PredictionTelemetry.SessionTracker(store: .shared)
+    private var activeOpportunityID: UInt64?
+    private var activeOpportunityTrigger: PredictionTelemetry.Trigger = .auto
+    private var escProbeActive = false
+    private var didObserveAllowedTyping = false
     var hasSuggestion: Bool { suggestion != nil || pendingTail != nil }
     var canDismiss: Bool {
-        if let visible = suggestion ?? pendingTail?.original { return visible.isCurrent }
-        return manualLookup?.isCurrent == true
+        let dismissable: Bool
+        if let visible = suggestion ?? pendingTail?.original { dismissable = visible.isCurrent }
+        else { dismissable = manualLookup?.isCurrent == true }
+        if dismissable { escProbeActive = true }
+        return dismissable
     }
 
     private struct PersonalAnchor {
@@ -227,16 +251,33 @@ final class WordCompletion {
     private var personalForward = ""
 
     func invalidate() {
-        clearRequest()
+        let reason: InvalidationReason = escProbeActive ? .dismissedEsc : .unknown
+        invalidate(reason: reason)
+    }
+
+    func dismissByEscape() {
+        invalidate(reason: .dismissedEsc)
+    }
+
+    func invalidate(reason: InvalidationReason) {
+        escProbeActive = false
+        clearRequest(reason: reason)
         keySeed = nil
         if overlay?.isVisible == true { overlay?.orderOut(nil) }
+    }
+
+    func cancelPostShowTracking() {
+        telemetry.recordFocusLossOrSilence()
+        activeOpportunityID = nil
     }
 
     func resetInferenceContext() {
         lastUsageKeyTime = nil
         pendingUndo = nil
         undoRead?.cancel()
-        invalidate()
+        invalidate(reason: .unknown)
+        telemetry.recordFocusLossOrSilence()
+        activeOpportunityID = nil
         cancelPersonalLearningContext()
         worker.async { [weak self] in self?.inferenceContext = nil }
     }
@@ -287,11 +328,51 @@ final class WordCompletion {
         return id
     }
 
-    private func clearRequest() {
+    private static func telemetryTask(for trigger: Trigger) -> PredictionTelemetry.Task {
+        switch trigger {
+        case .completion: return .completion
+        case .nextWord: return .nextWord
+        case .infill: return .infill
+        }
+    }
+
+    private static func telemetrySource(for origin: PredictionDecision.Origin?) -> PredictionTelemetry.Source {
+        guard let origin else { return .none }
+        return PredictionTelemetry.Source(rawValue: origin.rawValue) ?? .none
+    }
+
+    private static func telemetryAttribution(for attribution: PredictionDecision.SourceAttribution?) -> PredictionTelemetry.SourceAttribution? {
+        guard let attribution else { return nil }
+        let sources = attribution.agreeing.compactMap { PredictionTelemetry.Source(rawValue: $0.rawValue) }
+        return PredictionTelemetry.Source.attribute(sources)
+    }
+
+    private static func telemetryModelCategory(modelID: String?, hasAPIKey: Bool) -> PredictionTelemetry.ModelCategory {
+        if !hasAPIKey && modelID == nil { return .externalServer }
+        return PredictionTelemetry.ModelCategory.classify(modelID: modelID, usesExternalServer: false, enabled: true)
+    }
+
+    private func clearRequest(reason: InvalidationReason = .unknown) {
         // The tap has already consumed these switches. If cancelled before
         // display, charge their actions without claiming a successful cycle.
         let outstanding = manualLookup == nil ? pendingCycles : 1 + queuedCommands
-        chargeUnshown(outstanding, language: suggestion?.usageLanguage ?? originLanguage)
+        chargeUnshown(outstanding, language: suggestion?.usageLanguage ?? originLanguage,
+                      suggestion: suggestion)
+        if let oppID = activeOpportunityID {
+            switch reason {
+            case .dismissedEsc:
+                telemetry.recordDismissEsc(correlationID: oppID)
+                activeOpportunityID = nil
+            case .typingCancelled:
+                telemetry.recordUnshownOutcome(.typingCancelled, correlationID: oppID, isLate: true)
+                activeOpportunityID = nil
+            case .unknown:
+                telemetry.recordFocusLossOrSilence(correlationID: oppID)
+                activeOpportunityID = nil
+            case .accepted, .superseded:
+                break
+            }
+        }
         request?.cancel()
         request = nil
         lookupBinding = nil
@@ -312,12 +393,16 @@ final class WordCompletion {
     // The event tap calls these around a physical key. Only input that survives all hotkeys,
     // layout fixes and snippet handling reaches continueTyping.
     func beginUsageAcceptance() {
+        escProbeActive = false
         lastUsageKeyTime = ProcessInfo.processInfo.systemUptime
         pendingUndo = nil
         undoRead?.cancel()
     }
 
     func beginKeyDown() {
+        escProbeActive = false
+        didObserveAllowedTyping = false
+        telemetry.recordNextKeyTiming(at: ProcessInfo.processInfo.systemUptime)
         lastUsageKeyTime = nil
         undoRead?.cancel()
         undoRead = nil
@@ -328,14 +413,18 @@ final class WordCompletion {
         if typingTrigger != nil, keySeed == nil {
             keyLookup = request
         } else {
-            clearRequest()
+            clearRequest(reason: keySeed != nil ? .superseded : .unknown)
         }
     }
 
     func endKeyDown() {
         undoAtKeyDown = nil
         // A shortcut, edit or navigation key never advances a pending text lookup.
-        if let keyLookup, request === keyLookup { invalidate() }
+        if let keyLookup, request === keyLookup { invalidate(reason: .typingCancelled) }
+        if !didObserveAllowedTyping && (keySeed != nil || suggestion == nil) {
+            telemetry.recordFocusLossOrSilence()
+            if suggestion == nil && pendingTail == nil { activeOpportunityID = nil }
+        }
         if personalLearningEnabled && !didPassPersonalKey { cancelPersonalLearningContext() }
         keySeed = nil
         if suggestion == nil && pendingTail == nil && overlay?.isVisible == true { overlay?.orderOut(nil) }
@@ -434,11 +523,26 @@ final class WordCompletion {
     }
 
     func continueTyping(_ characters: String, isEligible: @escaping (Trigger) -> Bool) -> Bool {
-        guard var tail = keySeed, !tail.original.trigger.isInfill, !characters.isEmpty,
+        guard !characters.isEmpty else { return false }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard var tail = keySeed, !tail.original.trigger.isInfill,
               tail.original.isCurrent,
-              isEligible(tail.original.trigger) else { return false }
+              isEligible(tail.original.trigger) else {
+            if isEligible(.completion(useContext: false)) || isEligible(.nextWord) {
+                didObserveAllowedTyping = true
+                telemetry.observeAllowedCharacter(characters, at: now)
+            }
+            return false
+        }
+        didObserveAllowedTyping = true
         tail.typed += characters
-        guard let remainder = PredictionPhrase.remaining(tail.original.suffix, afterTyping: tail.typed) else { return false }
+        guard let remainder = PredictionPhrase.remaining(tail.original.suffix, afterTyping: tail.typed) else {
+            telemetry.observeAllowedCharacter(characters, at: now)
+            return false
+        }
+        if let oppID = tail.original.telemetryCorrelationID {
+            telemetry.recordPartialTyped(correlationID: oppID, characters: characters, newRemainder: remainder, at: now)
+        }
         keySeed = nil
         pendingTail = tail
         let current = WordCompletionRequest()
@@ -447,6 +551,11 @@ final class WordCompletion {
         worker.asyncAfter(deadline: .now() + .milliseconds(15)) { [weak self] in
             var advanced = Self.readAdvanced(expected.original, inserted: expected.typed, remainder: remainder, request: current)
             advanced?.usageLanguage = expected.original.usageLanguage
+            advanced?.telemetryCorrelationID = expected.original.telemetryCorrelationID
+            advanced?.telemetryAttribution = expected.original.telemetryAttribution
+            advanced?.currentSource = expected.original.currentSource
+            advanced?.modelCategory = expected.original.modelCategory
+            advanced?.telemetryLanguage = expected.original.telemetryLanguage
             let next = advanced
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.request === current else { return }
@@ -454,7 +563,7 @@ final class WordCompletion {
                 let accept = self.deferredAccept
                 self.deferredAccept = nil
                 guard let next, self.present(next, request: current, isEligible: { isEligible(next.trigger) }) else {
-                    self.invalidate()
+                    self.invalidate(reason: .unknown)
                     return
                 }
                 // A queued Tab refers to the previously visible text. A personal
@@ -476,26 +585,88 @@ final class WordCompletion {
         var displayed = candidate
         guard show(&displayed) else {
             PredictionDiagnostic.shared.record("prediction.noRoom")
+            if displayed.field.pid != ProcessInfo.processInfo.processIdentifier,
+               displayed.telemetryCorrelationID == nil,
+               let oppID = activeOpportunityID {
+                let lang = PredictionTelemetry.Language.classify(prefix: displayed.prefix, suffix: displayed.suffix,
+                                                                 before: displayed.field.before)
+                telemetry.recordUnshownOutcome(.noRoom, correlationID: oppID, isLate: false,
+                                               language: lang, source: displayed.currentSource)
+                activeOpportunityID = nil
+            }
             return false
         }
         if displayed.field.pid != ProcessInfo.processInfo.processIdentifier {
             displayed.usageLanguage = displayed.usageLanguage ?? suggestion?.usageLanguage
+            displayed.telemetryCorrelationID = displayed.telemetryCorrelationID ?? suggestion?.telemetryCorrelationID
+            displayed.telemetryLanguage = displayed.telemetryLanguage ?? suggestion?.telemetryLanguage
+            displayed.telemetryAttribution = displayed.telemetryAttribution ?? suggestion?.telemetryAttribution
             let visibleText = displayed.trigger.isInfill ? displayed.suffix : displayed.displayedSuffix
-            if displayed.usageLanguage == nil,
-               let language = PredictionUsage.Language.infer(from: displayed.prefix + visibleText, after: displayed.field.before) {
-                displayed.usageLanguage = language
+            if displayed.telemetryCorrelationID == nil {
                 let shownAt = ProcessInfo.processInfo.systemUptime
-                PredictionUsageStore.shared.record(.shown(latencyMS: lastUsageKeyTime.map { (shownAt - $0) * 1000 }),
-                                                   language: language)
+                let v1Language = displayed.usageLanguage ?? PredictionUsage.Language.infer(
+                    from: displayed.prefix + visibleText, after: displayed.field.before)
+                displayed.usageLanguage = v1Language
+                let telLang = displayed.telemetryLanguage ?? PredictionTelemetry.Language.classify(
+                    prefix: displayed.prefix, suffix: visibleText, before: displayed.field.before)
+                displayed.telemetryLanguage = telLang
+                let oppID = activeOpportunityID ?? telemetry.beginOpportunity(
+                    task: Self.telemetryTask(for: displayed.trigger),
+                    trigger: activeOpportunityTrigger,
+                    language: telLang,
+                    profile: .current,
+                    model: displayed.modelCategory,
+                    keyUptime: lastUsageKeyTime,
+                    computeStartUptime: request.computeStartUptime
+                )
+                activeOpportunityID = oppID
+                displayed.telemetryCorrelationID = oppID
+                if let readyAt = displayed.readyUptime {
+                    telemetry.recordCandidateReady(correlationID: oppID, readyUptime: readyAt)
+                }
+                telemetry.recordModelCategory(correlationID: oppID, model: displayed.modelCategory)
+                if manualLookup != nil {
+                    // The preview can be in a different language from its cue (or the
+                    // cue can be numeric). Charge the same language as the display.
+                    telemetry.recordManualRequest(correlationID: oppID, language: telLang,
+                                                  v1Language: v1Language ?? originLanguage)
+                    manualLookup = nil
+                }
+                let fallbackSource: PredictionTelemetry.Source = displayed.currentSource != .none
+                    ? displayed.currentSource
+                    : (Self.telemetryTask(for: displayed.trigger) == .nextWord ? .nextWordPhrases : .frequencyDict)
+                let attribution = displayed.telemetryAttribution
+                    ?? PredictionTelemetry.Source.attribute([fallbackSource])
+                    ?? PredictionTelemetry.SourceAttribution(primary: .frequencyDict, agreeing: [.frequencyDict])
+                displayed.telemetryAttribution = attribution
+                if displayed.currentSource == .none { displayed.currentSource = attribution.primary }
+                telemetry.recordShow(correlationID: oppID, language: telLang,
+                                     task: Self.telemetryTask(for: displayed.trigger),
+                                     trigger: activeOpportunityTrigger,
+                                     attribution: attribution, displayedSuffix: visibleText,
+                                     shownUptime: shownAt, v1Language: v1Language)
+            } else if let oppID = displayed.telemetryCorrelationID,
+                      let attribution = displayed.telemetryAttribution {
+                let telLang = displayed.telemetryLanguage ?? PredictionTelemetry.Language.classify(
+                    prefix: displayed.prefix, suffix: visibleText, before: displayed.field.before)
+                if manualLookup != nil {
+                    telemetry.recordManualRequest(correlationID: oppID, language: telLang,
+                                                  v1Language: displayed.usageLanguage ?? originLanguage)
+                    manualLookup = nil
+                }
+                // Stream updates, partial typing and layout reflows keep the same impression.
+                _ = telemetry.recordShow(correlationID: oppID, language: telLang,
+                                         task: Self.telemetryTask(for: displayed.trigger),
+                                         trigger: activeOpportunityTrigger,
+                                         attribution: attribution, displayedSuffix: visibleText,
+                                         shownUptime: ProcessInfo.processInfo.systemUptime,
+                                         v1Language: displayed.usageLanguage)
             }
-        }
-        if manualLookup != nil {
-            // The preview can be in a different language from its cue (or the
-            // cue can be numeric). Charge the same language as the display.
-            if let language = displayed.usageLanguage ?? originLanguage {
-                PredictionUsageStore.shared.record(.requested, language: language)
-            }
+        } else {
+            // Keyboop's own Settings preview field must never charge v1 or emit telemetry.
             manualLookup = nil
+            telemetry.discardActive()
+            activeOpportunityID = nil
         }
         suggestion = displayed
         typingTrigger = nil
@@ -505,12 +676,24 @@ final class WordCompletion {
     }
 
     private func recordAcceptance(_ candidate: Suggestion, insertion: String) {
-        guard let language = candidate.usageLanguage else { return }
         let saved = PredictionUsage.savedKeys(for: insertion)
-        PredictionUsageStore.shared.record(.accepted(saved: saved), language: language)
+        let acceptedUptime = ProcessInfo.processInfo.systemUptime
+        let token: PredictionTelemetry.UndoToken?
+        if let oppID = candidate.telemetryCorrelationID {
+            token = telemetry.recordAcceptConfirmed(correlationID: oppID, saved: saved,
+                                                    acceptedUptime: acceptedUptime,
+                                                    v1Language: candidate.usageLanguage)
+            if activeOpportunityID == oppID { activeOpportunityID = nil }
+        } else {
+            token = nil
+            if let language = candidate.usageLanguage {
+                PredictionUsageStore.shared.record(.accepted(saved: saved), language: language)
+            }
+        }
+        guard let language = candidate.usageLanguage ?? token?.v1Language else { return }
         let observation = UndoObservation(original: candidate.field,
             rightLimit: candidate.trigger.isInfill ? PredictionPhrase.InfillContext.rightLimit : 12,
-            language: language, saved: saved, acceptedUptime: ProcessInfo.processInfo.systemUptime)
+            language: language, saved: saved, acceptedUptime: acceptedUptime, telemetryToken: token)
         // Uptime bounds undo detection. Keep the wall-clock instant for the
         // original local day even if the next keystroke lands after midnight.
         WeeklyActivity.shared.record(.saved(saved), at: observation.acceptedAt)
@@ -544,7 +727,11 @@ final class WordCompletion {
                     guard let self, self.undoRead === check, !check.isCancelled else { return }
                     self.pendingUndo = nil
                     self.undoRead = nil
-                    PredictionUsageStore.shared.record(.undone(saved: observation.saved), language: observation.language)
+                    if let token = observation.telemetryToken {
+                        _ = self.telemetry.recordUndo(token: token, undoUptime: time)
+                    } else {
+                        PredictionUsageStore.shared.record(.undone(saved: observation.saved), language: observation.language)
+                    }
                     WeeklyActivity.shared.record(.undoSavings(observation.saved, acceptedAt: observation.acceptedAt))
                 }
                 return
@@ -586,6 +773,7 @@ final class WordCompletion {
     func requestSuggestion(pid: pid_t, bundleID: String, useLocalModel: Bool,
                            isEligible: @escaping (Trigger) -> Bool) -> Bool {
         let settings = AppSettings.shared
+        escProbeActive = false
         guard !settings.predictionPaused, !AppHealth.secureInputOn,
               PredictionLength(bundleID: bundleID, adaptive: settings.predictionAdaptiveLength) != .disabled,
               let scope = WebsiteContextProvider.shared.learningScope(in: bundleID) else { return false }
@@ -596,7 +784,7 @@ final class WordCompletion {
         if deferredAccept != nil, let committed = suggestion ?? pendingTail?.original {
             // A switch after the acceptance key cannot mutate its pending selection.
             guard committed.binding == binding, committed.isCurrent, isEligible(committed.trigger) else { return false }
-            chargeUnshown(1, language: committed.usageLanguage)
+            chargeUnshown(1, language: committed.usageLanguage, suggestion: committed)
             return true
         }
         if let visible = suggestion, let request {
@@ -618,6 +806,8 @@ final class WordCompletion {
             guard lookupBinding == binding, lookupBinding?.isCurrent == true else { return false }
             manualLookup = binding
             typingTrigger = nil
+            activeOpportunityTrigger = .manual
+            if let oppID = activeOpportunityID { telemetry.promoteToManual(correlationID: oppID) }
             return true
         }
         let initial: Trigger = command.completion ? .completion(useContext: false) : (command.nextWord ? .nextWord : .infill)
@@ -629,7 +819,7 @@ final class WordCompletion {
     private func cycle(_ original: Suggestion, request: WordCompletionRequest,
                        isEligible: @escaping (Trigger) -> Bool) {
         guard original.alternatives.count > 1, pendingCycles < 8 else {
-            chargeUnshown(1, language: original.usageLanguage)
+            chargeUnshown(1, language: original.usageLanguage, suggestion: original)
             return
         }
         pendingCycles += 1
@@ -639,19 +829,27 @@ final class WordCompletion {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.request === request, var current = self.suggestion else { return }
                 guard let field, current.field.matchesInfill(field), current.alternatives == original.alternatives else {
-                    self.invalidate()
+                    self.invalidate(reason: .unknown)
                     return
                 }
                 let i = ((current.choice ?? 0) + 1) % current.alternatives.count
                 current.field = field
                 current.choice = i
                 current.suffix = current.alternatives[i]
+                if i < current.alternativeSources.count {
+                    current.currentSource = current.alternativeSources[i]
+                }
                 guard self.present(current, request: request, isEligible: { isEligible(original.trigger) }) else {
-                    self.invalidate()
+                    self.invalidate(reason: .unknown)
                     return
                 }
                 self.pendingCycles -= 1
-                if let language = current.usageLanguage {
+                if let oppID = current.telemetryCorrelationID {
+                    self.telemetry.recordCandidateSwitch(correlationID: oppID,
+                                                         newSource: current.currentSource,
+                                                         newDisplayedSuffix: current.displayedSuffix,
+                                                         v1Language: current.usageLanguage)
+                } else if let language = current.usageLanguage {
                     PredictionUsageStore.shared.record(.cycled, language: language)
                 }
                 if self.pendingCycles == 0 {
@@ -667,11 +865,32 @@ final class WordCompletion {
                              command: Command? = nil,
                              anchor: Field? = nil, anchorSource: String? = nil, requireExactText: Bool = false, preparedWord: String? = nil,
                              isEligible: @escaping (Trigger) -> Bool) {
-        invalidate()
+        let cancelReason: InvalidationReason = (suggestion == nil && request != nil && typingTrigger != nil) ? .typingCancelled : .superseded
+        invalidate(reason: cancelReason)
         let request = WordCompletionRequest()
         self.request = request
         manualLookup = command?.binding
         typingTrigger = trigger.isInfill || command != nil ? nil : trigger
+        let telemetryTrigger: PredictionTelemetry.Trigger = command != nil ? .manual : .auto
+        activeOpportunityTrigger = telemetryTrigger
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let initialPID = command?.binding.pid ?? anchor?.pid ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let oppID: UInt64?
+        if initialPID != selfPID {
+            oppID = telemetry.beginOpportunity(
+                task: Self.telemetryTask(for: trigger),
+                trigger: telemetryTrigger,
+                language: .other,
+                profile: .current,
+                model: .none,
+                keyUptime: lastUsageKeyTime
+            )
+            activeOpportunityID = oppID
+        } else {
+            oppID = nil
+            telemetry.discardActive()
+            activeOpportunityID = nil
+        }
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.request === request else { return }
             self.debounce = nil
@@ -683,10 +902,16 @@ final class WordCompletion {
                   let app = NSWorkspace.shared.frontmostApplication,
                   anchor.map({ $0.pid == app.processIdentifier && anchorSource == source }) ?? true else {
                 PredictionDiagnostic.shared.record("prediction.ineligible")
-                self.invalidate()
+                self.telemetry.discardActive()
+                self.invalidate(reason: .superseded)
+                self.activeOpportunityID = nil
                 return
             }
             let pid = app.processIdentifier
+            if pid == selfPID {
+                self.telemetry.discardActive()
+                self.activeOpportunityID = nil
+            }
             let length = PredictionLength(bundleID: app.bundleIdentifier ?? "", adaptive: settings.predictionAdaptiveLength)
             let references = settings.predictionReferencePreferences
             let host = ReplyMessageReader.Host(bundleID: app.bundleIdentifier)
@@ -695,7 +920,9 @@ final class WordCompletion {
             let offerAlternatives = command != nil || settings.hasPredictionRequest
             let binding = offerAlternatives || separate ? scope.map { Binding(pid: pid, scope: $0) } : nil
             guard length != .disabled, command == nil || command?.binding == binding && command?.binding.isCurrent == true else {
-                self.invalidate()
+                self.telemetry.discardActive()
+                self.invalidate(reason: .superseded)
+                self.activeOpportunityID = nil
                 return
             }
             self.lookupBinding = binding
@@ -703,6 +930,7 @@ final class WordCompletion {
             let useSystemSpelling = settings.predictionSystemSpellingEnabled
             self.worker.async { [weak self] in
                 guard let self, !request.isCancelled else { return }
+                request.markComputeStarted()
                 self.makeSuggestion(pid: pid, trigger: trigger, source: source, request: request,
                                     command: command, offerAlternatives: offerAlternatives, separate: separate,
                                     useLocalModel: useLocalModel, useInfill: useInfill, references: references,
@@ -719,21 +947,36 @@ final class WordCompletion {
                                                  delayMS: 15, anchor: origin, anchorSource: source, isEligible: isEligible)
                             } else {
                                 PredictionDiagnostic.shared.record(reason)
-                                self.invalidate()
+                                if let oppID, pid != selfPID {
+                                    self.recordUnshownFailure(reason: reason, origin: origin, typed: typed,
+                                                              request: request, oppID: oppID)
+                                }
+                                self.invalidate(reason: .superseded)
+                                if let oppID, self.activeOpportunityID == oppID { self.activeOpportunityID = nil }
                             }
                             return
                         }
                         candidate.suffix = suffix
                         candidate.binding = command?.binding ?? binding
                         if length == .word, candidate.alternatives.count > 1 {
-                            candidate.alternatives = candidate.alternatives.map(PredictionPhrase.firstChunk)
-                                .reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
+                            var trimmed: [String] = []
+                            var trimmedSources: [PredictionTelemetry.Source] = []
+                            for (idx, alt) in candidate.alternatives.enumerated() {
+                                let chunk = PredictionPhrase.firstChunk(alt)
+                                if !trimmed.contains(chunk) {
+                                    trimmed.append(chunk)
+                                    let src = idx < candidate.alternativeSources.count ? candidate.alternativeSources[idx] : candidate.currentSource
+                                    trimmedSources.append(src)
+                                }
+                            }
+                            candidate.alternatives = trimmed
+                            candidate.alternativeSources = trimmedSources
                         }
                         if self.manualLookup != nil, candidate.alternatives.count > 1 { candidate.choice = 0 }
                         if let visible = self.suggestion, visible.suffix == candidate.suffix,
                            visible.field.hasSameLayout(as: candidate.field) { return }
                         guard self.present(candidate, request: request, isEligible: { isEligible(candidate.trigger) }) else {
-                            self.invalidate()
+                            self.invalidate(reason: .superseded)
                             return
                         }
                         if self.queuedCommands > 0, let visible = self.suggestion {
@@ -747,6 +990,38 @@ final class WordCompletion {
         }
         debounce = work
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMS), execute: work)
+    }
+
+    private func recordUnshownFailure(reason: String, origin: Field?, typed: String,
+                                      request: WordCompletionRequest, oppID: UInt64) {
+        guard let origin, origin.pid != ProcessInfo.processInfo.processIdentifier else { return }
+        let outcome: PredictionTelemetry.Outcome?
+        var isLate = false
+        switch reason {
+        case "prediction.lowConfidence":
+            outcome = .lowConfidence
+        case "prediction.timeout":
+            outcome = .timedOut
+            isLate = true
+        case "prediction.modelNotReady", "prediction.unavailable",
+             "prediction.infill.waiting", "prediction.infill.checking",
+             "prediction.infill.unavailable", "prediction.infill.unsuitable":
+            outcome = .modelNotReady
+        case "prediction.changed":
+            if !typed.isEmpty || request.isCancelled {
+                outcome = .typingCancelled
+                isLate = true
+            } else {
+                outcome = .unknown
+            }
+        case "prediction.noMatch", "prediction.spellcheck":
+            outcome = .noCandidate
+        default:
+            outcome = nil
+        }
+        guard let outcome else { return }
+        let lang = PredictionTelemetry.Language.classify(before: origin.before)
+        telemetry.recordUnshownOutcome(outcome, correlationID: oppID, isLate: isLate, language: lang)
     }
 
     // Freeze the displayed phrase before touching the field. Late streaming updates and watchers
@@ -784,7 +1059,10 @@ final class WordCompletion {
         if let visibleLimit, visible.hasPrefix(visibleLimit) { visible = visibleLimit }
         guard let accepted = PredictionPhrase.accept(mode, suffix: candidate.suffix, visible: visible) else { return false }
         let following = accepted.insertion == candidate.displayedSuffix + " " ? preparedNextWord : nil
-        invalidate()
+        if let oppID = candidate.telemetryCorrelationID {
+            telemetry.recordAcceptAttempt(correlationID: oppID)
+        }
+        invalidate(reason: .accepted)
         let current = WordCompletionRequest()
         request = current
         let learn = personalLearningEnabled && candidate.replyContext == nil && !candidate.usesTerm && scope != nil
@@ -801,6 +1079,12 @@ final class WordCompletion {
             var next: Suggestion?
             if case .confirmed = result?.insertion, !accepted.remainder.isEmpty {
                 next = Self.readAdvanced(candidate, inserted: accepted.insertion, remainder: accepted.remainder, request: current)
+                next?.telemetryAttribution = PredictionTelemetry.Source.attribute([candidate.currentSource])
+                next?.currentSource = candidate.currentSource
+                next?.modelCategory = candidate.modelCategory
+                // Remainder after accepting first word becomes the NEXT impression (fresh correlation ID).
+                next?.telemetryCorrelationID = nil
+                next?.usageLanguage = nil
             }
             let observation: PersonalPredictionObservation? = session.flatMap { _ in
                 result?.field.flatMap { field in
@@ -815,6 +1099,9 @@ final class WordCompletion {
                 let valid = self.request === current && isEligible(candidate.trigger)
                 if valid, case .confirmed = result?.insertion {
                     self.recordAcceptance(candidate, insertion: accepted.insertion)
+                } else if let oppID = candidate.telemetryCorrelationID {
+                    self.telemetry.recordAcceptUnconfirmed(correlationID: oppID)
+                    if self.activeOpportunityID == oppID { self.activeOpportunityID = nil }
                 }
                 if self.learningEpoch == epoch, learn {
                     if valid, let scope, WebsiteContextProvider.shared.learningScope(in: scope.bundleID) == scope,
@@ -833,14 +1120,26 @@ final class WordCompletion {
                 }
                 if self.request === current {
                     if let tail, valid {
-                        if !self.present(tail, request: current, isEligible: { isEligible(candidate.trigger) }) { self.invalidate() }
+                        self.activeOpportunityTrigger = .auto
+                        self.activeOpportunityID = self.telemetry.beginRemainderOpportunity(
+                            after: candidate.telemetryCorrelationID ?? 0,
+                            task: .nextWord,
+                            language: candidate.telemetryLanguage ?? .other,
+                            profile: .current,
+                            model: candidate.modelCategory,
+                            source: candidate.currentSource,
+                            keyUptime: self.lastUsageKeyTime
+                        )
+                        if !self.present(tail, request: current, isEligible: { isEligible(candidate.trigger) }) {
+                            self.invalidate(reason: .superseded)
+                        }
                     } else if valid, !AppSettings.shared.predictionManualOnly, accepted.remainder.isEmpty,
                               let field = result?.field, isEligible(.nextWord) {
                         self.startLookup(.nextWord, useLocalModel: AppSettings.shared.predictiveLocalModelEnabled,
                                          useInfill: false, delayMS: 0, anchor: field, anchorSource: candidate.inputSource, requireExactText: true,
                                          preparedWord: following, isEligible: isEligible)
                     } else {
-                        self.invalidate()
+                        self.invalidate(reason: .superseded)
                     }
                 }
                 if let result { finished(valid ? result.insertion : .unconfirmed) }
@@ -858,11 +1157,16 @@ final class WordCompletion {
         }
     }
 
-    private func chargeUnshown(_ count: Int, language: PredictionUsage.Language?) {
+    private func chargeUnshown(_ count: Int, language: PredictionUsage.Language?, suggestion: Suggestion? = nil) {
         guard count > 0, let language else { return }
-        worker.async {
-            for _ in 0..<count { PredictionUsageStore.shared.record(.requested, language: language) }
-        }
+        let telLang: PredictionTelemetry.Language = suggestion?.telemetryLanguage
+            ?? (language == .ru ? .ru : .en)
+        let task: PredictionTelemetry.Task = suggestion.map { Self.telemetryTask(for: $0.trigger) } ?? .completion
+        let source: PredictionTelemetry.Source = suggestion?.telemetryAttribution?.primary ?? suggestion?.currentSource ?? .none
+        let model: PredictionTelemetry.ModelCategory = suggestion?.modelCategory ?? .none
+        let key = PredictionTelemetry.SliceKey(language: telLang, task: task, trigger: .manual,
+                                               source: source, profile: .current, model: model)
+        PredictionUsageStore.shared.recordTelemetry(.manualRequest(key: key, count: count, v1Language: language))
     }
 
     private func makeSuggestion(pid: pid_t, trigger initial: Trigger, source: String, request: WordCompletionRequest,
@@ -938,13 +1242,15 @@ final class WordCompletion {
                   WebsiteContextProvider.shared.learningScope(in: scope.bundleID) == scope else { return nil }
             return style.snapshot(in: scope.bundleID, session: PersonalPredictionStore.shared.session)
         }
+        let personalHistory = history()
+        let refIndex = referenceIndex(for: references)
         let routed = PredictionDecision.resolve(before: field.before, after: field.after,
                                                 startsAtFieldStart: field.startsAtFieldStart,
                                                 endsAtFieldEnd: field.endsAtFieldEnd, trigger: trigger,
                                                 index: index, next: nextWordIndex,
-                                                references: referenceIndex(for: references),
+                                                references: refIndex,
                                                 useFieldReferences: references.useField, replySuffix: replyHost == nil ? nil : replySuffix,
-                                                personal: history(),
+                                                personal: personalHistory,
                                                 preparedNextWord: preparedWord, dictionaryCompletion: dictionary?.completion)
         let alternatives = offerAlternatives ? PredictionAlternatives.suffixes(for: routed, before: field.before,
             startsAtFieldStart: field.startsAtFieldStart, index: index, next: nextWordIndex) : []
@@ -956,12 +1262,23 @@ final class WordCompletion {
         } else {
             choice = routed
         }
+        func computeAttribution(for finalChoice: PredictionDecision.Choice, resolvedSuffix: String? = nil) -> PredictionTelemetry.SourceAttribution? {
+            let decisionAttr = PredictionDecision.attribute(
+                finalChoice, trigger: trigger, before: field.before, after: field.after,
+                startsAtFieldStart: field.startsAtFieldStart, endsAtFieldEnd: field.endsAtFieldEnd,
+                index: index, next: nextWordIndex, references: refIndex,
+                useFieldReferences: references.useField, personal: personalHistory,
+                preparedNextWord: preparedWord, resolvedSuffix: resolvedSuffix
+            )
+            return Self.telemetryAttribution(for: decisionAttr)
+        }
         func deliver(_ choice: PredictionDecision.Choice) {
             guard !request.isCancelled else { return }
             guard command?.binding.isCurrent != false else { finished(nil, "prediction.changed"); return }
             finishSuggestion(choice, field: field, trigger: trigger, source: source, request: request,
                              useLocalModel: useLocalModel, replyContext: replyContext, dictionary: dictionary,
-                             alternatives: alternatives, binding: command?.binding, baseline: baseline, finished: finished)
+                             alternatives: alternatives, binding: command?.binding, baseline: baseline,
+                             attribution: computeAttribution, finished: finished)
         }
 
         if case .model = choice, !useLocalModel {
@@ -992,23 +1309,32 @@ final class WordCompletion {
             return
         }
         if anchor == nil, AppSettings.shared.hasPredictionRequest { rememberLanguage(in: field, request: request) }
-        func publish(_ word: String, deadline: DispatchTime? = nil) {
+        func publish(_ word: String, sourceKind: PredictionTelemetry.Source,
+                     modelCategory: PredictionTelemetry.ModelCategory = .none, deadline: DispatchTime? = nil) {
             guard !request.isCancelled,
                   let current = Self.readField(pid: pid, rightLimit: PredictionPhrase.InfillContext.rightLimit),
                   field.matchesInfill(current) else { finished(nil, "prediction.changed"); return }
             if let deadline, DispatchTime.now() >= deadline { finished(nil, "prediction.timeout"); return }
-            finished(Suggestion(field: current, trigger: .infill, prefix: "", suffix: word, inputSource: source),
-                     "prediction.infill")
+            var candidate = Suggestion(field: current, trigger: .infill, prefix: "", suffix: word, inputSource: source)
+            candidate.telemetryAttribution = PredictionTelemetry.Source.attribute([sourceKind])
+            candidate.currentSource = sourceKind
+            candidate.modelCategory = modelCategory
+            candidate.readyUptime = ProcessInfo.processInfo.systemUptime
+            finished(candidate, "prediction.infill")
         }
-        if let word = context.dictionaryWord(in: infillWords) { publish(word); return }
+        if let word = context.dictionaryWord(in: infillWords) { publish(word, sourceKind: .nextWordPhrases); return }
         if AppSettings.shared.predictionGapPilotEnabled, let nextWordIndex,
            let word = GapPrediction.word(in: context, next: nextWordIndex, infill: infillWords,
-                                         startsAtFieldStart: field.startsAtFieldStart) { publish(word); return }
+                                         startsAtFieldStart: field.startsAtFieldStart) {
+            publish(word, sourceKind: .nextWordPhrases)
+            return
+        }
         guard useLocalModel else { finished(nil, "prediction.noMatch"); return }
         guard let endpoint = PredictionRuntime.shared.infillConnection(), let key = endpoint.apiKey else {
             finished(nil, PredictionRuntime.shared.infillStatus.messageKey)
             return
         }
+        let modelCat = Self.telemetryModelCategory(modelID: endpoint.modelID, hasAPIKey: true)
         let deadline = DispatchTime.now() + .milliseconds(PredictionDecision.modelBudgetMS)
         localModel.infill(context, endpoint: endpoint.baseURL, apiKey: key,
                           cacheScope: cacheScope(for: field, source: source), request: request, deadline: deadline) { [weak self] event in
@@ -1019,7 +1345,7 @@ final class WordCompletion {
                 case .finished(let word):
                     guard let word else { finished(nil, "prediction.lowConfidence"); return }
                     guard context.edit(for: word) != nil else { finished(nil, "prediction.lowConfidence"); return }
-                    publish(word, deadline: deadline)
+                    publish(word, sourceKind: .localModel, modelCategory: modelCat, deadline: deadline)
                 case .failed(let reason): finished(nil, reason)
                 case .partial: break
                 }
@@ -1033,16 +1359,24 @@ final class WordCompletion {
 
     private func acceptInfill(_ candidate: Suggestion, finished: @escaping (Insertion) -> Void) -> Bool {
         guard let edit = Self.infillContext(candidate.field)?.edit(for: candidate.suffix) else { return false }
-        invalidate()
+        if let oppID = candidate.telemetryCorrelationID {
+            telemetry.recordAcceptAttempt(correlationID: oppID)
+        }
+        invalidate(reason: .accepted)
         let current = WordCompletionRequest()
         request = current
         worker.async { [weak self] in
             let result = Self.insertInfill(candidate, edit: edit, request: current)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.request === current else { return }
-                self.invalidate()
+                self.invalidate(reason: .superseded)
                 self.cancelPersonalLearningContext()
-                if case .confirmedInfill = result { self.recordAcceptance(candidate, insertion: edit.insertion) }
+                if case .confirmedInfill = result {
+                    self.recordAcceptance(candidate, insertion: edit.insertion)
+                } else if let oppID = candidate.telemetryCorrelationID {
+                    self.telemetry.recordAcceptUnconfirmed(correlationID: oppID)
+                    if self.activeOpportunityID == oppID { self.activeOpportunityID = nil }
+                }
                 finished(result)
             }
         }
@@ -1052,14 +1386,23 @@ final class WordCompletion {
     private func finishSuggestion(_ choice: PredictionDecision.Choice, field: Field, trigger: Trigger, source: String,
                                   request: WordCompletionRequest, useLocalModel: Bool, replyContext: ReplyContext?,
                                   dictionary: DictionaryContext?, alternatives: [String], binding: Binding?, baseline: String,
+                                  attribution: @escaping (PredictionDecision.Choice, String?) -> PredictionTelemetry.SourceAttribution?,
                                   finished: @escaping (Suggestion?, String) -> Void) {
         let pid = field.pid
-        func publish(_ suffix: String, prefix: String, reason: String, usesTerm: Bool = false) {
+        func publish(_ suffix: String, prefix: String, reason: String, usesTerm: Bool = false,
+                     modelCategory: PredictionTelemetry.ModelCategory = .none) {
             guard !request.isCancelled else { return }
+            let readyUptime = ProcessInfo.processInfo.systemUptime
             let typed = request.typedAhead
             let appended = String(typed.dropFirst(baseline.count))
+            let computedAttr = attribution(choice, suffix)
+            let primarySrc = computedAttr?.primary ?? Self.telemetrySource(for: choice.origin(for: trigger))
             var candidate = Suggestion(field: field, trigger: trigger, prefix: prefix, suffix: suffix, inputSource: source,
                                        replyContext: replyContext, dictionaryContext: dictionary, usesTerm: usesTerm)
+            candidate.telemetryAttribution = computedAttr
+            candidate.currentSource = primarySrc
+            candidate.modelCategory = modelCategory
+            candidate.readyUptime = readyUptime
             if appended.isEmpty {
                 guard let current = Self.readField(pid: pid), field.matches(current),
                       replyContext?.matches(current, request: request) != false else {
@@ -1068,14 +1411,27 @@ final class WordCompletion {
                 }
                 candidate.field = current
                 if !alternatives.isEmpty {
-                    candidate.alternatives = Array(([suffix] + alternatives.filter { $0 != suffix }).prefix(3))
+                    let altSource: PredictionTelemetry.Source = prefix.isEmpty ? .nextWordPhrases : .frequencyDict
+                    let others = alternatives.filter { $0 != suffix }
+                    let allAlts = Array(([suffix] + others).prefix(3))
+                    candidate.alternatives = allAlts
+                    candidate.alternativeSources = allAlts.enumerated().map { idx, _ in idx == 0 ? primarySrc : altSource }
                 }
             } else {
                 guard let remainder = PredictionPhrase.remaining(suffix, afterTyping: appended),
-                      let advanced = Self.readAdvanced(candidate, inserted: appended, remainder: remainder, request: request) else {
+                      var advanced = Self.readAdvanced(candidate, inserted: appended, remainder: remainder, request: request) else {
                     finished(nil, "prediction.changed")
                     return
                 }
+                if advanced.usesTerm && !usesTerm {
+                    advanced.telemetryAttribution = PredictionTelemetry.Source.attribute([.personalTerm])
+                    advanced.currentSource = .personalTerm
+                } else {
+                    advanced.telemetryAttribution = computedAttr
+                    advanced.currentSource = primarySrc
+                }
+                advanced.modelCategory = modelCategory
+                advanced.readyUptime = readyUptime
                 candidate = advanced
             }
             candidate.typedRevision = typed
@@ -1105,6 +1461,7 @@ final class WordCompletion {
             return
         }
         guard let connection = PredictionRuntime.shared.connection() else { finished(nil, "prediction.modelNotReady"); return }
+        let modelCat = Self.telemetryModelCategory(modelID: connection.modelID, hasAPIKey: connection.apiKey != nil)
         // Only the managed server has our private single slot and no shared prompt cache.
         let scope = connection.apiKey.map { _ in cacheScope(for: current, source: source) }
         let context = scope == nil ? before : PredictiveLocalModel.stableContext(before, caretPosition: current.position)
@@ -1118,7 +1475,7 @@ final class WordCompletion {
                 switch event {
                 case .partial(let text), .finished(.some(let text)):
                     guard DispatchTime.now() <= deadline else { finished(nil, "prediction.timeout"); return }
-                    publish(text, prefix: prefix, reason: "prediction.model")
+                    publish(text, prefix: prefix, reason: "prediction.model", modelCategory: modelCat)
                 case .failed(let reason): finished(nil, reason)
                 case .finished(nil): finished(nil, "prediction.noMatch")
                 }

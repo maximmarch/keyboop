@@ -149,3 +149,382 @@ while !refused && Date() < until { RunLoop.main.run(until: Date().addingTimeInte
 let preserved = try Data(contentsOf: report)
 precondition(refused && preserved == corrupt)
 print("PASS: language, savings, latency, undo, persistence, concurrent writers and build comparison")
+
+// ============================================================================
+// Task 1.2: Per-source usage & outcome telemetry (no user text recorded)
+// ============================================================================
+
+typealias Telemetry = PredictionTelemetry
+
+func waitSnapshot(_ store: PredictionUsageStore) -> PredictionUsageStore.Snapshot {
+    var result: Result<PredictionUsageStore.Snapshot, Error>?
+    store.loadSnapshot { result = $0 }
+    let limit = DispatchTime.now() + .seconds(5)
+    while result == nil && DispatchTime.now() < limit {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
+    }
+    return try! result!.get()
+}
+
+// 1. Language classification: RU, EN, mixed, other
+precondition(Telemetry.Language.classify(prefix: "предлож", suffix: "ения", before: "Нужны качественные предлож") == .ru)
+precondition(Telemetry.Language.classify(prefix: "pres", suffix: "entation", before: "Prepare pres") == .en)
+precondition(Telemetry.Language.classify(prefix: "Xco", suffix: "de", before: "Проверь сборку в Xco") == .mixed)
+precondition(Telemetry.Language.classify(prefix: "", suffix: "Orion", before: "Проект ") == .mixed)
+precondition(Telemetry.Language.classify(prefix: "", suffix: "25.11", before: "Meeting. Встреча ") == .ru)
+precondition(Telemetry.Language.classify(prefix: "", suffix: "25.11", before: "Встреча. Meeting ") == .en)
+precondition(Telemetry.Language.classify(prefix: "", suffix: "456", before: "123 ") == .other)
+
+// 2. Neutral model category: NEVER leaks imported filename or hash
+precondition(Telemetry.ModelCategory.classify(modelID: nil, usesExternalServer: false, enabled: false) == .none)
+precondition(Telemetry.ModelCategory.classify(modelID: "qwen3-0.6b-base", usesExternalServer: false, enabled: true) == .builtInQwen3_0_6B)
+precondition(Telemetry.ModelCategory.classify(modelID: nil, usesExternalServer: true, enabled: true) == .externalServer)
+let secretModelName = "gguf-deadbeef-my-secret-company-model.gguf"
+let customCat = Telemetry.ModelCategory.classify(modelID: secretModelName, usesExternalServer: false, enabled: true)
+precondition(customCat == .importedModel && !customCat.rawValue.contains("secret") && !customCat.rawValue.contains("gguf"))
+
+// 3. Multi-source attribution: fixed precedence, single primary impression, separate agreement counter
+let attr1 = Telemetry.Source.attribute([.localModel, .frequencyDict, .personalTerm])!
+precondition(attr1.primary == .personalTerm && attr1.hasMultiSourceAgreement && attr1.agreeing.count == 3)
+let attr2 = Telemetry.Source.attribute([.nextWordPhrases, .frequencyDict])!
+precondition(attr2.primary == .frequencyDict && attr2.hasMultiSourceAgreement)
+let attrSingle = Telemetry.Source.attribute([.glossary])!
+precondition(attrSingle.primary == .glossary && !attrSingle.hasMultiSourceAgreement)
+precondition(Telemetry.Source.attribute([]) == nil)
+
+// 4. LatencyHistogram p50/p95/p99 and never inventing 0ms for unshown
+var hist = Telemetry.LatencyHistogram()
+precondition(hist.count == 0 && hist.meanMS == nil && hist.p50MS == nil && hist.p95MS == nil && hist.p99MS == nil)
+hist.record(nil)
+hist.record(-5)
+hist.record(.nan)
+precondition(hist.count == 0 && hist.p50MS == nil && hist.p95MS == nil && hist.p99MS == nil)
+for i in 1...100 { hist.record(Double(i * 10)) } // 10, 20, ..., 1000
+precondition(hist.count == 100 && hist.p50MS == 500 && hist.p95MS == 950 && hist.p99MS == 990)
+
+// 5. Ephemeral correlation lifecycle tests with isolated store
+let tDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+defer { try? FileManager.default.removeItem(at: tDir) }
+let tBuild = Usage.Build(id: "telemetry-build-1", version: "0.6.2")
+let tStore = PredictionUsageStore(directory: tDir, build: tBuild)
+let tracker = Telemetry.SessionTracker(store: tStore)
+
+// 5a. One request with 3 stream updates + partial typing -> 1 impression
+let sentinelText = "SENTINEL_SECRET_PHRASE_XYZ_98765"
+let opp1 = tracker.beginOpportunity(task: .completion, trigger: .auto, language: .ru,
+                                    profile: .baseline062, model: .builtInQwen3_0_6B,
+                                    keyUptime: 100.0, computeStartUptime: 100.120)
+tracker.recordCandidateReady(correlationID: opp1, readyUptime: 100.200)
+let modelAttr = Telemetry.Source.attribute([.localModel])!
+// Stream update 1 (first real show)
+precondition(tracker.recordShow(correlationID: opp1, language: .ru, task: .completion, trigger: .auto,
+                                attribution: modelAttr, displayedSuffix: "ение",
+                                shownUptime: 100.220, v1Language: .ru) == true)
+// Stream update 2 (same request)
+precondition(tracker.recordShow(correlationID: opp1, language: .ru, task: .completion, trigger: .auto,
+                                attribution: modelAttr, displayedSuffix: "ение сегодня",
+                                shownUptime: 100.260, v1Language: .ru) == false)
+// Stream update 3 (same request)
+precondition(tracker.recordShow(correlationID: opp1, language: .ru, task: .completion, trigger: .auto,
+                                attribution: modelAttr, displayedSuffix: "ение сегодня утром",
+                                shownUptime: 100.310, v1Language: .ru) == false)
+// Partial typing matching the suggestion (same impression)
+tracker.recordPartialTyped(correlationID: opp1, characters: "е", newRemainder: "ние сегодня утром", at: 100.400)
+precondition(tracker.recordShow(correlationID: opp1, language: .ru, task: .completion, trigger: .auto,
+                                attribution: modelAttr, displayedSuffix: "ние сегодня утром",
+                                shownUptime: 100.420, v1Language: .ru) == false)
+tracker.recordAcceptAttempt(correlationID: opp1)
+let undoTok1 = tracker.recordAcceptConfirmed(correlationID: opp1, saved: 3, acceptedUptime: 100.500, v1Language: .ru)
+precondition(undoTok1 != nil)
+
+// 5b. Remainder after accepting first word -> NEXT impression (impression #2)
+let oppRemainder = tracker.beginRemainderOpportunity(after: opp1, task: .nextWord, language: .ru,
+                                                     profile: .baseline062, model: .builtInQwen3_0_6B,
+                                                     source: .localModel, keyUptime: 100.500)
+precondition(oppRemainder != opp1)
+precondition(tracker.recordShow(correlationID: oppRemainder, language: .ru, task: .nextWord, trigger: .auto,
+                                attribution: modelAttr, displayedSuffix: "сегодня утром",
+                                shownUptime: 100.540, v1Language: .ru) == true)
+tracker.recordDismissEsc(correlationID: oppRemainder)
+
+var snap = waitSnapshot(tStore)
+guard case let .available(bd1) = snap.breakdown(for: tBuild.id) else {
+    fatalError("Expected available breakdown after stream + remainder")
+}
+let completionModelSlice = bd1.slices.first { $0.key.task == .completion && $0.key.source == .localModel }!
+precondition(completionModelSlice.metrics.shown == 1, "3 stream updates + partial typing must equal 1 impression")
+precondition(completionModelSlice.metrics.accepted == 1 && completionModelSlice.metrics.saved == 3)
+precondition(completionModelSlice.metrics.keyToFirstShow.count == 1 && completionModelSlice.metrics.keyToFirstShow.p50MS == 220)
+precondition(completionModelSlice.metrics.computeToReady.count == 1 && completionModelSlice.metrics.computeToReady.p50MS == 80)
+precondition(completionModelSlice.metrics.timeToNextKey.count == 1 && completionModelSlice.metrics.timeToNextKey.p50MS == 400)
+
+let nextWordModelSlice = bd1.slices.first { $0.key.task == .nextWord && $0.key.source == .localModel }!
+precondition(nextWordModelSlice.metrics.shown == 1, "remainder after accepting first word must create next impression")
+precondition(nextWordModelSlice.metrics.outcome(.dismissedEsc) == 1)
+
+// 5c. Switching candidate does NOT create a second primary impression.
+//     Accepting a candidate from a second source tracks primary shown source and accepted source separately.
+let oppSwitch = tracker.beginOpportunity(task: .completion, trigger: .manual, language: .en,
+                                         profile: .baseline062, model: .builtInQwen3_0_6B,
+                                         keyUptime: 200.0, computeStartUptime: 200.010)
+tracker.recordManualRequest(correlationID: oppSwitch, language: .en, v1Language: .en)
+let multiAttr = Telemetry.Source.attribute([.localModel, .learnedHistory])! // primary = .learnedHistory, agreement = true
+precondition(multiAttr.primary == .learnedHistory)
+precondition(tracker.recordShow(correlationID: oppSwitch, language: .en, task: .completion, trigger: .manual,
+                                attribution: multiAttr, displayedSuffix: "cription",
+                                shownUptime: 200.080, v1Language: .en) == true)
+// Switch to candidate from a second source (.frequencyDict)
+tracker.recordCandidateSwitch(correlationID: oppSwitch, newSource: .frequencyDict,
+                              newDisplayedSuffix: "entation", v1Language: .en)
+tracker.recordAcceptAttempt(correlationID: oppSwitch)
+let switchUndo = tracker.recordAcceptConfirmed(correlationID: oppSwitch, saved: 7, acceptedUptime: 200.200, v1Language: .en)!
+
+snap = waitSnapshot(tStore)
+guard case let .available(bd2) = snap.breakdown(for: tBuild.id) else { fatalError("Expected available breakdown") }
+let primarySlice = bd2.slices.first { $0.key.source == .learnedHistory && $0.key.trigger == .manual }!
+let acceptedSlice = bd2.slices.first { $0.key.source == .frequencyDict && $0.key.trigger == .manual }!
+precondition(primarySlice.metrics.shown == 1, "switching candidate must NOT create a second primary impression")
+precondition(primarySlice.metrics.multiSourceAgreed == 1, "multi-source agreement counted without double-counting impression")
+precondition(primarySlice.metrics.cycles == 1 && primarySlice.metrics.requests == 1)
+precondition(primarySlice.metrics.acceptedAsPrimary == 0 && primarySlice.metrics.switchedAwayAccepted == 1)
+precondition(acceptedSlice.metrics.shown == 0, "alternate accepted source does NOT get a primary impression")
+precondition(acceptedSlice.metrics.acceptedAsAlternate == 1 && acceptedSlice.metrics.accepted == 1 && acceptedSlice.metrics.saved == 7)
+precondition(bd2.crossSourceAccepts.first { $0.primary == .learnedHistory && $0.accepted == .frequencyDict }?.count == 1)
+
+// 5d. Undo within 2 seconds reduces net savings of the SAME source and measurement period,
+//     INCLUDING across a period boundary!
+precondition(measure(tStore)) // Starts period #2 ("telemetry-build-1#2")
+// Undo arrives 1.5s after acceptance (within 2s window), AFTER period #2 started!
+precondition(tracker.recordUndo(token: switchUndo, undoUptime: 201.700) == true)
+// A late undo (>2s) must NOT apply
+precondition(tracker.recordUndo(token: undoTok1!, undoUptime: 103.000) == false)
+
+snap = waitSnapshot(tStore)
+guard case let .available(bdPeriod1) = snap.breakdown(for: tBuild.id),
+      case let .available(bdPeriod2) = snap.breakdown(for: "\(tBuild.id)#2") else {
+    fatalError("Expected both period 1 and period 2 breakdowns")
+}
+let p1Freq = bdPeriod1.slices.first { $0.key.source == .frequencyDict && $0.key.trigger == .manual }!
+precondition(p1Freq.metrics.undone == 1 && p1Freq.metrics.saved == 0, "undo across period boundary reduces same source in original period")
+precondition(bdPeriod2.totals().undone == 0 && bdPeriod2.totals().saved == 0, "new period must not receive previous period's undo")
+// Verify v1 also reflects the exact same undo in period 1
+let v1Period1 = snap.builds.first { $0.id == tBuild.id }!
+precondition(v1Period1.en.undone == 1 && v1Period1.en.saved == 0)
+
+// 6. All 11 outcomes + silence is unknown (never error) + never invent 0ms for unshown
+// Use sentinelText as typed text to also verify privacy invariant!
+let oppNoCand = tracker.beginOpportunity(task: .completion, trigger: .auto, language: .en,
+                                         profile: .baseline062, model: .none, keyUptime: 300.0)
+tracker.recordUnshownOutcome(.noCandidate, correlationID: oppNoCand, isLate: false)
+
+let oppLowConf = tracker.beginOpportunity(task: .nextWord, trigger: .auto, language: .ru,
+                                          profile: .baseline062, model: .builtInQwen3_0_6B, keyUptime: 301.0)
+tracker.recordUnshownOutcome(.lowConfidence, correlationID: oppLowConf, isLate: false)
+
+let oppTimeout = tracker.beginOpportunity(task: .nextWord, trigger: .auto, language: .ru,
+                                          profile: .baseline062, model: .builtInQwen3_0_6B, keyUptime: 302.0)
+tracker.recordUnshownOutcome(.timedOut, correlationID: oppTimeout, isLate: true)
+
+let oppNotReady = tracker.beginOpportunity(task: .completion, trigger: .auto, language: .ru,
+                                           profile: .baseline062, model: .importedModel, keyUptime: 303.0)
+tracker.recordUnshownOutcome(.modelNotReady, correlationID: oppNotReady, isLate: false)
+
+let oppTypingCancel = tracker.beginOpportunity(task: .completion, trigger: .auto, language: .en,
+                                               profile: .baseline062, model: .none, keyUptime: 304.0)
+tracker.recordUnshownOutcome(.typingCancelled, correlationID: oppTypingCancel, isLate: true)
+
+let oppNoRoom = tracker.beginOpportunity(task: .completion, trigger: .auto, language: .en,
+                                         profile: .baseline062, model: .none, keyUptime: 305.0)
+tracker.recordUnshownOutcome(.noRoom, correlationID: oppNoRoom, isLate: false)
+
+// Manual typed match up to word boundary (same field, allowed events)
+let oppMatch = tracker.beginOpportunity(task: .completion, trigger: .auto, language: .en,
+                                        profile: .baseline062, model: .none, keyUptime: 306.0)
+_ = tracker.recordShow(correlationID: oppMatch, language: .en, task: .completion, trigger: .auto,
+                       attribution: Telemetry.Source.attribute([.frequencyDict])!,
+                       displayedSuffix: sentinelText, shownUptime: 306.100, v1Language: .en)
+for ch in sentinelText {
+    tracker.observeAllowedCharacter(String(ch), at: 306.200)
+}
+tracker.observeAllowedCharacter(" ", at: 306.250) // word boundary -> manualTypedMatch!
+
+// Diverged when user types a different character in same field
+let oppDiv = tracker.beginOpportunity(task: .completion, trigger: .auto, language: .en,
+                                      profile: .baseline062, model: .none, keyUptime: 307.0)
+_ = tracker.recordShow(correlationID: oppDiv, language: .en, task: .completion, trigger: .auto,
+                       attribution: Telemetry.Source.attribute([.glossary])!,
+                       displayedSuffix: "hello", shownUptime: 307.050, v1Language: .en)
+tracker.observeAllowedCharacter("x", at: 307.100) // diverges immediately!
+
+// User silence / focus loss -> unknown (never diverged / never error!)
+let oppSilence = tracker.beginOpportunity(task: .nextWord, trigger: .auto, language: .ru,
+                                          profile: .baseline062, model: .none, keyUptime: 308.0)
+_ = tracker.recordShow(correlationID: oppSilence, language: .ru, task: .nextWord, trigger: .auto,
+                       attribution: Telemetry.Source.attribute([.nextWordPhrases])!,
+                       displayedSuffix: "связь", shownUptime: 308.060, v1Language: .ru)
+tracker.recordFocusLossOrSilence()
+
+snap = waitSnapshot(tStore)
+guard case let .available(bdP2) = snap.breakdown(for: "\(tBuild.id)#2") else { fatalError("Expected period 2 available") }
+let p2Totals = bdP2.totals()
+precondition(p2Totals.outcome(.noCandidate) == 1)
+precondition(p2Totals.outcome(.lowConfidence) == 1)
+precondition(p2Totals.outcome(.timedOut) == 1)
+precondition(p2Totals.outcome(.modelNotReady) == 1)
+precondition(p2Totals.outcome(.typingCancelled) == 1)
+precondition(p2Totals.outcome(.noRoom) == 1)
+precondition(p2Totals.outcome(.shown) == 3)
+precondition(p2Totals.outcome(.manualTypedMatch) == 1)
+precondition(p2Totals.outcome(.diverged) == 1)
+precondition(p2Totals.outcome(.unknown) == 1)
+precondition(p2Totals.late == 2 && p2Totals.timingOpportunities == 5) // 3 shown + 1 timedOut + 1 typingCancelled
+// Unshown outcomes MUST NEVER invent 0ms in keyToFirstShow!
+let noCandSlice = bdP2.slices.first { $0.key.source == .none && $0.key.task == .completion && $0.key.language == .en }!
+precondition(noCandSlice.metrics.keyToFirstShow.count == 0 && noCandSlice.metrics.keyToFirstShow.p50MS == nil)
+
+// 7. Privacy invariant: sentinel test string and custom model filename NEVER appear in ANY saved file!
+let savedFiles = try FileManager.default.contentsOfDirectory(at: tDir, includingPropertiesForKeys: nil)
+for file in savedFiles where file.pathExtension == "json" {
+    let raw = String(decoding: try Data(contentsOf: file), as: UTF8.self)
+    precondition(!raw.contains(sentinelText), "PRIVACY VIOLATION: sentinel text leaked into \(file.lastPathComponent)")
+    precondition(!raw.contains("secret"), "PRIVACY VIOLATION: secret model name leaked into \(file.lastPathComponent)")
+    precondition(!raw.contains("связь"), "PRIVACY VIOLATION: Cyrillic suggestion text leaked into \(file.lastPathComponent)")
+    precondition(!raw.contains("hello"), "PRIVACY VIOLATION: Latin suggestion text leaked into \(file.lastPathComponent)")
+}
+
+// 8. Rollback compatibility: prediction-usage-v1.json remains 100% readable by 0.6.2 schema
+let tV1URL = tDir.appendingPathComponent(PredictionUsageStore.filename)
+let tV1JSON = try JSONSerialization.jsonObject(with: Data(contentsOf: tV1URL)) as! [[String: Any]]
+precondition(tV1JSON.allSatisfy { Set($0.keys) == ["id", "version", "ru", "en"] })
+let allowedV1CountKeys: Set<String> = ["shown", "accepted", "undone", "saved", "timed", "totalMS", "requests", "cycles", "latencyBins"]
+for row in tV1JSON {
+    for lang in ["ru", "en"] {
+        let dict = row[lang] as! [String: Any]
+        precondition(Set(dict.keys).isSubset(of: allowedV1CountKeys), "v1 schema must remain 0.6.2-compatible")
+    }
+}
+
+// 9. Storage edge cases:
+// 9a. Empty store
+let emptyDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+defer { try? FileManager.default.removeItem(at: emptyDir) }
+let emptyStore = PredictionUsageStore(directory: emptyDir, build: Usage.Build(id: "empty-build", version: "0.6.2"))
+let emptySnap = waitSnapshot(emptyStore)
+precondition(emptySnap.builds.isEmpty && emptySnap.breakdown(for: "empty-build") == .unavailable)
+
+// 9b. Legacy v1 format without p95 (and without any telemetry file)
+let legacyDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+defer { try? FileManager.default.removeItem(at: legacyDir) }
+try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+let legacyJSON = #"[{"id":"old-061","version":"0.6.1","ru":{"shown":12,"accepted":3,"undone":0,"saved":14,"timed":12,"totalMS":960},"en":{"shown":0,"accepted":0,"undone":0,"saved":0,"timed":0,"totalMS":0}}]"#
+try Data(legacyJSON.utf8).write(to: legacyDir.appendingPathComponent(PredictionUsageStore.filename))
+let legacyStore = PredictionUsageStore(directory: legacyDir, build: Usage.Build(id: "new-062", version: "0.6.2"))
+let legacySnap = waitSnapshot(legacyStore)
+precondition(legacySnap.builds.count == 1 && legacySnap.builds[0].ru.p95MS == nil && legacySnap.builds[0].ru.meanMS == 80)
+precondition(legacySnap.breakdown(for: "old-061") == .unavailable, "legacy period must report unavailable breakdown")
+
+// 9c. Two concurrent writers to telemetry + v1
+let concDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+defer { try? FileManager.default.removeItem(at: concDir) }
+let concBuild = Usage.Build(id: "conc-build", version: "0.6.2")
+let writer1 = PredictionUsageStore(directory: concDir, build: concBuild)
+let writer2 = PredictionUsageStore(directory: concDir, build: concBuild)
+let tr1 = Telemetry.SessionTracker(store: writer1)
+let tr2 = Telemetry.SessionTracker(store: writer2)
+for i in 0..<25 {
+    let o1 = tr1.beginOpportunity(task: .completion, trigger: .auto, language: .ru, profile: .baseline062, model: .none, keyUptime: Double(i))
+    _ = tr1.recordShow(correlationID: o1, language: .ru, task: .completion, trigger: .auto,
+                       attribution: Telemetry.Source.attribute([.frequencyDict])!, displayedSuffix: "абв",
+                       shownUptime: Double(i) + 0.05, v1Language: .ru)
+    let o2 = tr2.beginOpportunity(task: .nextWord, trigger: .auto, language: .en, profile: .baseline062, model: .none, keyUptime: Double(i))
+    _ = tr2.recordShow(correlationID: o2, language: .en, task: .nextWord, trigger: .auto,
+                       attribution: Telemetry.Source.attribute([.nextWordPhrases])!, displayedSuffix: "xyz",
+                       shownUptime: Double(i) + 0.04, v1Language: .en)
+}
+_ = waitSnapshot(writer1)
+let concSnap = waitSnapshot(writer2)
+guard case let .available(concBD) = concSnap.breakdown(for: concBuild.id) else {
+    fatalError("Concurrent writers must produce a consistent available breakdown")
+}
+precondition(concBD.totals().shown == 50)
+precondition(concSnap.builds[0].ru.shown == 25 && concSnap.builds[0].en.shown == 25)
+
+// 9d. Crash between writes: marks breakdown INCOMPLETE without guessing!
+let crashDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+defer { try? FileManager.default.removeItem(at: crashDir) }
+let crashBuild = Usage.Build(id: "crash-build", version: "0.6.2")
+let crashStore = PredictionUsageStore(directory: crashDir, build: crashBuild)
+let crashTracker = Telemetry.SessionTracker(store: crashStore)
+let c1 = crashTracker.beginOpportunity(task: .completion, trigger: .auto, language: .ru, profile: .baseline062, model: .none, keyUptime: 1.0)
+_ = crashTracker.recordShow(correlationID: c1, language: .ru, task: .completion, trigger: .auto,
+                            attribution: Telemetry.Source.attribute([.personalTerm])!, displayedSuffix: "ест",
+                            shownUptime: 1.03, v1Language: .ru)
+_ = waitSnapshot(crashStore)
+// Simulate crash right after v1 write, before telemetry write!
+crashStore.simulateCrashBeforeTelemetryWrite = true
+let c2 = crashTracker.beginOpportunity(task: .completion, trigger: .auto, language: .ru, profile: .baseline062, model: .none, keyUptime: 2.0)
+_ = crashTracker.recordShow(correlationID: c2, language: .ru, task: .completion, trigger: .auto,
+                            attribution: Telemetry.Source.attribute([.personalTerm])!, displayedSuffix: "ест",
+                            shownUptime: 2.04, v1Language: .ru)
+let crashedSnap = waitSnapshot(crashStore)
+precondition(crashedSnap.builds[0].ru.shown == 2, "v1 must still contain both shows")
+guard case let .incomplete(crashedBD) = crashedSnap.breakdown(for: crashBuild.id) else {
+    fatalError("Crash between writes MUST mark breakdown as incomplete")
+}
+precondition(crashedBD.totals().shown == 1, "must NOT guess or fabricate the missing show")
+
+// 9e. Invalid values in telemetry file -> rejected without corrupting v1
+let invalidTelDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+defer { try? FileManager.default.removeItem(at: invalidTelDir) }
+let invStore = PredictionUsageStore(directory: invalidTelDir, build: Usage.Build(id: "inv-b", version: "0.6.2"))
+invStore.record(.shown(latencyMS: 42), language: .ru)
+_ = waitSnapshot(invStore)
+let invTelURL = invalidTelDir.appendingPathComponent(PredictionUsageStore.breakdownFilename)
+let badTelemetry = Data(#"{"schemaVersion":1,"periods":[{"periodID":"inv-b","version":"0.6.2","incomplete":false,"v1RU":{"shown":-5,"accepted":0,"undone":0,"saved":0,"requests":0,"cycles":0},"v1EN":{"shown":0,"accepted":0,"undone":0,"saved":0,"requests":0,"cycles":0},"slices":[],"crossSourceAccepts":[]}]}"#.utf8)
+try badTelemetry.write(to: invTelURL)
+let invSnap = waitSnapshot(invStore)
+precondition(invSnap.builds.count == 1 && invSnap.builds[0].ru.shown == 1, "v1 stays readable when telemetry has invalid values")
+precondition(invSnap.breakdown(for: "inv-b") == .corrupted)
+let preservedBad = try Data(contentsOf: invTelURL)
+precondition(preservedBad == badTelemetry, "invalid telemetry file must be preserved untouched")
+
+// 9f. Corrupted telemetry file -> v1 remains usable & typing/recording never disrupted
+try Data("{broken json".utf8).write(to: invTelURL)
+invStore.record(.shown(latencyMS: 55), language: .ru)
+let corruptSnap = waitSnapshot(invStore)
+precondition(corruptSnap.builds[0].ru.shown == 2, "v1 updates continue cleanly even when telemetry file is corrupted")
+precondition(corruptSnap.breakdown(for: "inv-b") == .corrupted)
+
+// 10. discardActive() drops an opportunity cleanly (e.g. Keyboop's own preview box) without emitting v1 or telemetry events
+let discardDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+defer { try? FileManager.default.removeItem(at: discardDir) }
+let discardStore = PredictionUsageStore(directory: discardDir, build: Usage.Build(id: "discard-build", version: "0.6.2"))
+let discardTracker = Telemetry.SessionTracker(store: discardStore)
+let dOpp = discardTracker.beginOpportunity(task: .completion, trigger: .manual, language: .ru,
+                                           profile: .baseline062, model: .none, keyUptime: 1.0)
+discardTracker.recordManualRequest(correlationID: dOpp, language: .ru, v1Language: .ru)
+discardTracker.discardActive()
+discardTracker.recordDismissEsc(correlationID: dOpp)
+discardTracker.recordUnshownOutcome(.typingCancelled, correlationID: dOpp, isLate: true)
+let discardSnap = waitSnapshot(discardStore)
+precondition(discardSnap.builds.isEmpty && discardSnap.breakdown(for: "discard-build") == .unavailable,
+             "discardActive() must prevent any v1 or telemetry writes")
+
+// 11. Non-blocking keystroke-path overhead benchmark (zero synchronous I/O on caller thread)
+let benchDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+defer { try? FileManager.default.removeItem(at: benchDir) }
+let benchStore = PredictionUsageStore(directory: benchDir, build: Usage.Build(id: "bench-build", version: "0.6.2"))
+let benchTracker = Telemetry.SessionTracker(store: benchStore)
+let benchStart = ProcessInfo.processInfo.systemUptime
+for i in 0..<200 {
+    let cid = benchTracker.beginOpportunity(task: .completion, trigger: .auto, language: .ru,
+                                            profile: .baseline062, model: .none, keyUptime: Double(i))
+    _ = benchTracker.recordShow(correlationID: cid, language: .ru, task: .completion, trigger: .auto,
+                                attribution: Telemetry.Source.attribute([.frequencyDict])!,
+                                displayedSuffix: "ение", shownUptime: Double(i) + 0.02, v1Language: .ru)
+    benchTracker.recordFocusLossOrSilence()
+}
+let benchElapsedMS = (ProcessInfo.processInfo.systemUptime - benchStart) * 1000
+precondition(benchElapsedMS < 100, "200 telemetry cycles must enqueue non-blockingly on input thread (\(benchElapsedMS) ms)")
+_ = waitSnapshot(benchStore)
+print(String(format: "PASS: Task 1.2 telemetry lifecycle, multi-source, cross-period undo, storage edge cases, privacy (200 ops queued in %.2f ms)", benchElapsedMS))

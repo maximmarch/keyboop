@@ -9,14 +9,39 @@ final class WordCompletionRequest {
         owner == foreground || (isBrowser() && browserConfirms())
     }
 
+    private static let idLock = NSLock()
+    private static var nextID: UInt64 = 1
+
+    /// Ephemeral in-memory correlation ID linking request -> show -> switch -> accept -> undo.
+    /// Never persisted to disk or written to logs.
+    let correlationID: UInt64
+    let createdUptime: TimeInterval
+
     private let lock = NSLock()
     private var cancelled = false
     private var inference: URLSessionDataTask?
     private var typed = ""
+    private var computeStarted: TimeInterval?
+
+    init() {
+        correlationID = Self.idLock.withLock {
+            let id = Self.nextID
+            Self.nextID &+= 1
+            return id
+        }
+        createdUptime = ProcessInfo.processInfo.systemUptime
+    }
 
     var isCancelled: Bool { lock.withLock { cancelled } }
     var hasInference: Bool { lock.withLock { inference != nil } }
     var typedAhead: String { lock.withLock { typed } }
+    var computeStartUptime: TimeInterval? { lock.withLock { computeStarted } }
+
+    func markComputeStarted(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lock.withLock {
+            if computeStarted == nil { computeStarted = uptime }
+        }
+    }
 
     /// Additional physical input during this lookup. Bound stale work during long bursts.
     func appendTyped(_ text: String) -> Bool {

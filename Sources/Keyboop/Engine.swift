@@ -643,12 +643,12 @@ final class Engine: EventTapHandler {
 
     // Голосовой ввод (hold-to-talk) — делегируем оркестратору.
     func handleVoiceBegin() {
-        wordCompletion.invalidate()
+        wordCompletion.invalidate(reason: .unknown)
         wordCompletion.cancelPersonalLearningContext()
         VoiceController.shared.begin()
     }
     func handleVoiceAIBegin() {
-        wordCompletion.invalidate()
+        wordCompletion.invalidate(reason: .unknown)
         wordCompletion.cancelPersonalLearningContext()
         VoiceController.shared.begin(forcePostProcess: true)
     }
@@ -684,6 +684,7 @@ final class Engine: EventTapHandler {
         // «мёртв» ВО ВСЕХ приложениях. Раньше это происходило без единой строки в логе (гейт добавлен
         // в 0.2.60) — теперь логируем ПЕРЕХОДЫ и находим держателя (pid из ioreg, асинхронно).
         if IsSecureEventInputEnabled() {
+            wordCompletion.cancelPostShowTracking()
             wordCompletion.cancelPersonalLearningContext()
             noteSecureInput(true)
             liveFixLast = ""; buffer.clear(); TypographyCoordinator.shared.resetContext(); pendingContextClear = false; return false
@@ -1555,7 +1556,7 @@ final class Engine: EventTapHandler {
         if UndoLearner.shared.shouldSuppress(current: word) || UndoLearner.shared.isSessionProtected(word) { return }
         guard TextReplacer.replaceInline(deleteCount: word.count, with: converted, post: post) else { return }
         WeeklyActivity.shared.record(.corrections(1))
-        wordCompletion.invalidate()
+        wordCompletion.invalidate(reason: .unknown)
         buffer.applyConversion(converted: converted)
         liveFixLast = converted
         // Хвост — всё, что нельзя в колбэке (селект раскладки, звук, счётчики).
