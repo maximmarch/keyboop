@@ -355,3 +355,137 @@ done
 В `table_load_ms` отдельно показано однократное чтение и декодирование JSON.
 Медиана составила 18,9 мс для словаря и 72,0 мс для обеих таблиц. В приложении
 они загружаются на очереди подсказок, индекс следующего слова используется повторно.
+
+## Паспорт прогона и база 0.6.2 (Этап 1.1)
+
+Любое новое сравнение словарей, локальных моделей или живого пилота сопровождается
+стандартизированным паспортом прогона. Прежние прогоны Qwen выше (`llama-server`
+`6c01da627` и `b11490` в режиме CPU) нельзя напрямую объединять с результатами
+другого бинарника, другого квантования или режима GPU.
+
+### Шаблон паспорта прогона
+
+```yaml
+run_id: "<YYYY-MM-DD-label>"
+git_revision: "<commit-sha>"
+code_baseline: "<base-commit-sha>"
+build: "<version> (<build-id>, Swift -O / app bundle)"
+platform: "<arm64|x86_64>"
+macos: "<ProductVersion> (<BuildVersion>)"
+chip: "<SoC / CPU model>"
+memory_gb: <integer>
+power_mode: "<AC Power|Battery>, low_power=<on|off|unavailable>"
+model:
+  id: "<none | model-id>"
+  quantization: "<none | Q4_K_M | Q8_0 | F16 | ...>"
+  artifact_sha256: "<sha256 | none>"
+resources_sha256:
+  word_frequencies: "<sha256>"
+  next_words: "<sha256>"
+  completion_dictionary_ru: "<sha256>"
+  infill_words: "<sha256>"
+llama_server:
+  version: "<version / build / commit | not-used>"
+  binary_or_archive_sha256: "<sha256 | none>"
+  compute: "<CPU|Metal GPU>, n_gpu_layers=<N>"
+  threads: <N>
+  slots: <N>
+  ctx_size: <N>
+  app_left_window_utf16: 128
+sources_enabled:
+  personal_terms: <true|false>
+  glossary: <true|false>
+  field_reference: <true|false>
+  reply_context: <true|false>
+  personal_history: <true|false>
+  frequency_dictionary: <true|false>
+  next_word_ngrams: <true|false>
+  local_model: <true|false>
+  system_spellchecker: <true|false>
+confidence_profile: "<none | qwen3 (0.16/0.15) | baseline (0.08/0.15) | custom>"
+offline_datasets:
+  - path: "<relative-path>"
+    sha256: "<sha256>"
+    order: "array-order (fixed, unshuffled)"
+live_pilot_policy: "anonymized aggregates only; zero user text, app/site names, field IDs, text hashes, or keys"
+```
+
+> Примечание о профиле уверенности: в `Tests/PredictionEval/main.swift` CLI по умолчанию
+> использует профиль `qwen3` (`completion = 0.16`, `nextWord = 0.15`), тогда как приложение
+> (`PredictiveLocalModel.Confidence.forModel(_:)`) назначает `.qwen3` только для
+> `qwen3-0.6b-base`, а для прочих моделей — `.baseline` (`completion = 0.08`,
+> `nextWord = 0.15`). В паспорте всегда указывайте `--confidence` явно.
+
+### Зафиксированный паспорт среды (17 декабря 2026)
+
+- **Ветка / ревизия:** `codex/prediction-quality` (`6f015b25431debc8992bcf879332e883451fcf7d`), базовая ревизия кода Keyboop 0.6.2: `76c9482` (без правок исходников и ресурсов).
+- **Сборка:** Keyboop `0.6.2` (`CFBundleVersion = 0.6.2`), CLI скомпилирован `Apple Swift 6.4.4` (`swiftc -O -swift-version 5`), `Python 3.12.3`.
+- **Платформа / ОС / железо:** `arm64`, macOS `27.2` (Build `26B123`), `Apple M4 Pro`, `64 GiB` RAM (`68719476736` байт), питание `AC Power` (датчик `pmset -g therm` в среде недоступен, `0xe00002bc`).
+- **Встроенный `llama-server`:** `version: 0.6.0-dev (build 11490, commit 9c2e0e491)`, `Darwin arm64` (в составе `build/Keyboop-0.6.2-76c9482-arm64/Keyboop.app/Contents/Helpers/llama/llama-server`); архив `vendor/llama.cpp/b11490/llama-b11490-bin-macos-arm64.tar.gz`, SHA-256 `71b13bd1dff54f33a6ad9b74e1283a81fe3c2f41ddb4bb4905b53591e6179c63`. Штатные параметры управляемого сервера (`PredictionRuntime.swift`): `--ctx-size 512`, `--parallel 1`, `--threads 2`, `--n-gpu-layers 99` (arm64) / `0` (x86_64), `--cache-ram 0`, `--offline`, только loopback с `Authorization: Bearer`.
+- **Локальные модели:** каталог встроенных предиктивных моделей в `PredictionRuntime.swift` — `qwen3-0.6b-base` (`qwen3-0.6b-base-q4_k_m.gguf`, 396 704 512 байт, SHA-256 `218d3f063193b40008d4e63d90cf83e7dc6d33a8c6c1c647589f868a8fc74492`) и `qwen3.5-0.8b-base` (`Qwen3.5-0.8B-Base-Q4_K_M.gguf`, 529 297 024 байт, SHA-256 `c736a47eded0b5af672caf5f2622b4edd6a378a78c6e30a97867ccc6f6d39537`). Базовый прогон 1.1 выполнен в словарном режиме без запуска GGUF (`model = none`); пользовательский каталог моделей и настройки диктовки не изменялись.
+- **Контрольные суммы ресурсов и наборов (SHA-256, фиксированный порядок массива JSON):**
+  - `Sources/Keyboop/Resources/word_frequencies.json`: `8a21a2f9e4f3c93ed3227cc08d6578c227d3a96826e6fd56df51e1f12dc64019`
+  - `Sources/Keyboop/Resources/next_words.json`: `c77a9a87f321ffabd1605584c6f1dfe8e7fec747913fc18f967d5657bbaa1f373`
+  - `Sources/Keyboop/Resources/completion_dictionary_ru.json`: `f484d99d03633c72128f6b6cb65d96149b3fee52f19849fd127754c076280b51`
+  - `Sources/Keyboop/Resources/infill_words.json`: `1444881b008109bb0e908f4ae7531825ce4001579b00707ad893f067a8a5ba7d`
+  - `Sources/Keyboop/Resources/prediction_benchmark.json` (38): `293afec1956e249b2b2afebd863a78140a3b8145a639a4cc4ed426071cea522a`
+  - `Tests/PredictionEval/pipeline_traces.json` (27+5): `9d8fdf573db531d00db1f956f6434df584aa579b7d01e000bd727b855b233ca1`
+  - `Tests/PredictionEval/completion_holdout.json` (60): `20e21665504db55bb43625d6f11effe5dd431343b2b16a9f4ffa3b56b977cad6`
+  - `Tests/PredictionEval/completion_traces.json` (120): `bf7d7a735536dd541e18ea0731d346735c208914f949dd933d2fd05501965d0c`
+  - `Tests/PredictionEval/model_holdout.json`: `587af3f39e0cfabb661287b425ecd2204d7dfbd5ccf2ee4dc6d110766e5a6e97`
+  - `Tests/PredictionEval/gap_holdout.json`: `ec4fe8b5c7764384eb350e48272e9ecf5c774c22569c1209ca6774747868b1f3`
+  - `Tests/PredictionEval/infill_traces.json`: `ae9291df5dc2f6d9136fa32090a5163b542abd24e9d51e816887b6a94022f691`
+
+### Контроль без подсказок и база 0.6.2 на фиксированных наборах
+
+#### 1. Основной набор `prediction_benchmark.json` (38 примеров) и `pipeline_traces.json` (27 + 5)
+
+Команды: `tools/benchmark-prediction --dictionary` и `tools/benchmark-prediction --pipeline` (без модели; `dictionary_shows` = все показы, `model_shows = 0`).
+
+| Вариант / группа | Примеры | Показано | Точно (`hit_%`) | Точность (`precision_%`) | Неверные (`wrong_shows`) | Отриц. (`neg_shows / neg`) | Пропуски (`misses`) | Прервано | Потенц. нажатия | `first_p95_ms` | `modeled_key_p95_ms` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Контроль без подсказок (`all`, 38) | 38 | 0 | 0 (0,0%) | — | 0 | 0 / 0 | 38 | 0 | 0 | — | — |
+| **0.6.2 `--dictionary` (`all`, 38)** | **38** | **23** | **13 (34,2%)** | **56,5%** | **10** | — | — | **1** | **40** | **0,129** | **120,129** |
+| **0.6.2 `--pipeline` (`all`, 38)** | **38** | **23** | **13 (34,2%)** | **56,5%** | **10** | **0 / 0** | **14** | **1** | **40** | **0,129** | **120,129** |
+| 0.6.2 `--pipeline` `ru-partial` | 8 | 5 | 3 (37,5%) | 60,0% | 2 | 0 / 0 | 3 | 0 | 9 | 0,217 | 120,217 |
+| 0.6.2 `--pipeline` `ru-next` | 8 | 5 | 4 (50,0%) | 80,0% | 1 | 0 / 0 | 3 | 0 | 15 | 0,030 | 120,030 |
+| 0.6.2 `--pipeline` `en-partial` | 6 | 5 | 3 (50,0%) | 60,0% | 2 | 0 / 0 | 1 | 0 | 7 | 0,018 | 120,018 |
+| 0.6.2 `--pipeline` `en-next` | 6 | 5 | 3 (50,0%) | 60,0% | 2 | 0 / 0 | 1 | 0 | 9 | 0,007 | 120,007 |
+| 0.6.2 `--pipeline` `mixed` | 6 | 2 | 0 (0,0%) | 0,0% | 2 | 0 / 0 | 4 | 0 | 0 | 0,011 | 120,011 |
+| 0.6.2 `--pipeline` `interrupted` | 4 | 1 | 0 (0,0%) | 0,0% | 1 | 0 / 0 | 2 | 1 | 0 | 0,008 | 120,008 |
+| 0.6.2 `--pipeline` `trigger:completion` | 18 | 10 | 6 (33,3%) | 60,0% | 4 | 0 / 0 | 7 | 1 | 16 | 0,217 | 120,217 |
+| 0.6.2 `--pipeline` `trigger:next-word` | 20 | 13 | 7 (35,0%) | 53,8% | 6 | 0 / 0 | 7 | 0 | 24 | 0,030 | 120,030 |
+| Контроль без подсказок (`pipeline-edges`, 27) | 27 | 0 | 0 (0,0%) | — | 0 | 0 / 11 | 16 | 0 | 0 | — | — |
+| **0.6.2 `pipeline-edges` (`all`, 27)** | **27** | **8** | **5 (18,5%)** | **62,5%** | **3** | **1 / 11** | **8** | **1** | **12** | **0,087** | **120,087** |
+| 0.6.2 `pipeline-empty` (5) | 5 | 0 | 0 (0,0%) | — | 0 | 0 / 0 | 5 | 0 | 0 | — | — |
+| 0.6.2 `pipeline-history` (5) | 5 | 1 | 1 (20,0%) | 100,0% | 0 | 0 / 0 | 4 | 0 | 5 | 0,189 | 120,189 |
+
+- **Сверка ожидания 23 словарных показов:** расхождений нет. И `--dictionary`, и `--pipeline` на ревизии `76c9482` дают ровно **23** показа (13 точных, 10 неверных, 40 потенциально сэкономленных нажатий, `errors = 0`), что точно совпадает с проверкой `Tests/PredictionEval/pipeline_test.py`. Более раннее значение `26` в разделе «Базовый прогон этапа 1» выше относится к состоянию до этапа 5 (до добавления `completion_dictionary_ru.json` и сверки русских окончаний по двум частотным словарям, снизившей ошибочные показы с 13 до 10 и поднявшей точные с 12 до 13).
+- В `pipeline-edges` единственный лишний показ на отрицательных примерах (`1 / 11`) приходится на группу `abbreviation` (`1 / 2`); `right-text` (`0 / 2`), `finished-word` (`0 / 2`), `path` (`0 / 2`), `truncated-context` (`0 / 1`) и `typo` (`0 / 2`) пройдены с нулём показов. В `pipeline-history` все 4 защитных сценария (`personal-future`, `personal-copy`, `personal-document`, `personal-duplicate`) дали 0 показов, `personal-learn` дал 1 точный показ из истории (`history_shows = 1`).
+
+#### 2. Набор вариантов `completion_holdout.json` (60 примеров, `./Tests/PredictionChoices/run.sh`)
+
+| Вариант | Язык | Примеры (отриц.) | Авто: показано / точно / нажатия | Вызов: показано / Top-1 / Top-3 | Лишние на отриц. (авто / вызов) | Нажатия после переключений | При вызове на каждом | `lookup_p95_ms` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Контроль без подсказок | RU / EN | 30 (6) / 30 (6) | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 | 0 | 0 | — |
+| **0.6.2 базовый** | **RU** | **30 (6)** | **12 / 2 / 7** | **22 / 3 / 6** | **1 / 1** | **19** | **−11** | **0,675** |
+| **0.6.2 базовый** | **EN** | **30 (6)** | **19 / 7 / 15** | **19 / 7 / 13** | **0 / 0** | **36** | **6** | **0,015** |
+
+#### 3. Проверка подтверждённого принятия и неподтверждённой вставки (синтетическое поле)
+
+- **Tab и настройка по умолчанию (`⌥Tab`) дают ровно один подтверждённый счётчик:**
+  - По умолчанию в `Sources/Keyboop/AppSettings.swift` задано `wordCompletionKeyCode = 48` (Tab) и `wordCompletionModifiers = CGEventFlags.maskAlternate.rawValue` (`⌥Tab`). Голый `Tab` (`modifiers = 0`) разрешён тем же условием `EventTap.swift` (`keyCode == 48 && !event.flags.contains(.maskSecondaryFn)`).
+  - Обе конфигурации в `EventTap.swift` переводятся в одно значение `acceptance = .word` и на не-повторном `keyDown` один раз вызывают `engine.acceptWordCompletion(.word)` → `wordCompletion.accept(.word, ...)`.
+  - В `WordCompletion.accept` запись выполняется через `WordCompletionRequest.insert(readTarget:write:verify:)` не более одного раза и подтверждается перечитыванием поля через Accessibility (`PredictionPhrase.matchesEdit`). Только при `.confirmed` вызывается `recordAcceptance`, который ровно один раз записывает `.accepted(saved:)` в `PredictionUsageStore` и `.saved(saved)` в `WeeklyActivity`.
+- **Неподтверждённая вставка не засчитывается и не повторяется:**
+  - При возврате `false` из `write`, отмене запроса до/после записи или провале AX-проверки (например, обрезка/расхождение текста) `WordCompletionRequest.insert` возвращает `.unconfirmed` без повторной записи (`Tests/WordCompletion/run.sh`: проверено `writes == 1` и отказ от чтения при отмене).
+  - Ветка `.unconfirmed` в `WordCompletion.accept` не вызывает `recordAcceptance`, оставляя счётчики `PredictionUsageStore` и `WeeklyActivity` неизменными (`Tests/WeeklyEvents/run.sh`: `PASS unconfirmed completion`), а `Engine.acceptWordCompletion` очищает `buffer` и сбрасывает контекст типографики.
+- **Проверенные автоматические наборы базы 0.6.2:**
+  - `./Tests/PredictionUsage/run.sh` — `PASS` (измерения, отмена через границу замеров, повреждённые счётчики, конкурентная запись).
+  - `./Tests/PredictionChoices/run.sh` — `PASS` (таблица выше).
+  - `./Tests/WeeklyEvents/run.sh`, `./Tests/PredictionModes/run.sh`, `./Tests/WordCompletion/run.sh` — `PASS` (включая `unconfirmed completion`, 178 проверок в `WordCompletion` и отказ от повторной записи).
+  - `python3 Tests/PredictionEval/pipeline_test.py` — `PASS` (`Prediction pipeline CLI, infill fencing, model fallback, cancellation and personal holdout checks passed`; проверяет `--usage`, `--dictionary` (23 показа), `--compare-gaps`, `--pipeline`, подставной локальный HTTP-сервер `/completion` и `/infill`, отмену и `--tune-confidence`; требует разрешения loopback-соединений к `127.0.0.1`).
+
+> Для живого пилота на Mac (Этап 4.4) контроль без подсказок и базовый прогон 0.6.2
+> снимаются на одних и тех же фиксированных заданиях в одинаковых редакторах с записью
+> только обезличенных агрегатов (`tools/benchmark-prediction --usage` и время задания).
