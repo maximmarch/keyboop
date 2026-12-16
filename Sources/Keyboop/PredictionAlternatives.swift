@@ -43,4 +43,44 @@ enum PredictionAlternatives {
         }
         return results
     }
+
+    /// Policy-aware alternatives lookup. Hard-forbid decisions always return empty
+    /// and protected priority decisions never mix in weaker dictionary candidates.
+    static func suffixes(for decision: PredictionDecision.Decision, before: String, startsAtFieldStart: Bool,
+                         index: @autoclosure () -> WordCompletionIndex, next: @autoclosure () -> NextWordIndex?) -> [String] {
+        switch decision {
+        case .forbid:
+            return []
+        case let .protected(item):
+            return [item.suffix]
+        case let .confident(item):
+            if item.source == .personal { return [item.suffix] }
+            guard !PredictionReferenceIndex.isInsideCode(before),
+                  !PredictionDecision.isURLOrPath(before: before, completing: !item.prefix.isEmpty) else { return [] }
+            return PredictionDecision.rankedAlternatives(
+                primarySuffix: item.suffix, prefix: item.prefix,
+                before: before, startsAtFieldStart: startsAtFieldStart,
+                index: index(), next: next()
+            )
+        case let .uncertain(info):
+            guard !PredictionReferenceIndex.isInsideCode(before),
+                  !PredictionDecision.isURLOrPath(before: before, completing: !info.prefix.isEmpty) else { return [] }
+            if !info.manualAlternatives.isEmpty {
+                return Array(info.manualAlternatives.prefix(3))
+            }
+            return PredictionDecision.rankedAlternatives(
+                primarySuffix: nil, prefix: info.prefix,
+                before: before, startsAtFieldStart: startsAtFieldStart,
+                index: index(), next: next()
+            )
+        }
+    }
+
+    /// Advances candidate cycling while enforcing that forbidden decisions can never resurrect candidates.
+    static func cycle(alternatives: [String], currentIndex: Int?,
+                      decision: PredictionDecision.Decision) -> (index: Int, suffix: String)? {
+        guard !decision.isForbidden, alternatives.count > 1 else { return nil }
+        let nextIndex = ((currentIndex ?? 0) + 1) % alternatives.count
+        return (nextIndex, alternatives[nextIndex])
+    }
 }

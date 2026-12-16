@@ -340,6 +340,7 @@ final class Engine: EventTapHandler {
             var suggestionPreferences = settings.wordSuggestionPreferences
             var systemSpellingEnabled = settings.predictionSystemSpellingEnabled
             var infillEnabled = settings.predictionInfillEnabled
+            var predictionPolicy = PredictionDecision.Policy.localCurrent()
             PredictionRuntime.shared.setInfillEnabled(infillEnabled)
             wordCompletion.configurePersonalLearning(settings.personalPredictionEnabled)
             NotificationCenter.default.addObserver(
@@ -356,14 +357,16 @@ final class Engine: EventTapHandler {
                 let updated = self.settings.wordSuggestionPreferences
                 let spellcheck = self.settings.predictionSystemSpellingEnabled
                 let infill = self.settings.predictionInfillEnabled
+                let policy = PredictionDecision.Policy.localCurrent()
                 if infill != infillEnabled {
                     infillEnabled = infill
                     PredictionRuntime.shared.setInfillEnabled(infill)
                     self.wordCompletion.resetInferenceContext()
                 }
-                if updated != suggestionPreferences || spellcheck != systemSpellingEnabled {
+                if updated != suggestionPreferences || spellcheck != systemSpellingEnabled || policy != predictionPolicy {
                     suggestionPreferences = updated
                     systemSpellingEnabled = spellcheck
+                    predictionPolicy = policy
                     self.wordCompletion.resetInferenceContext()
                 }
                 self.refreshContextSnapshot()

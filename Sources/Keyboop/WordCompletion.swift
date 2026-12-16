@@ -151,10 +151,14 @@ final class WordCompletion {
 
     private let worker = DispatchQueue(label: "ru.keyboop.word-completion", qos: .userInitiated)
     private let renderPreview: ((String) -> Bool)?
+    private let policyProvider: () -> PredictionDecision.Policy
 
-    init(renderPreview: ((String) -> Bool)? = nil) {
+    init(renderPreview: ((String) -> Bool)? = nil,
+         policyProvider: @escaping () -> PredictionDecision.Policy = { PredictionDecision.Policy.localCurrent() }) {
         self.renderPreview = renderPreview
+        self.policyProvider = policyProvider
     }
+    var policy: PredictionDecision.Policy { policyProvider() }
     private var accessibilityRequestedPID: pid_t?
     private lazy var localModel = PredictiveLocalModel()
     private var glossaryIndex = (text: "", index: PredictionReferenceIndex(glossary: ""))
@@ -168,6 +172,10 @@ final class WordCompletion {
         return WordCompletionIndex(words: words)
     }()
     private lazy var nextWordIndex: NextWordIndex? = {
+        if let resources = Bundle.main.resourceURL,
+           let loaded = try? NextWordIndex.load(in: resources) {
+            return loaded
+        }
         guard let url = Bundle.main.url(forResource: "next_words", withExtension: "json"),
               let data = try? Data(contentsOf: url) else { return nil }
         return try? JSONDecoder().decode(NextWordIndex.self, from: data)
@@ -742,10 +750,16 @@ final class WordCompletion {
     private func prepareFollowingWord(for visible: Suggestion, request: WordCompletionRequest) {
         preparedNextWord = nil
         guard !visible.trigger.isInfill, AppSettings.shared.nextWordEnabled, !AppSettings.shared.predictionManualOnly else { return }
+        let currentPolicy = policy
         worker.async { [weak self] in
             guard let self, !request.isCancelled else { return }
             let before = (visible.field.before + visible.displayedSuffix + " ").replacingOccurrences(of: "\u{00a0}", with: " ")
-            guard let word = self.nextWordIndex?.predict(before: before, startsAtFieldStart: visible.field.startsAtFieldStart) else { return }
+            guard let word = PredictionDecision.prepareNextWord(
+                before: before,
+                startsAtFieldStart: visible.field.startsAtFieldStart,
+                next: self.nextWordIndex,
+                policy: currentPolicy
+            ) else { return }
             DispatchQueue.main.async {
                 guard self.request === request, let current = self.suggestion,
                       current.field.matches(visible.field), current.displayedSuffix == visible.displayedSuffix else { return }
@@ -828,7 +842,9 @@ final class WordCompletion {
             let field = Self.readField(pid: original.field.pid)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.request === request, var current = self.suggestion else { return }
-                guard let field, current.field.matchesInfill(field), current.alternatives == original.alternatives else {
+                guard let field, !IsSecureEventInputEnabled(),
+                      !PredictionReferenceIndex.isInsideCode(field.before),
+                      current.field.matchesInfill(field), current.alternatives == original.alternatives else {
                     self.invalidate(reason: .unknown)
                     return
                 }
@@ -998,12 +1014,17 @@ final class WordCompletion {
         let outcome: PredictionTelemetry.Outcome?
         var isLate = false
         switch reason {
-        case "prediction.lowConfidence":
+        case "prediction.lowConfidence",
+             "prediction.weakOneWord", "prediction.singleObservation",
+             "prediction.lowMargin", "prediction.lowSupport",
+             "prediction.shortSuffix", "prediction.ambiguous",
+             "prediction.unweightedOneWord", "prediction.contextConflict":
             outcome = .lowConfidence
         case "prediction.timeout":
             outcome = .timedOut
             isLate = true
         case "prediction.modelNotReady", "prediction.unavailable",
+             "prediction.modelDisabled",
              "prediction.infill.waiting", "prediction.infill.checking",
              "prediction.infill.unavailable", "prediction.infill.unsuitable":
             outcome = .modelNotReady
@@ -1014,7 +1035,8 @@ final class WordCompletion {
             } else {
                 outcome = .unknown
             }
-        case "prediction.noMatch", "prediction.spellcheck":
+        case "prediction.noMatch", "prediction.spellcheck",
+             "prediction.completedWord", "prediction.insideCode", "prediction.urlOrPath":
             outcome = .noCandidate
         default:
             outcome = nil
@@ -1244,23 +1266,30 @@ final class WordCompletion {
         }
         let personalHistory = history()
         let refIndex = referenceIndex(for: references)
-        let routed = PredictionDecision.resolve(before: field.before, after: field.after,
-                                                startsAtFieldStart: field.startsAtFieldStart,
-                                                endsAtFieldEnd: field.endsAtFieldEnd, trigger: trigger,
-                                                index: index, next: nextWordIndex,
-                                                references: refIndex,
-                                                useFieldReferences: references.useField, replySuffix: replyHost == nil ? nil : replySuffix,
-                                                personal: personalHistory,
-                                                preparedNextWord: preparedWord, dictionaryCompletion: dictionary?.completion)
-        let alternatives = offerAlternatives ? PredictionAlternatives.suffixes(for: routed, before: field.before,
-            startsAtFieldStart: field.startsAtFieldStart, index: index, next: nextWordIndex) : []
-        let choice: PredictionDecision.Choice
-        if command != nil, case let .model(_, prefix, _) = routed, let first = alternatives.first {
-            // An explicit request can offer a close lexical race. This choice
-            // still passes through the existing spelling veto below.
-            choice = .dictionary(prefix: prefix, suffix: first)
-        } else {
-            choice = routed
+        let currentPolicy = self.policy
+        let guards = PredictionDecision.GuardContext(
+            secureInput: IsSecureEventInputEnabled(),
+            privateField: false,
+            modeDisabled: false,
+            hasSelection: false,
+            cancelled: request.isCancelled,
+            allowLocalModel: useLocalModel,
+            requested: command != nil
+        )
+        let initialDecision = PredictionDecision.evaluate(
+            before: field.before, after: field.after,
+            startsAtFieldStart: field.startsAtFieldStart,
+            endsAtFieldEnd: field.endsAtFieldEnd, trigger: trigger,
+            index: index, next: nextWordIndex,
+            references: refIndex,
+            useFieldReferences: references.useField, replySuffix: replyHost == nil ? nil : replySuffix,
+            personal: personalHistory,
+            preparedNextWord: preparedWord, dictionaryCompletion: dictionary?.completion,
+            policy: currentPolicy, guards: guards
+        )
+        if initialDecision.isForbidden {
+            finished(nil, initialDecision.diagnosticReason)
+            return
         }
         func computeAttribution(for finalChoice: PredictionDecision.Choice, resolvedSuffix: String? = nil) -> PredictionTelemetry.SourceAttribution? {
             let decisionAttr = PredictionDecision.attribute(
@@ -1272,27 +1301,58 @@ final class WordCompletion {
             )
             return Self.telemetryAttribution(for: decisionAttr)
         }
-        func deliver(_ choice: PredictionDecision.Choice) {
+        func deliver(_ gatedDecision: PredictionDecision.Decision) {
             guard !request.isCancelled else { return }
             guard command?.binding.isCurrent != false else { finished(nil, "prediction.changed"); return }
-            finishSuggestion(choice, field: field, trigger: trigger, source: source, request: request,
+            if gatedDecision.isForbidden {
+                finished(nil, gatedDecision.diagnosticReason)
+                return
+            }
+            let finalDecision: PredictionDecision.Decision
+            let alternatives: [String]
+            if command != nil {
+                let manual = PredictionDecision.applyManualTrigger(
+                    to: gatedDecision, before: field.before,
+                    startsAtFieldStart: field.startsAtFieldStart,
+                    index: index, next: nextWordIndex
+                )
+                finalDecision = manual.decision
+                alternatives = offerAlternatives ? manual.alternatives : []
+                if finalDecision.isForbidden {
+                    finished(nil, finalDecision.diagnosticReason)
+                    return
+                }
+            } else {
+                finalDecision = gatedDecision
+                alternatives = offerAlternatives ? PredictionAlternatives.suffixes(
+                    for: gatedDecision, before: field.before,
+                    startsAtFieldStart: field.startsAtFieldStart,
+                    index: index, next: nextWordIndex
+                ) : []
+            }
+            if case .uncertain = finalDecision, !finalDecision.shouldQueryModel {
+                finished(nil, finalDecision.diagnosticReason)
+                return
+            }
+            finishSuggestion(finalDecision.choice, field: field, trigger: trigger, source: source, request: request,
                              useLocalModel: useLocalModel, replyContext: replyContext, dictionary: dictionary,
                              alternatives: alternatives, binding: command?.binding, baseline: baseline,
                              attribution: computeAttribution, finished: finished)
         }
 
-        if case .model = choice, !useLocalModel {
-            deliver(choice)
+        // System spelling check runs BEFORE manual promotion and BEFORE any model call.
+        if command == nil, case .uncertain = initialDecision, !initialDecision.shouldQueryModel {
+            deliver(initialDecision)
             return
         }
         guard useSystemSpelling,
-              let query = choice.systemQuery(before: field.before, startsAtFieldStart: field.startsAtFieldStart),
+              let query = initialDecision.systemQuery(before: field.before, startsAtFieldStart: field.startsAtFieldStart),
               query.mode != .previous || !index.contains(query.word) else {
-            deliver(choice)
+            deliver(initialDecision)
             return
         }
         SystemWordRecognizer.shared.recognize(query, replyOn: worker, isCancelled: { request.isCancelled }) { finding in
-            deliver(query.gate(choice, finding: finding))
+            deliver(query.gate(initialDecision, finding: finding))
         }
     }
 
