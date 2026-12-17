@@ -15,8 +15,10 @@ do {
     if args.first == "--v2-eval" {
         var remaining = Array(args.dropFirst())
         let v2Usage = "Expected --v2-eval <dataset.json> [--speed 60|120|200|400|ideal] "
-            + "[--policy baseline|suppress-weak|weighted-silent|weighted-wait|weighted-model] "
+            + "[--policy baseline|suppress-weak|weighted-silent|weighted-wait|weighted-model|unified] "
             + "[--port <number>] [--confidence qwen3|baseline] "
+            + "[--pool-limit 3|5|8] [--no-morphology] [--no-corroboration] [--no-context-support] "
+            + "[--no-frequency] [--no-history] [--no-model] [--no-utility] "
             + "[--[ru-|en-]min-share <Double>] [--[ru-|en-]min-margin <Double>] [--[ru-|en-]min-total <Int>] "
             + "[--[ru-|en-]min-next-len <Int>] [--[ru-|en-]min-comp-suffix <Int>] [--[ru-|en-]min-comp-lead <Double>] "
             + "[--[ru-|en-][no-]allow-one-word] [--[ru-|en-][no-]allow-legacy-two-word] [--[ru-|en-][no-]trust-manual] "
@@ -65,6 +67,44 @@ do {
             case "no-allow-legacy-two-word": target.allowLegacyTwoWordNextWord = false
             case "trust-manual": target.trustManualPhrases = true
             case "no-trust-manual": target.trustManualPhrases = false
+            case "pool-limit":
+                let k = try nextInt("--" + opt)
+                guard (1...16).contains(k) else {
+                    throw NSError(domain: "KeyboopEvaluation", code: 1,
+                                  userInfo: [NSLocalizedDescriptionKey: "Invalid --pool-limit value: \(k)"])
+                }
+                target.poolLimit = k
+            case "no-morphology": target.enableMorphology = false
+            case "morphology": target.enableMorphology = true
+            case "no-corroboration": target.enableMultiSourceCorroboration = false
+            case "corroboration": target.enableMultiSourceCorroboration = true
+            case "no-context-support": target.enableContextSupport = false
+            case "context-support": target.enableContextSupport = true
+            case "no-frequency": target.enableFrequency = false
+            case "frequency": target.enableFrequency = true
+            case "no-history": target.enableHistory = false
+            case "history": target.enableHistory = true
+            case "no-model": target.enableCalibratedModel = false
+            case "model": target.enableCalibratedModel = true
+            case "no-utility": target.enableUtilityGating = false
+            case "utility": target.enableUtilityGating = true
+            case "no-exact-dominance": target.preserveExactWordDominanceRule = false
+            case "exact-dominance": target.preserveExactWordDominanceRule = true
+            case "w-context": target.wContextSupport = try nextDouble("--" + opt)
+            case "w-frequency": target.wFrequency = try nextDouble("--" + opt)
+            case "w-morphology": target.wMorphology = try nextDouble("--" + opt)
+            case "w-corroboration": target.wMultiSourceCorroboration = try nextDouble("--" + opt)
+            case "w-history": target.wHistory = try nextDouble("--" + opt)
+            case "w-model": target.wCalibratedModel = try nextDouble("--" + opt)
+            case "min-leader-quality": target.minLeaderQualityScore = try nextDouble("--" + opt)
+            case "min-nw-evidence": target.minNextWordPredictiveEvidence = try nextDouble("--" + opt)
+            case "min-leader-margin": target.minLeaderMargin = try nextDouble("--" + opt)
+            case "min-comp-margin": target.minCompletionLeaderMargin = try nextDouble("--" + opt)
+            case "wrong-show-penalty": target.wrongShowPenalty = try nextDouble("--" + opt)
+            case "include-trailing-space": target.includeTrailingSpaceInSavings = true
+            case "no-include-trailing-space": target.includeTrailingSpaceInSavings = false
+            case "quality-norm": target.qualityNormalization = try nextDouble("--" + opt)
+            case "margin-norm": target.marginNormalization = try nextDouble("--" + opt)
             default: return false
             }
             return true
@@ -145,7 +185,7 @@ do {
             confidence: v2Confidence,
             allowSealedHoldout: allowSealedHoldout
         )
-        print("section\tgroup\tspeed\tpolicy\ttotal\tpositives\tcand_avail_%\ttop1_%\thit3_%\ttop1_acc_%\thit3_acc_%\tcoverage_%\tprec_shown_%\textra_pos_mismatch\textra_forbid\textra_low_utility\tforbid_model_queries\tpot_saved_per_pos\tstandalone_pot_saved_per_pos\tsim_cli_p50_ms\tsim_cli_p95_ms\tsim_cli_p99_ms\tlate_%")
+        print("section\tgroup\tspeed\tpolicy\ttotal\tpositives\tcand_avail_%\ttop1_%\thit3_%\ttop1_acc_%\thit3_acc_%\tcoverage_%\tprec_shown_%\textra_pos_mismatch\textra_forbid\textra_low_utility\tforbid_model_queries\tpot_saved_per_pos\tstandalone_pot_saved_per_pos\tsim_cli_p50_ms\tsim_cli_p95_ms\tsim_cli_p99_ms\tlate_%\tpool_recall_lost\tright_lemma_wrong_ending")
         for s in report.stratified {
             let pot = s.potentialSavedPerPosition.map { String(format: "%.2f", $0) } ?? "-"
             let sp = s.standalonePotentialSavedPerPosition.map { String(format: "%.2f", $0) } ?? "-"
@@ -159,7 +199,8 @@ do {
                 String(s.extraShowsLowUtility), String(s.forbidModelQueries),
                 pot, sp,
                 milliseconds(s.simLookupP50MS), milliseconds(s.simLookupP95MS), milliseconds(s.simLookupP99MS),
-                number(s.lateRatePercent)
+                number(s.lateRatePercent),
+                String(s.poolRecallLostCount), String(s.rightLemmaWrongEndingCount)
             ]
             print(row.joined(separator: "\t"))
         }
@@ -186,7 +227,7 @@ do {
             try data.write(to: jsonOut, options: .atomic)
         }
         if let positionsOut {
-            var lines = ["id\tlanguage\tdomain\ttask\tabstain_kind\tis_standalone\tprefix\texpected\tauto_shown\ttop3\tsource\twould_query_model\tcand_avail\ttop1_exact\thit3_exact\ttop1_acc\thit3_acc\tpot_saved\tsim_cli_lookup_ms\tlate\tphenomena"]
+            var lines = ["id\tlanguage\tdomain\ttask\tabstain_kind\tis_standalone\tprefix\texpected\tauto_shown\ttop3\tsource\twould_query_model\tcand_avail\ttop1_exact\thit3_exact\ttop1_acc\thit3_acc\tpot_saved\tsim_cli_lookup_ms\tlate\tpool_recall_lost\tright_lemma_wrong_ending\tphenomena"]
             func esc(_ s: String) -> String {
                 s.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ")
             }
@@ -199,7 +240,10 @@ do {
                     pos.candidateAvailable ? "1" : "0", pos.top1Exact ? "1" : "0", pos.hit3Exact ? "1" : "0",
                     pos.top1Acceptable ? "1" : "0", pos.hit3Acceptable ? "1" : "0",
                     String(pos.potentialSavedKeys), milliseconds(pos.simLookupMS),
-                    pos.lateForSpeed ? "1" : "0", pos.phenomena.joined(separator: ",")
+                    pos.lateForSpeed ? "1" : "0",
+                    pos.poolRecallLost ? "1" : "0",
+                    pos.rightLemmaWrongEnding ? "1" : "0",
+                    pos.phenomena.joined(separator: ",")
                 ]
                 lines.append(row.joined(separator: "\t"))
             }

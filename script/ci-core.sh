@@ -51,6 +51,8 @@ run ./Tests/ModelSafety/run.sh
 run ./Tests/SnippetStore/run.sh
 
 run ./Tests/WordCompletion/run.sh
+run ./Tests/RussianMorphology/run.sh
+run ./Tests/PredictionRanker/run.sh
 run ./Tests/PredictionModes/run.sh
 run ./Tests/PredictionChoices/run.sh
 run ./Tests/GapPrediction/run.sh

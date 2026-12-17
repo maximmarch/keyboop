@@ -185,7 +185,12 @@ final class WordCompletion {
               let data = try? Data(contentsOf: url) else { return [:] }
         return (try? JSONDecoder().decode([String: String].self, from: data)) ?? [:]
     }()
+    // Loaded lazily off the key-event thread on worker; degrades cleanly to .unavailable if missing/corrupt.
+    private lazy var morphology: RussianMorphology = RussianMorphology.loadDefault()
     // State owned by main. The worker only sees each request's cancellation flag.
+    private var stabilizer = PredictionRanker.DisplayStabilizer()
+    private var stabilizerRequestCounter: UInt64 = 0
+    private var activeStabilizerRequestID: UInt64 = 0
     private var request: WordCompletionRequest?
     private var lookupBinding: Binding?
     private var manualLookup: Binding?
@@ -360,7 +365,36 @@ final class WordCompletion {
         return PredictionTelemetry.ModelCategory.classify(modelID: modelID, usesExternalServer: false, enabled: true)
     }
 
+    private static func stabilizerNowMS() -> Double {
+        ProcessInfo.processInfo.systemUptime * 1000.0
+    }
+
+    private static func stabilizerContextBinding(
+        field: Field,
+        binding: Binding?,
+        dictionary: DictionaryContext?
+    ) -> PredictionRanker.DisplayStabilizer.ContextBinding {
+        let fieldID = String(CFHash(field.element))
+        let tabID = binding.map { "\($0.focus):\(String(describing: $0.scope))" } ?? "focus:\(TextReplacer.Target.currentGeneration.focus)"
+        let dictScope = dictionary.map { "\($0.scope.bundleID):\($0.revision)" } ?? "default"
+        return PredictionRanker.DisplayStabilizer.ContextBinding(
+            appID: "\(field.pid)",
+            fieldID: fieldID,
+            tabID: tabID,
+            dictionaryScopeID: dictScope
+        )
+    }
+
     private func clearRequest(reason: InvalidationReason = .unknown) {
+        let stabilizerReason: PredictionRanker.DisplayStabilizer.InvalidationReason
+        switch reason {
+        case .dismissedEsc: stabilizerReason = .escapeDismissed
+        case .typingCancelled: stabilizerReason = .divergentTyping
+        case .accepted: stabilizerReason = .delayedTabAccepted
+        case .superseded: stabilizerReason = .contextMismatch
+        case .unknown: stabilizerReason = .tabOrWindowSwitch
+        }
+        _ = stabilizer.invalidate(stabilizerReason)
         // The tap has already consumed these switches. If cancelled before
         // display, charge their actions without claiming a successful cycle.
         let outstanding = manualLookup == nil ? pendingCycles : 1 + queuedCommands
@@ -545,8 +579,14 @@ final class WordCompletion {
         didObserveAllowedTyping = true
         tail.typed += characters
         guard let remainder = PredictionPhrase.remaining(tail.original.suffix, afterTyping: tail.typed) else {
+            if policy.mode == .unifiedRanker {
+                _ = stabilizer.invalidate(.divergentTyping)
+            }
             telemetry.observeAllowedCharacter(characters, at: now)
             return false
+        }
+        if policy.mode == .unifiedRanker {
+            _ = stabilizer.handleTypedText(characters, nowMS: now * 1000.0)
         }
         if let oppID = tail.original.telemetryCorrelationID {
             telemetry.recordPartialTyped(correlationID: oppID, characters: characters, newRemainder: remainder, at: now)
@@ -758,6 +798,7 @@ final class WordCompletion {
                 before: before,
                 startsAtFieldStart: visible.field.startsAtFieldStart,
                 next: self.nextWordIndex,
+                morphology: currentPolicy.mode == .unifiedRanker ? self.morphology : nil,
                 policy: currentPolicy
             ) else { return }
             DispatchQueue.main.async {
@@ -852,6 +893,9 @@ final class WordCompletion {
                 current.field = field
                 current.choice = i
                 current.suffix = current.alternatives[i]
+                if self.policy.mode == .unifiedRanker {
+                    _ = self.stabilizer.handleManualCycle(alternatives: current.alternatives)
+                }
                 if i < current.alternativeSources.count {
                     current.currentSource = current.alternativeSources[i]
                 }
@@ -885,6 +929,9 @@ final class WordCompletion {
         invalidate(reason: cancelReason)
         let request = WordCompletionRequest()
         self.request = request
+        stabilizerRequestCounter &+= 1
+        let stabilizerReqID = stabilizerRequestCounter
+        activeStabilizerRequestID = stabilizerReqID
         manualLookup = command?.binding
         typingTrigger = trigger.isInfill || command != nil ? nil : trigger
         let telemetryTrigger: PredictionTelemetry.Trigger = command != nil ? .manual : .auto
@@ -944,10 +991,13 @@ final class WordCompletion {
             self.lookupBinding = binding
             let usePersonal = self.personalLearningEnabled
             let useSystemSpelling = settings.predictionSystemSpellingEnabled
+            let effectiveBinding = command?.binding ?? binding
             self.worker.async { [weak self] in
                 guard let self, !request.isCancelled else { return }
                 request.markComputeStarted()
                 self.makeSuggestion(pid: pid, trigger: trigger, source: source, request: request,
+                                    lengthMode: length, stabilizerRequestID: stabilizerReqID,
+                                    stabilizerBinding: effectiveBinding,
                                     command: command, offerAlternatives: offerAlternatives, separate: separate,
                                     useLocalModel: useLocalModel, useInfill: useInfill, references: references,
                                     host: host, dictionaryScope: scope, usePersonal: usePersonal, useSystemSpelling: useSystemSpelling,
@@ -974,6 +1024,17 @@ final class WordCompletion {
                         }
                         candidate.suffix = suffix
                         candidate.binding = command?.binding ?? binding
+                        if self.policy.mode == .unifiedRanker,
+                           let visible = self.suggestion,
+                           !visible.trigger.isInfill {
+                            // DisplayStabilizer strict invariant: late updates may ONLY extend the visible text
+                            // without ever replacing or mutating the already-visible first word.
+                            let visibleFirst = PredictionPhrase.firstChunk(visible.suffix)
+                            let candidateFirst = PredictionPhrase.firstChunk(candidate.suffix)
+                            guard candidateFirst == visibleFirst, candidate.suffix.hasPrefix(visible.suffix) else {
+                                return
+                            }
+                        }
                         if length == .word, candidate.alternatives.count > 1 {
                             var trimmed: [String] = []
                             var trimmedSources: [PredictionTelemetry.Source] = []
@@ -1077,6 +1138,15 @@ final class WordCompletion {
         guard let candidate = suggestion, isEligible(candidate.trigger), candidate.isCurrent,
               Self.keyboardLayoutID() == candidate.inputSource else { return false }
         if candidate.trigger.isInfill { return acceptInfill(candidate, finished: finished) }
+        if policy.mode == .unifiedRanker, stabilizer.visibleSuggestion != nil {
+            let ctxBinding = Self.stabilizerContextBinding(
+                field: candidate.field, binding: candidate.binding, dictionary: candidate.dictionaryContext
+            )
+            if case .cleared(.contextMismatch) = stabilizer.accept(mode, contextBinding: ctxBinding) {
+                invalidate(reason: .superseded)
+                return false
+            }
+        }
         var visible = candidate.displayedSuffix
         if let visibleLimit, visible.hasPrefix(visibleLimit) { visible = visibleLimit }
         guard let accepted = PredictionPhrase.accept(mode, suffix: candidate.suffix, visible: visible) else { return false }
@@ -1192,6 +1262,8 @@ final class WordCompletion {
     }
 
     private func makeSuggestion(pid: pid_t, trigger initial: Trigger, source: String, request: WordCompletionRequest,
+                                lengthMode: PredictionLength, stabilizerRequestID: UInt64,
+                                stabilizerBinding: Binding?,
                                 command: Command?, offerAlternatives: Bool, separate: Bool,
                                 useLocalModel: Bool, useInfill: Bool, references: PredictionReferenceIndex.Preferences,
                                 host: ReplyMessageReader.Host?, dictionaryScope: WebsiteContextProvider.LearningScope?,
@@ -1276,17 +1348,39 @@ final class WordCompletion {
             allowLocalModel: useLocalModel,
             requested: command != nil
         )
-        let initialDecision = PredictionDecision.evaluate(
-            before: field.before, after: field.after,
-            startsAtFieldStart: field.startsAtFieldStart,
-            endsAtFieldEnd: field.endsAtFieldEnd, trigger: trigger,
-            index: index, next: nextWordIndex,
-            references: refIndex,
-            useFieldReferences: references.useField, replySuffix: replyHost == nil ? nil : replySuffix,
-            personal: personalHistory,
-            preparedNextWord: preparedWord, dictionaryCompletion: dictionary?.completion,
-            policy: currentPolicy, guards: guards
-        )
+        let activeMorphology: RussianMorphology? = currentPolicy.mode == .unifiedRanker ? self.morphology : nil
+        let unifiedEval: PredictionDecision.UnifiedEvaluation?
+        let initialDecision: PredictionDecision.Decision
+        if currentPolicy.mode == .unifiedRanker {
+            let evaluated = PredictionDecision.evaluateUnified(
+                before: field.before, after: field.after,
+                startsAtFieldStart: field.startsAtFieldStart,
+                endsAtFieldEnd: field.endsAtFieldEnd, trigger: trigger,
+                index: index, next: nextWordIndex,
+                references: refIndex,
+                useFieldReferences: references.useField, replySuffix: replyHost == nil ? nil : replySuffix,
+                personal: personalHistory,
+                preparedNextWord: preparedWord, dictionaryCompletion: dictionary?.completion,
+                morphology: activeMorphology,
+                lengthMode: lengthMode,
+                policy: currentPolicy, guards: guards
+            )
+            unifiedEval = evaluated
+            initialDecision = evaluated.decision
+        } else {
+            unifiedEval = nil
+            initialDecision = PredictionDecision.evaluate(
+                before: field.before, after: field.after,
+                startsAtFieldStart: field.startsAtFieldStart,
+                endsAtFieldEnd: field.endsAtFieldEnd, trigger: trigger,
+                index: index, next: nextWordIndex,
+                references: refIndex,
+                useFieldReferences: references.useField, replySuffix: replyHost == nil ? nil : replySuffix,
+                personal: personalHistory,
+                preparedNextWord: preparedWord, dictionaryCompletion: dictionary?.completion,
+                policy: currentPolicy, guards: guards
+            )
+        }
         if initialDecision.isForbidden {
             finished(nil, initialDecision.diagnosticReason)
             return
@@ -1324,19 +1418,48 @@ final class WordCompletion {
                 }
             } else {
                 finalDecision = gatedDecision
-                alternatives = offerAlternatives ? PredictionAlternatives.suffixes(
-                    for: gatedDecision, before: field.before,
-                    startsAtFieldStart: field.startsAtFieldStart,
-                    index: index, next: nextWordIndex
-                ) : []
+                if let unifiedEval, !unifiedEval.manualAlternatives.isEmpty {
+                    alternatives = offerAlternatives ? unifiedEval.manualAlternatives : []
+                } else {
+                    alternatives = offerAlternatives ? PredictionAlternatives.suffixes(
+                        for: gatedDecision, before: field.before,
+                        startsAtFieldStart: field.startsAtFieldStart,
+                        index: index, next: nextWordIndex
+                    ) : []
+                }
             }
             if case .uncertain = finalDecision, !finalDecision.shouldQueryModel {
                 finished(nil, finalDecision.diagnosticReason)
                 return
             }
+            if let unifiedEval, currentPolicy.mode == .unifiedRanker, let rankResult = unifiedEval.rankResult {
+                let nowMS = Self.stabilizerNowMS()
+                let deadlineMS = nowMS + Double(PredictionDecision.modelBudgetMS)
+                let ctxBinding = Self.stabilizerContextBinding(field: field, binding: stabilizerBinding, dictionary: dictionary)
+                let allowDefer = finalDecision.shouldQueryModel && useLocalModel
+                let prefix = unifiedEval.rankContext?.prefix ?? ""
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.request === request else { return }
+                    _ = self.stabilizer.beginFastEvaluation(
+                        requestID: stabilizerRequestID,
+                        nowMS: nowMS,
+                        deadlineMS: deadlineMS,
+                        contextBinding: ctxBinding,
+                        prefix: prefix,
+                        rankResult: rankResult,
+                        lengthMode: lengthMode,
+                        allowDeferToModel: allowDefer,
+                        allowAsyncExtension: false
+                    )
+                }
+            }
             finishSuggestion(finalDecision.choice, field: field, trigger: trigger, source: source, request: request,
                              useLocalModel: useLocalModel, replyContext: replyContext, dictionary: dictionary,
                              alternatives: alternatives, binding: command?.binding, baseline: baseline,
+                             unifiedEval: unifiedEval, unifiedPolicy: currentPolicy,
+                             activeMorphology: activeMorphology, stabilizerRequestID: stabilizerRequestID,
+                             stabilizerBinding: stabilizerBinding,
+                             lengthMode: lengthMode,
                              attribution: computeAttribution, finished: finished)
         }
 
@@ -1446,6 +1569,12 @@ final class WordCompletion {
     private func finishSuggestion(_ choice: PredictionDecision.Choice, field: Field, trigger: Trigger, source: String,
                                   request: WordCompletionRequest, useLocalModel: Bool, replyContext: ReplyContext?,
                                   dictionary: DictionaryContext?, alternatives: [String], binding: Binding?, baseline: String,
+                                  unifiedEval: PredictionDecision.UnifiedEvaluation?,
+                                  unifiedPolicy: PredictionDecision.Policy,
+                                  activeMorphology: RussianMorphology?,
+                                  stabilizerRequestID: UInt64,
+                                  stabilizerBinding: Binding?,
+                                  lengthMode: PredictionLength,
                                   attribution: @escaping (PredictionDecision.Choice, String?) -> PredictionTelemetry.SourceAttribution?,
                                   finished: @escaping (Suggestion?, String) -> Void) {
         let pid = field.pid
@@ -1526,15 +1655,81 @@ final class WordCompletion {
         let scope = connection.apiKey.map { _ in cacheScope(for: current, source: source) }
         let context = scope == nil ? before : PredictiveLocalModel.stableContext(before, caretPosition: current.position)
         // A matching burst may consume the beginning of the returned phrase.
+        let modelStartMS = Self.stabilizerNowMS()
         let deadline = DispatchTime.now() + .milliseconds(PredictionDecision.modelBudgetMS)
         localModel.predict(before: context, contextWord: contextWord, completing: !prefix.isEmpty,
                            endpoint: connection.baseURL, apiKey: connection.apiKey, cacheScope: scope,
                            request: request, deadline: deadline, confidence: .forModel(connection.modelID)) { [weak self] event in
             self?.worker.async {
-                guard !request.isCancelled else { return }
+                guard let self, !request.isCancelled else { return }
                 switch event {
                 case .partial(let text), .finished(.some(let text)):
                     guard DispatchTime.now() <= deadline else { finished(nil, "prediction.timeout"); return }
+                    if let unifiedEval, unifiedPolicy.mode == .unifiedRanker, let baseCtx = unifiedEval.rankContext {
+                        let latencyMS = max(0.0, Self.stabilizerNowMS() - modelStartMS)
+                        let modelRaw = PredictionRanker.RawCandidate(
+                            insertionSuffix: text,
+                            fullForm: prefix + text,
+                            task: baseCtx.task,
+                            sources: [.localModel],
+                            modelScore: PredictionRanker.ModelScore(
+                                calibratedProbability: 0.78,
+                                latencyMS: latencyMS,
+                                profile: connection.modelID
+                            )
+                        )
+                        let reranked = PredictionRanker.rank(
+                            candidates: unifiedEval.rawFastCandidates + [modelRaw],
+                            context: baseCtx,
+                            poolConfig: unifiedPolicy.rankerPoolConfig,
+                            scoringConfig: unifiedPolicy.rankerScoringConfig,
+                            utilityPolicy: unifiedPolicy.rankerUtilityPolicy,
+                            morphology: activeMorphology
+                        )
+                        guard let winner = reranked.decision.shownCandidate else {
+                            if case .finished = event { finished(nil, "prediction.lowConfidence") }
+                            return
+                        }
+                        let ctxBinding = Self.stabilizerContextBinding(field: field, binding: stabilizerBinding, dictionary: dictionary)
+                        let nowMS = Self.stabilizerNowMS()
+                        let winningSuffix = winner.candidate.insertionSuffix
+                        let isFinalEvent: Bool
+                        if case .finished = event { isFinalEvent = true } else { isFinalEvent = false }
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, self.request === request else { return }
+                            let transition = self.stabilizer.receiveAsyncResponse(
+                                requestID: stabilizerRequestID,
+                                nowMS: nowMS,
+                                contextBinding: ctxBinding,
+                                rankResult: reranked
+                            )
+                            switch transition {
+                            case .showedImmediately, .extendedVisible:
+                                self.worker.async {
+                                    publish(winningSuffix, prefix: prefix, reason: "prediction.model", modelCategory: modelCat)
+                                }
+                            case let .ignoredStaleResponse(staleReason):
+                                if isFinalEvent && self.suggestion == nil {
+                                    let reason: String
+                                    switch staleReason {
+                                    case .deadlinePassed: reason = "prediction.timeout"
+                                    case .utilityAbstained: reason = "prediction.lowConfidence"
+                                    default: reason = "prediction.changed"
+                                    }
+                                    self.worker.async { finished(nil, reason) }
+                                }
+                            case .noChange:
+                                if isFinalEvent && self.suggestion == nil {
+                                    self.worker.async { finished(nil, "prediction.lowConfidence") }
+                                }
+                            case .cleared, .deferredPendingAsync, .trimmedOnTypeAhead, .accepted, .cycled:
+                                if isFinalEvent && self.suggestion == nil {
+                                    self.worker.async { finished(nil, "prediction.changed") }
+                                }
+                            }
+                        }
+                        return
+                    }
                     publish(text, prefix: prefix, reason: "prediction.model", modelCategory: modelCat)
                 case .failed(let reason): finished(nil, reason)
                 case .finished(nil): finished(nil, "prediction.noMatch")

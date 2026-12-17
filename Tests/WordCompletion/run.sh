@@ -4,7 +4,7 @@ cd "$(dirname "$0")/../.."
 
 test_dir="$(mktemp -d "${TMPDIR:-/tmp}/keyboop-word-tests.XXXXXX")"
 trap 'rm -rf "$test_dir"' EXIT
-sources=(Sources/Keyboop/{WordCompletionIndex,NextWordIndex,LayoutData,ExtraWords,PredictionPhrase,PredictiveLocalModel,WordCompletionRequest,ReplyMessageText,PredictionReferenceIndex,PersonalPredictionStore,PredictionDecision,PersonalDictionary}.swift)
+sources=(Sources/Keyboop/{WordCompletionIndex,NextWordIndex,LayoutData,ExtraWords,PredictionPhrase,PredictionStyle,PredictiveLocalModel,WordCompletionRequest,ReplyMessageText,PredictionReferenceIndex,PersonalPredictionStore,RussianMorphology,PredictionRanker,PredictionDecision,PersonalDictionary}.swift)
 swiftc -O -swift-version 5 -module-cache-path "$test_dir/modules" \
   "${sources[@]}" Tests/WordCompletion/*.swift -o "$test_dir/tests"
 KEYBOOP_DATA_DIR="$PWD/Sources/Keyboop/Resources" "$test_dir/tests"

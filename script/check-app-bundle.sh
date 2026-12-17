@@ -56,8 +56,8 @@ fi
 for resource in AppIcon.icns models-catalog.json gigaam-onnx-catalog.json trigrams_en.json trigrams_ru.json \
     gigaam-stream/{prepare.sh,prepare_gigaam_stream.py,check_gigaam_stream.py,gigaam_stream_coreml.py,probe.wav} \
     gigaam-stream/{gigaam-stream-requirements.txt,gigaam-stream-coreml-requirements.txt} \
-    typo_rules.json words_en.json words_ru.json word_frequencies.json next_words.json infill_words.json \
-    completion_dictionary_ru.json Extensions/chrome/{manifest.json,background.js,popup.js,popup.html} \
+    typo_rules.json words_en.json words_ru.json word_frequencies.json next_words.json next_words_weighted.json infill_words.json \
+    completion_dictionary_ru.json morphology_ru_v1.json Extensions/chrome/{manifest.json,background.js,popup.js,popup.html} \
     Extensions/chrome/icons/{icon-16,icon-48,icon-128}.png THIRD_PARTY.md LICENSE Licenses/Versions.txt \
     Licenses/{Sparkle,transcribe.cpp,ggml,silero_vad,miniz,keyswitcher,onnxruntime}/LICENSE \
     Licenses/transcribe.cpp/THIRD-PARTY-LICENSES.md Licenses/{ggml,silero_vad,miniz}/UPSTREAM \

@@ -7,6 +7,9 @@ import Foundation
 /// or network calls.
 enum PredictionRanker {
 
+    /// Locked Stage 4 ranker version identifier (calibrated on calibration.json in Task 4.3).
+    static let version = "stage4-ranker-v1-locked"
+
     // MARK: - Core Data Types (Task 4.1)
 
     enum Task: String, Equatable, Hashable, Sendable, CaseIterable {
@@ -219,6 +222,17 @@ enum PredictionRanker {
         static let compact3 = PoolConfiguration(maxCandidates: 3)
         static let balanced5 = PoolConfiguration(maxCandidates: 5)
         static let full8 = PoolConfiguration(maxCandidates: 8)
+        /// Locked Stage 4 calibrated pool configuration (Task 4.1 & 4.3).
+        static let calibrated = PoolConfiguration(
+            maxCandidates: 8,
+            reserveModelSlot: true,
+            reserveHistorySlot: true,
+            minPrefixLength: 3,
+            minCompletionSuffixLength: 2,
+            minProtectedSuffixLength: 2,
+            minNextWordLength: 2,
+            rejectWhenPrefixIsCompletedWord: false
+        )
     }
 
     struct RankContext: Equatable, Hashable, Sendable {
@@ -315,7 +329,8 @@ enum PredictionRanker {
             from rawCandidates: [RawCandidate],
             context: RankContext,
             config: PoolConfiguration = .full8,
-            morphology: RussianMorphology? = nil
+            morphology: RussianMorphology? = nil,
+            scoringConfig: ScoringConfiguration = .default
         ) -> CandidatePool {
             if context.isForbidden {
                 return CandidatePool(
@@ -381,7 +396,7 @@ enum PredictionRanker {
 
             // Step 3: Deterministic pre-cap ordering + slot reservation for model and history.
             let cap = max(0, config.maxCandidates)
-            let preOrdered = sortDeterministically(deduped)
+            let preOrdered = sortDeterministically(deduped, scoringConfig: scoringConfig)
 
             if cap == 0 {
                 return CandidatePool(
@@ -447,7 +462,7 @@ enum PredictionRanker {
                 }
             }
 
-            let finalSelected = sortDeterministically(selected)
+            let finalSelected = sortDeterministically(selected, scoringConfig: scoringConfig)
             let finalKeys = Set(finalSelected.map(canonicalIdentity))
             let evicted = preOrdered.filter { !finalKeys.contains(canonicalIdentity($0)) }
 
@@ -810,7 +825,7 @@ enum PredictionRanker {
             "\(c.task.rawValue)|\(c.fullForm.precomposedStringWithCanonicalMapping)"
         }
 
-        private static func sortDeterministically(_ candidates: [Candidate]) -> [Candidate] {
+        private static func sortDeterministically(_ candidates: [Candidate], scoringConfig: ScoringConfiguration = .default) -> [Candidate] {
             let maxPrimary = candidates.compactMap { $0.completionWeights?.hasPrimary == true ? $0.completionWeights?.primary : nil }.max() ?? 0
             let maxAux = candidates.compactMap { $0.completionWeights?.hasAuxiliary == true ? $0.completionWeights?.auxiliary : nil }.max() ?? 0
             return candidates.sorted { lhs, rhs in
@@ -820,25 +835,20 @@ enum PredictionRanker {
                     let rr = protectedRank(rhs)
                     if lr != rr { return lr < rr }
                 }
-                let ls = preCapStrength(lhs, maxPrimary: maxPrimary, maxAux: maxAux)
-                let rs = preCapStrength(rhs, maxPrimary: maxPrimary, maxAux: maxAux)
+                let ls = preCapStrength(lhs, maxPrimary: maxPrimary, maxAux: maxAux, cfg: scoringConfig)
+                let rs = preCapStrength(rhs, maxPrimary: maxPrimary, maxAux: maxAux, cfg: scoringConfig)
                 if abs(ls - rs) > 1e-12 { return ls > rs }
                 return deterministicTieBreak(lhs, rhs)
             }
         }
 
-        private static func preCapStrength(_ c: Candidate, maxPrimary: Int, maxAux: Int) -> Double {
-            let cfg = ScoringConfiguration.default
-            let ctxFeat = PredictionRanker.contextSupportFeature(c.contextSupport)
-            let freqFeat = PredictionRanker.frequencyFeature(c, poolMaxPrimary: maxPrimary, poolMaxAux: maxAux)
-            let corrFeat = PredictionRanker.corroborationFeature(c.sources)
-            let histFeat = PredictionRanker.historyFeature(c)
-            let modFeat = PredictionRanker.calibratedModelFeature(c.modelScore)
-            return cfg.wContextSupport * ctxFeat
-                + cfg.wFrequency * freqFeat
-                + cfg.wMultiSourceCorroboration * corrFeat
-                + cfg.wHistory * histFeat
-                + cfg.wCalibratedModel * modFeat
+        private static func preCapStrength(_ c: Candidate, maxPrimary: Int, maxAux: Int, cfg: ScoringConfiguration) -> Double {
+            let ctxFeat = cfg.enableContextSupport ? cfg.wContextSupport * PredictionRanker.contextSupportFeature(c.contextSupport) : 0.0
+            let freqFeat = cfg.enableFrequency ? cfg.wFrequency * PredictionRanker.frequencyFeature(c, poolMaxPrimary: maxPrimary, poolMaxAux: maxAux) : 0.0
+            let corrFeat = cfg.enableMultiSourceCorroboration ? cfg.wMultiSourceCorroboration * PredictionRanker.corroborationFeature(c.sources) : 0.0
+            let histFeat = cfg.enableHistory ? cfg.wHistory * PredictionRanker.historyFeature(c) : 0.0
+            let modFeat = cfg.enableCalibratedModel ? cfg.wCalibratedModel * PredictionRanker.calibratedModelFeature(c.modelScore) : 0.0
+            return ctxFeat + freqFeat + corrFeat + histFeat + modFeat
         }
     }
 
@@ -861,6 +871,21 @@ enum PredictionRanker {
         var enableCalibratedModel: Bool = true
 
         static let `default` = ScoringConfiguration()
+        /// Locked Stage 4 calibrated scoring weights (Task 4.3 on calibration.json).
+        static let calibrated = ScoringConfiguration(
+            wContextSupport: 0.45,
+            wFrequency: 0.65,
+            wMorphology: 1.00,
+            wMultiSourceCorroboration: 0.20,
+            wHistory: 0.40,
+            wCalibratedModel: 0.55,
+            enableContextSupport: true,
+            enableFrequency: true,
+            enableMorphology: true,
+            enableMultiSourceCorroboration: true,
+            enableHistory: true,
+            enableCalibratedModel: true
+        )
     }
 
     struct RawFeatures: Equatable, Sendable {
@@ -901,6 +926,7 @@ enum PredictionRanker {
     }
 
     struct UtilityPolicy: Equatable, Hashable, Sendable {
+        var enableUtilityGating: Bool = true
         var acceptActionCost: Double = 1.0
         var wrongShowPenalty: Double = 1.6
         var minLeaderQualityScore: Double = 0.25
@@ -909,14 +935,38 @@ enum PredictionRanker {
         /// (e.g. "качественные дороги").
         var minNextWordPredictiveEvidence: Double = 0.22
         var minLeaderMargin: Double = 0.08
+        /// Optional completion-specific margin override (nil falls back to `minLeaderMargin`).
+        var minCompletionLeaderMargin: Double? = nil
         var minVisibleCharacters: Int = 2
         var minTimelinessProbability: Double = 0.15
         /// Explicit abstain option value = 0.0; only strictly positive utility auto-shows.
         var abstainThreshold: Double = 0.0
+        /// Whether expected savings accounts for the automatic trailing space on word acceptance.
+        var includeTrailingSpaceInSavings: Bool = false
+        var qualityNormalization: Double = 0.85
+        var marginNormalization: Double = 0.30
         var strongDictionaryQualityThreshold: Double = 0.50
         var strongDictionaryMarginThreshold: Double = 0.15
 
         static let `default` = UtilityPolicy()
+        /// Locked Stage 4 calibrated utility policy (Task 4.3 on calibration.json).
+        static let calibrated = UtilityPolicy(
+            enableUtilityGating: true,
+            acceptActionCost: 1.0,
+            wrongShowPenalty: 1.00,
+            minLeaderQualityScore: 0.25,
+            minNextWordPredictiveEvidence: 0.40,
+            minLeaderMargin: 0.10,
+            minCompletionLeaderMargin: 0.014,
+            minVisibleCharacters: 2,
+            minTimelinessProbability: 0.15,
+            abstainThreshold: 0.0,
+            includeTrailingSpaceInSavings: true,
+            qualityNormalization: 0.75,
+            marginNormalization: 0.30,
+            strongDictionaryQualityThreshold: 0.50,
+            strongDictionaryMarginThreshold: 0.15
+        )
 
         /// Probability of a suggestion arriving before the user's next keystroke / deadline.
         static func timelinessProbability(
@@ -979,25 +1029,35 @@ enum PredictionRanker {
                 )
             }
 
-            let qualityFactor = min(1.0, max(0.0, leaderScore / 0.85))
-            let marginFactor = runnerUp == nil ? 1.0 : min(1.0, max(0.0, margin / 0.30))
+            let qNorm = max(1e-6, qualityNormalization)
+            let mNorm = max(1e-6, marginNormalization)
+            let qualityFactor = min(1.0, max(0.0, leaderScore / qNorm))
+            let marginFactor = runnerUp == nil ? 1.0 : min(1.0, max(0.0, margin / mNorm))
             let pHelpful = min(0.98, max(0.0, 0.65 * qualityFactor + 0.35 * marginFactor))
-            let netSavings = max(0.0, Double(visibleChars) - acceptActionCost)
+            let effectiveChars = Double(visibleChars + (includeTrailingSpaceInSavings ? 1 : 0))
+            let netSavings = max(0.0, effectiveChars - acceptActionCost)
             let expectedBenefit = pHelpful * clampedTimeliness * netSavings
             let expectedCost = (1.0 - pHelpful) * wrongShowPenalty + (1.0 - clampedTimeliness) * 0.25
             let expectedUtility = expectedBenefit - expectedCost
 
             let nonMorphEvidence = leaderScore - max(0.0, leader.scoreBreakdown.morphology)
+            let effectiveMinMargin = leader.candidate.task == .completion
+                ? (minCompletionLeaderMargin ?? minLeaderMargin)
+                : minLeaderMargin
             let reason: AbstainReason?
             if clampedTimeliness < minTimelinessProbability {
                 reason = .missedTimeliness
+            } else if visibleChars <= 0 {
+                reason = .insufficientVisibleLength
+            } else if !enableUtilityGating {
+                reason = nil
             } else if visibleChars < minVisibleCharacters {
                 reason = .insufficientVisibleLength
             } else if leaderScore < minLeaderQualityScore {
                 reason = .lowQuality
             } else if leader.candidate.task == .nextWord && nonMorphEvidence < minNextWordPredictiveEvidence {
                 reason = .lowQuality
-            } else if runnerUp != nil && margin < minLeaderMargin {
+            } else if runnerUp != nil && margin < effectiveMinMargin {
                 reason = .insufficientMargin
             } else if expectedUtility <= abstainThreshold {
                 reason = .nonPositiveUtility
@@ -1114,7 +1174,7 @@ enum PredictionRanker {
             )
         }
 
-        let pool = CandidatePool.build(from: rawCandidates, context: context, config: poolConfig, morphology: morphology)
+        let pool = CandidatePool.build(from: rawCandidates, context: context, config: poolConfig, morphology: morphology, scoringConfig: scoringConfig)
         guard !pool.candidates.isEmpty else {
             return RankResult(
                 pool: pool,
@@ -1888,20 +1948,30 @@ enum PredictionRanker {
     }
 
     private static func frequencyFeature(_ candidate: Candidate, poolMaxPrimary: Int, poolMaxAux: Int) -> Double {
-        if let cw = candidate.completionWeights, cw.hasPrimary, cw.primary > 0 {
-            let absPrimary = min(1.0, log1p(Double(cw.primary)) / log1p(10_000.0))
-            let denomP = max(1e-9, log1p(Double(max(cw.primary, poolMaxPrimary))))
-            let relPrimary = poolMaxPrimary > 0 ? (log1p(Double(cw.primary)) / denomP) : absPrimary
-            let primaryComp = 0.70 * relPrimary + 0.30 * absPrimary
+        if let cw = candidate.completionWeights {
+            if cw.hasPrimary, cw.primary > 0 {
+                let absPrimary = min(1.0, log1p(Double(cw.primary)) / log1p(10_000.0))
+                let denomP = max(1e-9, log1p(Double(max(cw.primary, poolMaxPrimary))))
+                let relPrimary = poolMaxPrimary > 0 ? (log1p(Double(cw.primary)) / denomP) : absPrimary
+                let primaryComp = 0.70 * relPrimary + 0.30 * absPrimary
 
-            if cw.hasAuxiliary, cw.auxiliary > 0 {
-                let absAux = min(1.0, log1p(Double(cw.auxiliary)) / log1p(10_000.0))
-                let denomA = max(1e-9, log1p(Double(max(cw.auxiliary, poolMaxAux))))
-                let relAux = poolMaxAux > 0 ? (log1p(Double(cw.auxiliary)) / denomA) : absAux
-                let auxComp = 0.70 * relAux + 0.30 * absAux
-                return min(1.0, max(0.0, 0.80 * primaryComp + 0.20 * auxComp))
+                if poolMaxAux > 0 {
+                    if cw.hasAuxiliary, cw.auxiliary > 0 {
+                        let absAux = min(1.0, log1p(Double(cw.auxiliary)) / log1p(10_000.0))
+                        let denomA = max(1e-9, log1p(Double(max(cw.auxiliary, poolMaxAux))))
+                        let relAux = log1p(Double(cw.auxiliary)) / denomA
+                        let auxComp = 0.70 * relAux + 0.30 * absAux
+                        return min(1.0, max(0.0, 0.55 * primaryComp + 0.45 * auxComp))
+                    }
+                    return min(1.0, max(0.0, 0.55 * primaryComp))
+                }
+                return min(1.0, max(0.0, primaryComp))
             }
-            return min(1.0, max(0.0, 0.80 * primaryComp))
+            // Dictionary-verified candidate with no frequency entry in the pool (e.g. unique technical/rare word).
+            // When unique (runnerUp == nil), passes utility cleanly; when tied with another unweighted word, margin == 0 abstains.
+            if !cw.hasPrimary && poolMaxPrimary == 0 {
+                return 0.55
+            }
         }
         if let freq = candidate.contextSupport?.corpusFrequency, freq > 0 {
             return min(1.0, log1p(Double(freq)) / log1p(10_000.0)) * 0.50

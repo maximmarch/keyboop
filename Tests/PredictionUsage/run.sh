@@ -7,6 +7,6 @@ swiftc -swift-version 5 -module-cache-path "$scratch/modules" Sources/Keyboop/Pr
 "$scratch/tests"
 
 swiftc -swift-version 5 -module-cache-path "$scratch/modules" \
-  Sources/Keyboop/{WordCompletionIndex,NextWordIndex,PredictionReferenceIndex,PersonalPredictionStore,PredictionDecision,PredictionUsage,L10n,PredictionUsageView}.swift \
+  Sources/Keyboop/{WordCompletionIndex,NextWordIndex,PredictionPhrase,PredictionStyle,PredictionReferenceIndex,PersonalPredictionStore,RussianMorphology,PredictionRanker,PredictionDecision,PredictionUsage,L10n,PredictionUsageView}.swift \
   Tests/PredictionUsage/ui_test.swift -o "$scratch/ui_tests"
 "$scratch/ui_tests"
