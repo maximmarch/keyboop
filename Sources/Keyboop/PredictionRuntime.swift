@@ -24,6 +24,20 @@ struct PredictionConnection: Equatable {
     let apiKey: String?
     let modelID: String?
     var modelAlias: String? = nil
+    /// True ONLY when this connection targets a supervised local llama-server subprocess owned by this
+    /// Keyboop instance with a one-time API key and verified one-time model alias.
+    /// NEVER true for external/custom servers (even on 127.0.0.1 / localhost).
+    var isManagedBuiltInLocalServer: Bool = false
+    /// Monotonic runtime configuration generation captured when the connection was issued.
+    var generation: UInt64 = 0
+}
+
+struct PredictionRoutingSnapshot: Equatable, Hashable, Sendable {
+    let enabled: Bool
+    let usesExternalServer: Bool
+    let isManagedBuiltInLocalServer: Bool
+    let modelID: String?
+    let generation: UInt64
 }
 
 extension Notification.Name {
@@ -115,6 +129,7 @@ final class PredictionRuntime {
     private var libraryObserver: NSObjectProtocol?
     private var progressObserver: NSKeyValueObservation?
     private var generation = UUID()
+    private var connectionGeneration: UInt64 = 1
     private var process: Process?
     private var ownerPipe: FileHandle?
     private var retiring: Process?
@@ -196,6 +211,7 @@ final class PredictionRuntime {
         set {
             queue.sync {
                 guard purpose == .prediction, external != newValue else { return }
+                connectionGeneration &+= 1
                 discardDownload()
                 stopServer()
                 external = newValue
@@ -225,9 +241,36 @@ final class PredictionRuntime {
     func setEnabled(_ value: Bool) {
         queue.sync {
             guard enabled != value else { return }
+            connectionGeneration &+= 1
             enabled = value
             if !value { stopServer() }
             reconfigure()
+        }
+    }
+
+    func routingSnapshot() -> PredictionRoutingSnapshot {
+        queue.sync {
+            let managedReady = enabled && !external && ready != nil && process?.isRunning == true
+                && ready?.isManagedBuiltInLocalServer == true
+            return PredictionRoutingSnapshot(
+                enabled: enabled,
+                usesExternalServer: external,
+                isManagedBuiltInLocalServer: managedReady,
+                modelID: external ? nil : selected.id,
+                generation: connectionGeneration
+            )
+        }
+    }
+
+    func isConnectionCurrent(_ snapshot: PredictionConnection) -> Bool {
+        queue.sync {
+            guard enabled, snapshot.generation == connectionGeneration else { return false }
+            if external {
+                return !snapshot.isManagedBuiltInLocalServer && snapshot.apiKey == nil
+            }
+            return snapshot.isManagedBuiltInLocalServer
+                && ready == snapshot
+                && process?.isRunning == true
         }
     }
 
@@ -235,7 +278,14 @@ final class PredictionRuntime {
         queue.sync {
             guard enabled else { return nil }
             if external {
-                return PredictionConnection(baseURL: URL(string: "http://127.0.0.1:18181")!, apiKey: nil, modelID: nil)
+                return PredictionConnection(
+                    baseURL: URL(string: "http://127.0.0.1:18181")!,
+                    apiKey: nil,
+                    modelID: nil,
+                    modelAlias: nil,
+                    isManagedBuiltInLocalServer: false,
+                    generation: connectionGeneration
+                )
             }
             return managedConnection()
         }
@@ -782,8 +832,14 @@ final class PredictionRuntime {
         let alias = UUID().uuidString
         do {
             let port = try Self.availablePort()
-            let endpoint = PredictionConnection(baseURL: URL(string: "http://127.0.0.1:\(port)")!,
-                                                apiKey: key, modelID: selected.id, modelAlias: alias)
+            let endpoint = PredictionConnection(
+                baseURL: URL(string: "http://127.0.0.1:\(port)")!,
+                apiKey: key,
+                modelID: selected.id,
+                modelAlias: alias,
+                isManagedBuiltInLocalServer: true,
+                generation: connectionGeneration
+            )
             let pipe = Pipe()
             child.executableURL = host
             child.arguments = ["--prediction-server-supervisor", purpose.rawValue, selected.id, String(port), alias]
@@ -872,6 +928,7 @@ final class PredictionRuntime {
     }
 
     private func stopServer() {
+        connectionGeneration &+= 1
         idleTimer?.cancel()
         idleTimer = nil
         healthRequest?.cancel()

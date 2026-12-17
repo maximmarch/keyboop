@@ -507,7 +507,37 @@ final class Engine: EventTapHandler {
             seedDefaultExceptions()
             didSetup = true
         }
+        if let conflict = Self.detectConflictingKeyboopInstance() {
+            kbLog("⚠️ обнаружен уже запущенный экземпляр Keyboop (\(conflict.bundleID), pid \(conflict.pid)) — глобальный event tap dev-сборки не устанавливаю, чтобы не конфликтовать с боевой копией")
+            return false
+        }
         return eventTap.start()
+    }
+
+    /// Prevents a dev/experimental build from installing a second simultaneous global keyboard event tap
+    /// while production `ru.keyboop.app` (or another Keyboop instance) is active, without touching it.
+    static func detectConflictingKeyboopInstance(
+        ownBundleID: String? = Bundle.main.bundleIdentifier,
+        ownPID: pid_t = ProcessInfo.processInfo.processIdentifier,
+        runningApps: [(bundleID: String?, pid: pid_t, isTerminated: Bool)]? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> (bundleID: String, pid: pid_t)? {
+        guard let ownBundleID, !ownBundleID.isEmpty, ownBundleID != AppSettings.productionBundleID else {
+            return nil
+        }
+        if environment["KEYBOOP_ALLOW_CONCURRENT_TAP"] == "1" {
+            return nil
+        }
+        let apps = runningApps ?? NSWorkspace.shared.runningApplications.map {
+            ($0.bundleIdentifier, $0.processIdentifier, $0.isTerminated)
+        }
+        for app in apps where !app.isTerminated && app.pid != ownPID {
+            guard let bid = app.bundleID else { continue }
+            if bid == AppSettings.productionBundleID || bid.hasPrefix(AppSettings.productionBundleID + ".") {
+                return (bid, app.pid)
+            }
+        }
+        return nil
     }
 
     /// Скан установленных программ → предзаполнить список исключений дефолт-режимами. Только

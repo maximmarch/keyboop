@@ -249,8 +249,25 @@ struct PersonalPredictionHistory: Codable {
 }
 
 final class PersonalPredictionStore {
+    static func appSupportFolderName(
+        bundleID: String? = Bundle.main.bundleIdentifier,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String {
+        if let override = environment["KEYBOOP_DATA_DIR_NAME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty, !override.contains("/"), !override.contains("..") {
+            return override
+        }
+        guard let bundleID, !bundleID.isEmpty, bundleID != "ru.keyboop.app" else {
+            return "Keyboop"
+        }
+        if bundleID == "ru.keyboop.app.dev" {
+            return "Keyboop-Dev"
+        }
+        let safe = bundleID.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "-", options: .regularExpression)
+        return "Keyboop-\(safe)"
+    }
     static let shared = PersonalPredictionStore(url: FileManager.default.urls(for: .applicationSupportDirectory,
-        in: .userDomainMask)[0].appendingPathComponent("Keyboop/personal-prediction/history.json"))
+        in: .userDomainMask)[0].appendingPathComponent("\(appSupportFolderName())/personal-prediction/history.json"))
     static let didReset = Notification.Name("KeyboopPersonalPredictionDidReset")
 
     private let url: URL

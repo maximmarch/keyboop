@@ -1213,6 +1213,109 @@ do {
     checkEqual(tabDuringDeferred, .cleared(.delayedTabAccepted), "Tab while deferred never inserts unseen suggestion")
     let lateAfterDefTab = stabDefTab.receiveAsyncResponse(requestID: 600, nowMS: 200, contextBinding: bindingA, rankResult: modelExtRes)
     checkEqual(lateAfterDefTab, .ignoredStaleResponse(reason: .requestInvalidated), "Late async ignored after deferred Tab")
+
+    // MARK: - Stage 4.5 Section 3: Real logprob ModelScore calibration (no fake 0.78)
+    do {
+        // 1. Missing/invalid logprobs must abstain (nil effectiveScore) — never invent a probability.
+        let nilScore = PredictionRanker.ModelScore.calibrated(
+            meanLogProb: nil, modelID: "qwen3-0.6b-base", task: .completion, confidenceThreshold: 0.44
+        )
+        check(nilScore.calibratedProbability == nil && nilScore.effectiveScore == nil, "Missing logprob yields nil effectiveScore")
+
+        let positiveScore = PredictionRanker.ModelScore.calibrated(
+            meanLogProb: 0.25, modelID: "qwen3-0.6b-base", task: .completion, confidenceThreshold: 0.44
+        )
+        check(positiveScore.calibratedProbability == nil && positiveScore.effectiveScore == nil, "Positive invalid logprob yields nil effectiveScore")
+
+        let nanScore = PredictionRanker.ModelScore.calibrated(
+            meanLogProb: .nan, modelID: "qwen3-0.6b-base", task: .completion, confidenceThreshold: 0.44
+        )
+        check(nanScore.calibratedProbability == nil && nanScore.effectiveScore == nil, "NaN logprob yields nil effectiveScore")
+
+        let zeroTokScore = PredictionRanker.ModelScore.calibrated(
+            meanLogProb: log(0.8), tokenCount: 0, modelID: "qwen3-0.6b-base", task: .completion, confidenceThreshold: 0.44
+        )
+        check(zeroTokScore.calibratedProbability == nil && zeroTokScore.effectiveScore == nil, "Zero tokenCount yields nil effectiveScore")
+
+        // 2. Two model outputs with different real logprobs get different calibrated scores & ranks.
+        let strongScore = PredictionRanker.ModelScore.calibrated(
+            meanLogProb: log(0.88),
+            firstContentTokenProb: 0.90,
+            minTokenProb: 0.85,
+            tokenCount: 2,
+            marginOverSecond: 1.4,
+            modelID: "qwen3-0.6b-base",
+            task: .nextWord,
+            confidenceThreshold: 0.65,
+            latencyMS: 80,
+            profile: "calibrated-qwen3-0.6b-base"
+        )
+        let weakScore = PredictionRanker.ModelScore.calibrated(
+            meanLogProb: log(0.30),
+            firstContentTokenProb: 0.30,
+            minTokenProb: 0.25,
+            tokenCount: 2,
+            marginOverSecond: 0.05,
+            modelID: "qwen3-0.6b-base",
+            task: .nextWord,
+            confidenceThreshold: 0.65,
+            latencyMS: 80,
+            profile: "calibrated-qwen3-0.6b-base"
+        )
+        check(strongScore.effectiveScore != nil && weakScore.effectiveScore != nil, "Valid logprobs produce finite scores")
+        check((strongScore.effectiveScore ?? 0) > (weakScore.effectiveScore ?? 1), "Strong logprob scores strictly higher than weak logprob")
+        check(strongScore.tokenCount == 2 && abs((strongScore.lengthNormalizedProb ?? 0) - 0.88) < 1e-6, "ModelScore retains real raw token stats")
+        check(strongScore.calibratedProbability != 0.78 && weakScore.calibratedProbability != 0.78, "No hardcoded 0.78 probability")
+
+        let candStrong = PredictionRanker.RawCandidate(
+            insertionSuffix: "связь", fullForm: "связь", task: .nextWord,
+            sources: [.localModel], modelScore: strongScore
+        )
+        let candWeak = PredictionRanker.RawCandidate(
+            insertionSuffix: "дорогу", fullForm: "дорогу", task: .nextWord,
+            sources: [.localModel], modelScore: weakScore
+        )
+        let rankTwoModels = PredictionRanker.rank(
+            candidates: [candWeak, candStrong],
+            context: .init(before: "Спасибо за обратную ", prefix: "", task: .nextWord),
+            poolConfig: .calibrated, scoringConfig: .calibrated, utilityPolicy: .calibrated, morphology: morph
+        )
+        checkEqual(rankTwoModels.ranked.first?.candidate.insertionSuffix, "связь", "Higher real logprob model output outranks weak model output")
+
+        // 3. Weak-logprob model output NEVER displaces a strong dictionary candidate!
+        let strongDict = PredictionRanker.RawCandidate(
+            insertionSuffix: "связь", fullForm: "связь", task: .nextWord,
+            sources: [.nextWordPhrases],
+            contextSupport: PredictionRanker.ContextSupport(
+                contextOrder: 2, corpusFrequency: 120, totalObserved: 150,
+                observedContinuations: 3, publishedShare: 0.80,
+                marginOverSecond: 100, relativeMargin: 0.67,
+                isManual: false, isSinglePublishedObservation: false, bothOrdersAgree: true
+            )
+        )
+        let weakModelRival = PredictionRanker.RawCandidate(
+            insertionSuffix: "сторону", fullForm: "сторону", task: .nextWord,
+            sources: [.localModel], modelScore: weakScore
+        )
+        let dictVsWeakModel = PredictionRanker.rank(
+            candidates: [weakModelRival, strongDict],
+            context: .init(before: "Спасибо за обратную ", prefix: "", task: .nextWord),
+            poolConfig: .calibrated, scoringConfig: .calibrated, utilityPolicy: .calibrated, morphology: morph
+        )
+        checkEqual(dictVsWeakModel.decision.shownCandidate?.candidate.insertionSuffix, "связь", "Weak-logprob model output must NEVER displace strong dictionary candidate")
+
+        // 4. Length normalization: 1-token vs 4-token completion with identical per-token logprob get identical lengthNormalizedProb.
+        let oneTok = PredictionRanker.ModelScore.calibrated(
+            meanLogProb: log(0.75), firstContentTokenProb: 0.75, minTokenProb: 0.75, tokenCount: 1,
+            modelID: "qwen3-0.6b-base", task: .completion, confidenceThreshold: 0.44
+        )
+        let fourTok = PredictionRanker.ModelScore.calibrated(
+            meanLogProb: log(0.75), firstContentTokenProb: 0.75, minTokenProb: 0.75, tokenCount: 4,
+            modelID: "qwen3-0.6b-base", task: .completion, confidenceThreshold: 0.44
+        )
+        check(abs((oneTok.calibratedProbability ?? -1) - (fourTok.calibratedProbability ?? -2)) < 1e-9,
+              "Length normalization avoids artificial bias between 1-token and multi-token completions")
+    }
 }
 
 print("PredictionRanker TDD suite: \(passedChecks) passed, \(failedChecks) failed")

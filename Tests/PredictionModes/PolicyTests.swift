@@ -637,4 +637,102 @@ func runPolicyTests(check: (Bool, String) -> Void) {
     let withCtxHasNW = withCtxEval.rankResult?.ranked.contains(where: { $0.candidate.sources.contains(.nextWordPhrases) }) ?? false
     check(!noCtxHasNW && withCtxHasNW,
           "completion(useContext: false) respects disabled next-word toggle while useContext: true corroborates")
+
+    // --- Test 11: Stage 4.5 Section 4 — Custom Server Privacy Boundary & 11-Case 0-Query Forbid Gate ---
+    // Custom external server MUST strictly retain legacy 0.6.2 request boundaries (ZERO expanded model queries!).
+    let externalGuards = PredictionDecision.GuardContext(
+        allowLocalModel: true,
+        isManagedBuiltInLocalServer: false,
+        usesExternalServer: true
+    )
+    let managedGuards = PredictionDecision.GuardContext(
+        allowLocalModel: true,
+        isManagedBuiltInLocalServer: true,
+        usesExternalServer: false
+    )
+    let weightedModelPolicy = PredictionDecision.Policy.weighted(uncertainty: .queryLocalModel)
+    let unifiedModelPolicy = PredictionDecision.Policy.unified(uncertainty: .queryLocalModel)
+
+    // On 'более качественные ', legacy 0.6.2 returns dictionary 'дороги' (0 model queries);
+    // experimental modes with managed built-in local server defer to local model;
+    // experimental modes with external custom server MUST retain legacy 0.6.2 boundaries (0 expanded model queries!).
+    let managedWeightedNW = PredictionDecision.evaluate(
+        before: "Хочу более качественные ", after: "", startsAtFieldStart: true,
+        trigger: .nextWord, index: completionIndex, next: weightedNext,
+        policy: weightedModelPolicy, guards: managedGuards
+    )
+    let externalWeightedNW = PredictionDecision.evaluate(
+        before: "Хочу более качественные ", after: "", startsAtFieldStart: true,
+        trigger: .nextWord, index: completionIndex, next: weightedNext,
+        policy: weightedModelPolicy, guards: externalGuards
+    )
+    let externalUnifiedNW = PredictionDecision.evaluateUnified(
+        before: "Хочу более качественные ", after: "", startsAtFieldStart: true,
+        trigger: .nextWord, index: completionIndex, next: weightedNext,
+        morphology: morphology, policy: unifiedModelPolicy, guards: externalGuards
+    )
+    check(managedWeightedNW.shouldQueryModel, "managed built-in local server allows expanded experimental routing")
+    check(!externalWeightedNW.shouldQueryModel, "external custom server must NEVER receive expanded weightedConfidence model queries")
+    check(!externalUnifiedNW.decision.shouldQueryModel, "external custom server must NEVER receive expanded unifiedRanker model queries")
+
+    // ALL 11 forbid OOV/typo/fused-word cases: 0 shows AND 0 model queries in both completion and nextWord modes!
+    let ruWordsURL = URL(fileURLWithPath: "Sources/Keyboop/Resources/words_ru.json")
+    let enWordsURL = URL(fileURLWithPath: "Sources/Keyboop/Resources/words_en.json")
+    if let ruData = try? Data(contentsOf: ruWordsURL),
+       let enData = try? Data(contentsOf: enWordsURL),
+       let ruWords = try? JSONDecoder().decode([String].self, from: ruData),
+       let enWords = try? JSONDecoder().decode([String].self, from: enData) {
+        let fullDictIndex = WordCompletionIndex(words: Set(ruWords).union(enWords))
+        let elevenForbidCases = [
+            "соотвественно", "добрыйдень", "докуммент", "переведитекст",
+            "инфрмацию", "подпишидокумент", "лампочкку", "вынестимусор",
+            "конфигуратция", "occured", "seeyousoon"
+        ]
+        var totalModelQueries = 0
+        var totalShows = 0
+        for badWord in elevenForbidCases {
+            for activePol in [weightedModelPolicy, unifiedModelPolicy] {
+                // Completion mode (auto + manual)
+                for isManual in [false, true] {
+                    let g = PredictionDecision.GuardContext(
+                        allowLocalModel: true, requested: isManual,
+                        isManagedBuiltInLocalServer: true, usesExternalServer: false
+                    )
+                    let res = PredictionDecision.runPipeline(
+                        before: badWord, after: "", startsAtFieldStart: true,
+                        trigger: .completion(useContext: true),
+                        index: fullDictIndex, next: weightedNext,
+                        policy: activePol, guards: g,
+                        spellCheck: { _ in .unavailable },
+                        queryModel: { _ in totalModelQueries += 1; return "mock" }
+                    )
+                    if res.suffix != nil { totalShows += 1 }
+                    check(res.decision.isForbidden && !res.queriedModel && res.suffix == nil,
+                          "0-query forbid completion (\(activePol.mode), manual=\(isManual)): \(badWord)")
+                }
+                // Next-word mode (after trailing space, auto + manual)
+                for isManual in [false, true] {
+                    let g = PredictionDecision.GuardContext(
+                        allowLocalModel: true, requested: isManual,
+                        isManagedBuiltInLocalServer: true, usesExternalServer: false
+                    )
+                    let res = PredictionDecision.runPipeline(
+                        before: badWord + " ", after: "", startsAtFieldStart: true,
+                        trigger: .nextWord,
+                        index: fullDictIndex, next: weightedNext,
+                        policy: activePol, guards: g,
+                        spellCheck: { _ in .unavailable },
+                        queryModel: { _ in totalModelQueries += 1; return "mock" }
+                    )
+                    if res.suffix != nil { totalShows += 1 }
+                    check(res.decision.isForbidden && !res.queriedModel && res.suffix == nil,
+                          "0-query forbid nextWord (\(activePol.mode), manual=\(isManual)): \(badWord)")
+                }
+            }
+        }
+        check(totalModelQueries == 0 && totalShows == 0,
+              "ALL 11 forbid OOV/typo/fused-word cases produced 0 shows and 0 model queries")
+    } else {
+        check(false, "bundled words_ru.json / words_en.json should be readable for 11-case forbid test")
+    }
 }

@@ -365,6 +365,44 @@ final class WordCompletion {
         return PredictionTelemetry.ModelCategory.classify(modelID: modelID, usesExternalServer: false, enabled: true)
     }
 
+    static func resolveConfidenceProfile(
+        modelID: String?,
+        policy: PredictionDecision.Policy,
+        trigger: Trigger,
+        language: PredictionTelemetry.Language,
+        isManagedBuiltInLocalServer: Bool
+    ) -> PredictiveLocalModel.ActiveConfidenceProfile {
+        let policyKind: PredictiveLocalModel.PolicyKind
+        if !isManagedBuiltInLocalServer {
+            policyKind = .legacy
+        } else {
+            switch policy.mode {
+            case .legacy: policyKind = .legacy
+            case .weightedConfidence: policyKind = .weightedConfidence
+            case .unifiedRanker: policyKind = .unifiedRanker
+            }
+        }
+        let taskKind: PredictiveLocalModel.TaskKind
+        switch trigger {
+        case .completion: taskKind = .completion
+        case .nextWord: taskKind = .nextWord
+        case .infill: taskKind = .infill
+        }
+        let langKind: PredictiveLocalModel.LanguageKind
+        switch language {
+        case .ru: langKind = .ru
+        case .en: langKind = .en
+        case .mixed: langKind = .mixed
+        case .other: langKind = .other
+        }
+        return PredictiveLocalModel.ConfidenceProfileResolver.resolve(
+            modelID: modelID,
+            policyKind: policyKind,
+            task: taskKind,
+            language: langKind
+        )
+    }
+
     private static func stabilizerNowMS() -> Double {
         ProcessInfo.processInfo.systemUptime * 1000.0
     }
@@ -567,10 +605,15 @@ final class WordCompletion {
     func continueTyping(_ characters: String, isEligible: @escaping (Trigger) -> Bool) -> Bool {
         guard !characters.isEmpty else { return false }
         let now = ProcessInfo.processInfo.systemUptime
+        let eligibleForTyping = isEligible(.completion(useContext: false)) || isEligible(.nextWord)
+        if eligibleForTyping {
+            let typedLang = PredictionTelemetry.Language.classify(before: characters)
+            telemetry.recordTypedCharacters(count: characters.count, language: typedLang)
+        }
         guard var tail = keySeed, !tail.original.trigger.isInfill,
               tail.original.isCurrent,
               isEligible(tail.original.trigger) else {
-            if isEligible(.completion(useContext: false)) || isEligible(.nextWord) {
+            if eligibleForTyping {
                 didObserveAllowedTyping = true
                 telemetry.observeAllowedCharacter(characters, at: now)
             }
@@ -1338,7 +1381,10 @@ final class WordCompletion {
         }
         let personalHistory = history()
         let refIndex = referenceIndex(for: references)
-        let currentPolicy = self.policy
+        let runtimeSnapshot = PredictionRuntime.shared.routingSnapshot()
+        let rawPolicy = self.policy
+        // Custom user servers MUST strictly retain legacy 0.6.2 request boundaries and context limits.
+        let currentPolicy = (useLocalModel && runtimeSnapshot.usesExternalServer) ? .legacy : rawPolicy
         let guards = PredictionDecision.GuardContext(
             secureInput: IsSecureEventInputEnabled(),
             privateField: false,
@@ -1346,7 +1392,9 @@ final class WordCompletion {
             hasSelection: false,
             cancelled: request.isCancelled,
             allowLocalModel: useLocalModel,
-            requested: command != nil
+            requested: command != nil,
+            isManagedBuiltInLocalServer: runtimeSnapshot.isManagedBuiltInLocalServer,
+            usesExternalServer: runtimeSnapshot.usesExternalServer
         )
         let activeMorphology: RussianMorphology? = currentPolicy.mode == .unifiedRanker ? self.morphology : nil
         let unifiedEval: PredictionDecision.UnifiedEvaluation?
@@ -1454,7 +1502,8 @@ final class WordCompletion {
                 }
             }
             finishSuggestion(finalDecision.choice, field: field, trigger: trigger, source: source, request: request,
-                             useLocalModel: useLocalModel, replyContext: replyContext, dictionary: dictionary,
+                             useLocalModel: useLocalModel, runtimeSnapshot: runtimeSnapshot,
+                             replyContext: replyContext, dictionary: dictionary,
                              alternatives: alternatives, binding: command?.binding, baseline: baseline,
                              unifiedEval: unifiedEval, unifiedPolicy: currentPolicy,
                              activeMorphology: activeMorphology, stabilizerRequestID: stabilizerRequestID,
@@ -1513,16 +1562,25 @@ final class WordCompletion {
             return
         }
         guard useLocalModel else { finished(nil, "prediction.noMatch"); return }
-        guard let endpoint = PredictionRuntime.shared.infillConnection(), let key = endpoint.apiKey else {
+        guard let endpoint = PredictionRuntime.shared.infillConnection(),
+              endpoint.isManagedBuiltInLocalServer,
+              PredictionRuntime.shared.isConnectionCurrent(endpoint),
+              let key = endpoint.apiKey else {
             finished(nil, PredictionRuntime.shared.infillStatus.messageKey)
             return
         }
         let modelCat = Self.telemetryModelCategory(modelID: endpoint.modelID, hasAPIKey: true)
+        let infillLang = PredictionTelemetry.Language.classify(before: field.before)
+        let infillProfile = Self.resolveConfidenceProfile(
+            modelID: endpoint.modelID, policy: policy, trigger: .infill,
+            language: infillLang, isManagedBuiltInLocalServer: endpoint.isManagedBuiltInLocalServer
+        )
         let deadline = DispatchTime.now() + .milliseconds(PredictionDecision.modelBudgetMS)
         localModel.infill(context, endpoint: endpoint.baseURL, apiKey: key,
-                          cacheScope: cacheScope(for: field, source: source), request: request, deadline: deadline) { [weak self] event in
+                          cacheScope: cacheScope(for: field, source: source), request: request,
+                          deadline: deadline, confidence: infillProfile.confidence) { [weak self] event in
             self?.worker.async {
-                guard !request.isCancelled else { return }
+                guard !request.isCancelled, PredictionRuntime.shared.isConnectionCurrent(endpoint) else { return }
                 guard DispatchTime.now() < deadline else { finished(nil, "prediction.timeout"); return }
                 switch event {
                 case .finished(let word):
@@ -1567,7 +1625,9 @@ final class WordCompletion {
     }
 
     private func finishSuggestion(_ choice: PredictionDecision.Choice, field: Field, trigger: Trigger, source: String,
-                                  request: WordCompletionRequest, useLocalModel: Bool, replyContext: ReplyContext?,
+                                  request: WordCompletionRequest, useLocalModel: Bool,
+                                  runtimeSnapshot: PredictionRoutingSnapshot,
+                                  replyContext: ReplyContext?,
                                   dictionary: DictionaryContext?, alternatives: [String], binding: Binding?, baseline: String,
                                   unifiedEval: PredictionDecision.UnifiedEvaluation?,
                                   unifiedPolicy: PredictionDecision.Policy,
@@ -1650,33 +1710,69 @@ final class WordCompletion {
             return
         }
         guard let connection = PredictionRuntime.shared.connection() else { finished(nil, "prediction.modelNotReady"); return }
+        // Race & privacy boundary guard immediately before HTTP dispatch:
+        // 1) Runtime server/model/settings must not have changed since evaluation snapshot.
+        // 2) Experimental expanded routing is strictly limited to the managed built-in local server.
+        guard connection.generation == runtimeSnapshot.generation,
+              PredictionRuntime.shared.isConnectionCurrent(connection) else {
+            finished(nil, "prediction.changed")
+            return
+        }
+        if !connection.isManagedBuiltInLocalServer && unifiedPolicy.mode != .legacy {
+            finished(nil, "prediction.noMatch")
+            return
+        }
         let modelCat = Self.telemetryModelCategory(modelID: connection.modelID, hasAPIKey: connection.apiKey != nil)
+        let telLang = PredictionTelemetry.Language.classify(prefix: prefix, suffix: "", before: before)
+        let activeProfile = Self.resolveConfidenceProfile(
+            modelID: connection.modelID,
+            policy: unifiedPolicy,
+            trigger: trigger,
+            language: telLang,
+            isManagedBuiltInLocalServer: connection.isManagedBuiltInLocalServer
+        )
         // Only the managed server has our private single slot and no shared prompt cache.
-        let scope = connection.apiKey.map { _ in cacheScope(for: current, source: source) }
+        let scope = connection.isManagedBuiltInLocalServer ? connection.apiKey.map { _ in cacheScope(for: current, source: source) } : nil
         let context = scope == nil ? before : PredictiveLocalModel.stableContext(before, caretPosition: current.position)
         // A matching burst may consume the beginning of the returned phrase.
         let modelStartMS = Self.stabilizerNowMS()
         let deadline = DispatchTime.now() + .milliseconds(PredictionDecision.modelBudgetMS)
-        localModel.predict(before: context, contextWord: contextWord, completing: !prefix.isEmpty,
-                           endpoint: connection.baseURL, apiKey: connection.apiKey, cacheScope: scope,
-                           request: request, deadline: deadline, confidence: .forModel(connection.modelID)) { [weak self] event in
+        localModel.predictScored(before: context, contextWord: contextWord, completing: !prefix.isEmpty,
+                                 endpoint: connection.baseURL, apiKey: connection.apiKey, cacheScope: scope,
+                                 request: request, deadline: deadline, confidence: activeProfile.confidence) { [weak self] event in
             self?.worker.async {
                 guard let self, !request.isCancelled else { return }
+                guard PredictionRuntime.shared.isConnectionCurrent(connection) else {
+                    finished(nil, "prediction.changed")
+                    return
+                }
                 switch event {
-                case .partial(let text), .finished(.some(let text)):
+                case .partial(let text, let metrics), .finished(.some(let text), .some(let metrics)):
                     guard DispatchTime.now() <= deadline else { finished(nil, "prediction.timeout"); return }
                     if let unifiedEval, unifiedPolicy.mode == .unifiedRanker, let baseCtx = unifiedEval.rankContext {
                         let latencyMS = max(0.0, Self.stabilizerNowMS() - modelStartMS)
+                        let modelScore = PredictionRanker.ModelScore.calibrated(
+                            meanLogProb: metrics.meanLogProb,
+                            firstContentTokenProb: metrics.firstContentTokenProb,
+                            minTokenProb: metrics.minTokenProb,
+                            tokenCount: metrics.tokenCount,
+                            marginOverSecond: metrics.marginOverSecond,
+                            modelID: connection.modelID,
+                            task: baseCtx.task,
+                            confidenceThreshold: activeProfile.activeThreshold,
+                            latencyMS: latencyMS,
+                            profile: activeProfile.profileID
+                        )
+                        guard modelScore.effectiveScore != nil else {
+                            if case .finished = event { finished(nil, "prediction.lowConfidence") }
+                            return
+                        }
                         let modelRaw = PredictionRanker.RawCandidate(
                             insertionSuffix: text,
                             fullForm: prefix + text,
                             task: baseCtx.task,
                             sources: [.localModel],
-                            modelScore: PredictionRanker.ModelScore(
-                                calibratedProbability: 0.78,
-                                latencyMS: latencyMS,
-                                profile: connection.modelID
-                            )
+                            modelScore: modelScore
                         )
                         let reranked = PredictionRanker.rank(
                             candidates: unifiedEval.rawFastCandidates + [modelRaw],
@@ -1709,6 +1805,15 @@ final class WordCompletion {
                                     publish(winningSuffix, prefix: prefix, reason: "prediction.model", modelCategory: modelCat)
                                 }
                             case let .ignoredStaleResponse(staleReason):
+                                let stabKey = PredictionTelemetry.SliceKey(
+                                    language: telLang,
+                                    task: Self.telemetryTask(for: trigger),
+                                    trigger: self.activeOpportunityTrigger,
+                                    source: .localModel,
+                                    profile: .current,
+                                    model: modelCat
+                                )
+                                self.telemetry.recordStability(key: stabKey, staleIgnored: 1)
                                 if isFinalEvent && self.suggestion == nil {
                                     let reason: String
                                     switch staleReason {
@@ -1732,7 +1837,7 @@ final class WordCompletion {
                     }
                     publish(text, prefix: prefix, reason: "prediction.model", modelCategory: modelCat)
                 case .failed(let reason): finished(nil, reason)
-                case .finished(nil): finished(nil, "prediction.noMatch")
+                case .finished: finished(nil, "prediction.noMatch")
                 }
             }
         }

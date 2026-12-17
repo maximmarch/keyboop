@@ -279,8 +279,123 @@ enum PredictionTelemetry {
 
     enum ExperimentProfile: String, Codable, CaseIterable, Hashable {
         case baseline062 = "baseline-0.6.2"
+        case weightedConfidence = "weighted-confidence"
+        case unifiedRanker = "unified-ranker"
+        case unifiedNoMorph = "unified-ranker-nomorph"
+        case unifiedNoUtility = "unified-ranker-noutility"
+        case customExperiment = "custom-experiment"
 
-        static var current: ExperimentProfile { .baseline062 }
+        private static func parseLocalBool(_ raw: String?) -> Bool? {
+            guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else { return nil }
+            if ["1", "true", "yes", "on"].contains(raw) { return true }
+            if ["0", "false", "no", "off"].contains(raw) { return false }
+            return nil
+        }
+
+        static func resolve(
+            defaults: UserDefaults = .standard,
+            environment: [String: String] = ProcessInfo.processInfo.environment
+        ) -> ExperimentProfile {
+            let modeRaw = environment["KEYBOOP_PREDICTION_POLICY_MODE"]
+                ?? defaults.string(forKey: "keyboop.local.predictionPolicyMode")
+            guard let modeRaw, !modeRaw.isEmpty, modeRaw != "legacy" else {
+                return .baseline062
+            }
+            switch modeRaw {
+            case "weightedConfidence":
+                return .weightedConfidence
+            case "unifiedRanker":
+                let morphOn = parseLocalBool(environment["KEYBOOP_PREDICTION_ENABLE_MORPHOLOGY"])
+                    ?? (defaults.object(forKey: "keyboop.local.predictionEnableMorphology") as? Bool)
+                    ?? true
+                let utilOn = parseLocalBool(environment["KEYBOOP_PREDICTION_ENABLE_UTILITY"])
+                    ?? (defaults.object(forKey: "keyboop.local.predictionEnableUtility") as? Bool)
+                    ?? true
+                if !morphOn { return .unifiedNoMorph }
+                if !utilOn { return .unifiedNoUtility }
+                return .unifiedRanker
+            default:
+                return .customExperiment
+            }
+        }
+
+        static var current: ExperimentProfile { resolve() }
+    }
+
+    /// Aggregate-only snapshot of active experiment configuration (zero user text).
+    struct ExperimentConfigSnapshot: Codable, Equatable, Hashable {
+        let policyMode: String
+        let modelCategory: ModelCategory
+        let confidenceProfileID: String
+        let experimentID: String?
+        let algorithmVersion: String
+        let completionEnabled: Bool
+        let nextWordEnabled: Bool
+        let infillEnabled: Bool
+        let manualOnly: Bool
+
+        static func resolve(
+            defaults: UserDefaults = .standard,
+            environment: [String: String] = ProcessInfo.processInfo.environment
+        ) -> ExperimentConfigSnapshot {
+            let modeRaw = environment["KEYBOOP_PREDICTION_POLICY_MODE"]
+                ?? defaults.string(forKey: "keyboop.local.predictionPolicyMode")
+                ?? "legacy"
+            let modelEnabled = defaults.bool(forKey: "predictiveLocalModelEnabled")
+            let usesExternal = defaults.bool(forKey: "predictionExternalServer")
+            let modelID = defaults.string(forKey: "predictionModelID")
+            let modelCat = ModelCategory.classify(modelID: modelID, usesExternalServer: usesExternal, enabled: modelEnabled)
+            let confProfileID: String
+            if modeRaw == "legacy" || usesExternal {
+                confProfileID = modelID == "qwen3-0.6b-base" ? "legacy-qwen3-0.6b-base" : "legacy-baseline"
+            } else {
+                switch modelID {
+                case "qwen3-0.6b-base": confProfileID = "calibrated-qwen3-0.6b-base"
+                case "qwen3-1.7b-base": confProfileID = "calibrated-qwen3-1.7b-base"
+                case "qwen3.5-0.8b-base": confProfileID = "calibrated-qwen3.5-0.8b-base"
+                case "gemma-4-e2b-it": confProfileID = "calibrated-gemma-4-e2b-it"
+                default: confProfileID = "calibrated-conservative-fallback"
+                }
+            }
+            let rawExpID = (environment["KEYBOOP_PREDICTION_EXPERIMENT_ID"]
+                ?? defaults.string(forKey: "keyboop.local.predictionExperimentID"))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanExpID: String?
+            if let rawExpID, !rawExpID.isEmpty, rawExpID.count <= 48,
+               rawExpID.unicodeScalars.allSatisfy({
+                   ($0.value >= 48 && $0.value <= 57) || ($0.value >= 65 && $0.value <= 90)
+                   || ($0.value >= 97 && $0.value <= 122) || $0 == "-" || $0 == "_" || $0 == "."
+               }) {
+                cleanExpID = rawExpID
+            } else {
+                cleanExpID = nil
+            }
+            return ExperimentConfigSnapshot(
+                policyMode: modeRaw,
+                modelCategory: modelCat,
+                confidenceProfileID: confProfileID,
+                experimentID: cleanExpID,
+                algorithmVersion: "stage4.5",
+                completionEnabled: defaults.bool(forKey: "wordCompletionEnabled"),
+                nextWordEnabled: defaults.bool(forKey: "nextWordEnabled"),
+                infillEnabled: defaults.bool(forKey: "predictionInfillEnabled"),
+                manualOnly: defaults.bool(forKey: "predictionManualOnly")
+            )
+        }
+    }
+
+    /// Per-1,000-char denominator tracking (accessible typed + accepted - undone chars).
+    struct DenominatorCounts: Codable, Equatable {
+        var typedChars = 0
+        var acceptedChars = 0
+        var undoneChars = 0
+
+        var effectiveChars: Int { max(0, typedChars + acceptedChars - undoneChars) }
+
+        var valid: Bool {
+            let limit = Int.max / 4
+            return [typedChars, acceptedChars, undoneChars].allSatisfy { (0...limit).contains($0) }
+        }
     }
 
     struct LatencyHistogram: Codable, Equatable {
@@ -362,6 +477,10 @@ enum PredictionTelemetry {
         var saved = 0
         var late = 0
         var timingOpportunities = 0
+        // Stage 4.5 optional stability metrics (nil-defaulted for 100% backward compatibility).
+        var replacements: Int? = nil
+        var staleIgnored: Int? = nil
+        var cancels: Int? = nil
         private(set) var outcomes: [String: Int] = [:]
         var keyToFirstShow = LatencyHistogram()
         var computeToReady = LatencyHistogram()
@@ -375,6 +494,11 @@ enum PredictionTelemetry {
         var undoPercent: Double? { accepted > 0 ? 100 * Double(undone) / Double(accepted) : nil }
         var netPerHundred: Double? { shown > 0 ? 100 * Double(netSaved) / Double(shown) : nil }
         var latePercent: Double? { timingOpportunities > 0 ? 100 * Double(late) / Double(timingOpportunities) : nil }
+        var staleRatioPercent: Double? {
+            let s = staleIgnored ?? 0
+            let denom = shown + s
+            return denom > 0 ? 100 * Double(s) / Double(denom) : nil
+        }
 
         var totalOutcomes: Int {
             outcomes.values.reduce(0, +)
@@ -393,7 +517,8 @@ enum PredictionTelemetry {
             let nonNegative = [
                 shown, multiSourceAgreed, requests, cycles, acceptAttempts,
                 acceptedAsPrimary, acceptedAsAlternate, switchedAwayAccepted,
-                unconfirmedAccepts, undone, late, timingOpportunities
+                unconfirmedAccepts, undone, late, timingOpportunities,
+                replacements ?? 0, staleIgnored ?? 0, cancels ?? 0
             ]
             guard nonNegative.allSatisfy({ (0...limit).contains($0) }),
                   (-limit...limit).contains(saved),
@@ -423,6 +548,9 @@ enum PredictionTelemetry {
             saved += other.saved
             late += other.late
             timingOpportunities += other.timingOpportunities
+            if let r = other.replacements { replacements = (replacements ?? 0) + r }
+            if let s = other.staleIgnored { staleIgnored = (staleIgnored ?? 0) + s }
+            if let c = other.cancels { cancels = (cancels ?? 0) + c }
             for (k, v) in other.outcomes {
                 outcomes[k, default: 0] += v
             }
@@ -494,6 +622,8 @@ enum PredictionTelemetry {
         var v1EN = V1SyncTotals()
         var slices: [SliceEntry] = []
         var crossSourceAccepts: [CrossSourceAccept] = []
+        var denominatorByLanguage: [String: DenominatorCounts]? = nil
+        var experimentConfig: ExperimentConfigSnapshot? = nil
 
         var valid: Bool {
             guard !periodID.isEmpty, v1RU.valid, v1EN.valid else { return false }
@@ -501,7 +631,57 @@ enum PredictionTelemetry {
             guard Set(keys).count == keys.count, slices.allSatisfy({ $0.metrics.valid }) else { return false }
             let pairs = crossSourceAccepts.map { "\($0.primary.rawValue)->\($0.accepted.rawValue)" }
             guard Set(pairs).count == pairs.count, crossSourceAccepts.allSatisfy(\.valid) else { return false }
+            if let denom = denominatorByLanguage {
+                for (raw, counts) in denom {
+                    guard Language(rawValue: raw) != nil, counts.valid else { return false }
+                }
+            }
             return true
+        }
+
+        mutating func addDenominator(language: Language, typed: Int = 0, accepted: Int = 0, undone: Int = 0) {
+            guard typed >= 0, accepted >= 0, undone >= 0 else { return }
+            if denominatorByLanguage == nil { denominatorByLanguage = [:] }
+            var current = denominatorByLanguage?[language.rawValue] ?? DenominatorCounts()
+            current.typedChars += typed
+            current.acceptedChars += accepted
+            current.undoneChars += undone
+            denominatorByLanguage?[language.rawValue] = current
+        }
+
+        func effectiveChars(for language: Language? = nil) -> Int {
+            guard let denom = denominatorByLanguage else { return 0 }
+            if let language {
+                return denom[language.rawValue]?.effectiveChars ?? 0
+            }
+            return denom.values.reduce(0) { $0 + $1.effectiveChars }
+        }
+
+        func showsPer1kChars(for language: Language? = nil) -> Double? {
+            let chars = effectiveChars(for: language)
+            guard chars > 0 else { return nil }
+            let totalShown = slices
+                .filter { language == nil || $0.key.language == language }
+                .reduce(0) { $0 + $1.metrics.shown }
+            return 1000.0 * Double(totalShown) / Double(chars)
+        }
+
+        func acceptsPer1kChars(for language: Language? = nil) -> Double? {
+            let chars = effectiveChars(for: language)
+            guard chars > 0 else { return nil }
+            let totalAccepted = slices
+                .filter { language == nil || $0.key.language == language }
+                .reduce(0) { $0 + $1.metrics.accepted }
+            return 1000.0 * Double(totalAccepted) / Double(chars)
+        }
+
+        func netSavedPer1kChars(for language: Language? = nil) -> Double? {
+            let chars = effectiveChars(for: language)
+            guard chars > 0 else { return nil }
+            let totalNet = slices
+                .filter { language == nil || $0.key.language == language }
+                .reduce(0) { $0 + $1.metrics.netSaved }
+            return 1000.0 * Double(totalNet) / Double(chars)
         }
 
         func matchesV1(_ build: PredictionUsage.Build) -> Bool {
@@ -609,6 +789,8 @@ enum PredictionTelemetry {
         case undo(correlationID: UInt64, acceptedKey: SliceKey, saved: Int, v1Language: PredictionUsage.Language?)
         case outcome(key: SliceKey, outcome: Outcome, isLate: Bool)
         case nextKeyTiming(key: SliceKey, ms: Double)
+        case denominatorChars(language: Language, typed: Int, accepted: Int, undone: Int)
+        case stability(key: SliceKey, replacements: Int, staleIgnored: Int, cancels: Int)
     }
 
     /// Ephemeral in-memory correlation tracker for allowed prediction opportunities.
@@ -956,6 +1138,19 @@ enum PredictionTelemetry {
             lock.withLock { active = nil }
         }
 
+        /// Records physically typed characters in accessible, allowed editable fields
+        /// (excludes clipboard paste, dictation, rapid undo, and synthetic keystrokes).
+        func recordTypedCharacters(count: Int, language: Language) {
+            guard count > 0 else { return }
+            store.recordTelemetry(.denominatorChars(language: language, typed: count, accepted: 0, undone: 0))
+        }
+
+        /// Records aggregate display stability counters (replacements, late/stale ignored, cancels).
+        func recordStability(key: SliceKey, replacements: Int = 0, staleIgnored: Int = 0, cancels: Int = 0) {
+            guard replacements > 0 || staleIgnored > 0 || cancels > 0 else { return }
+            store.recordTelemetry(.stability(key: key, replacements: replacements, staleIgnored: staleIgnored, cancels: cancels))
+        }
+
         private func nextKeyTimingEventLocked(_ opp: inout Opportunity, keyUptime: TimeInterval,
                                               key: SliceKey) -> StoreEvent? {
             guard !opp.recordedNextKey, let origin = opp.keyUptime else { return nil }
@@ -1015,8 +1210,25 @@ final class PredictionUsageStore {
     }
 
     static let changed = Notification.Name("KeyboopPredictionUsageChanged")
+    static func appSupportFolderName(
+        bundleID: String? = Bundle.main.bundleIdentifier,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String {
+        if let override = environment["KEYBOOP_DATA_DIR_NAME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty, !override.contains("/"), !override.contains("..") {
+            return override
+        }
+        guard let bundleID, !bundleID.isEmpty, bundleID != "ru.keyboop.app" else {
+            return "Keyboop"
+        }
+        if bundleID == "ru.keyboop.app.dev" {
+            return "Keyboop-Dev"
+        }
+        let safe = bundleID.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "-", options: .regularExpression)
+        return "Keyboop-\(safe)"
+    }
     static let shared = PredictionUsageStore(directory: FileManager.default.urls(for: .applicationSupportDirectory,
-        in: .userDomainMask)[0].appendingPathComponent("Keyboop", isDirectory: true))
+        in: .userDomainMask)[0].appendingPathComponent(appSupportFolderName(), isDirectory: true))
     static let filename = "prediction-usage-v1.json"
     static let breakdownFilename = "prediction-telemetry-v1.json"
     let directory: URL
@@ -1218,7 +1430,7 @@ final class PredictionUsageStore {
         case let .undo(correlationID, _, saved, v1Language):
             correlationForUndo = correlationID
             if let lang = v1Language { v1Events.append((.undone(saved: saved), lang)) }
-        case .acceptAttempt, .acceptUnconfirmed, .outcome, .nextKeyTiming:
+        case .acceptAttempt, .acceptUnconfirmed, .outcome, .nextKeyTiming, .denominatorChars, .stability:
             break
         }
 
@@ -1355,6 +1567,7 @@ final class PredictionUsageStore {
                 }
                 period.recordCrossSourceAccept(primary: primaryKey.source, accepted: acceptedKey.source)
             }
+            period.addDenominator(language: acceptedKey.language, accepted: saved + 1)
             applyV1(.accepted(saved: saved), language: v1Language)
 
         case let .acceptUnconfirmed(acceptedKey):
@@ -1367,6 +1580,7 @@ final class PredictionUsageStore {
                 metrics.undone += 1
                 metrics.saved -= saved
             }
+            period.addDenominator(language: acceptedKey.language, undone: saved + 1)
             applyV1(.undone(saved: saved), language: v1Language)
 
         case let .outcome(key, outcome, isLate):
@@ -1381,6 +1595,16 @@ final class PredictionUsageStore {
         case let .nextKeyTiming(key, ms):
             period.mutateSlice(key) { metrics in
                 metrics.timeToNextKey.record(ms)
+            }
+
+        case let .denominatorChars(language, typed, accepted, undone):
+            period.addDenominator(language: language, typed: typed, accepted: accepted, undone: undone)
+
+        case let .stability(key, replacements, staleIgnored, cancels):
+            period.mutateSlice(key) { metrics in
+                if replacements > 0 { metrics.replacements = (metrics.replacements ?? 0) + replacements }
+                if staleIgnored > 0 { metrics.staleIgnored = (metrics.staleIgnored ?? 0) + staleIgnored }
+                if cancels > 0 { metrics.cancels = (metrics.cancels ?? 0) + cancels }
             }
         }
     }

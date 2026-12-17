@@ -141,6 +141,15 @@ enum PredictionDecision {
         var cancelled: Bool = false
         var allowLocalModel: Bool = true
         var requested: Bool = false
+        /// True only when local model dispatch targets Keyboop's own supervised built-in llama-server.
+        /// External/custom servers (even on 127.0.0.1) MUST set this to false and `usesExternalServer = true`.
+        var isManagedBuiltInLocalServer: Bool = true
+        var usesExternalServer: Bool = false
+
+        /// Experimental expanded model routing is allowed ONLY for the managed built-in local server.
+        var allowsExpandedModelRouting: Bool {
+            allowLocalModel && isManagedBuiltInLocalServer && !usesExternalServer
+        }
 
         static let automatic = GuardContext()
         static let manual = GuardContext(requested: true)
@@ -491,6 +500,98 @@ enum PredictionDecision {
         return false
     }
 
+    /// General algorithmic OOV typo & fused-word detector (zero word/phrase blacklists).
+    /// Runs only when `word` is lowercase, not in the dictionary, and NOT a prefix of any dictionary word.
+    static func isLikelyTypoOrFusedWord(_ word: String, in index: WordCompletionIndex,
+                                        morphology: RussianMorphology? = nil) -> Bool {
+        let normalized = word.precomposedStringWithCanonicalMapping
+        let key = WordCompletionIndex.key(normalized)
+        guard key.count >= 6, normalized == key, WordCompletionIndex.isWord(key) else { return false }
+        guard !index.contains(key), index.candidates(for: key, limit: 1).isEmpty else { return false }
+        if let morphology, morphology.isAvailable,
+           !morphology.morphologicalAnalysis(for: key, includeYoVariants: false).isEmpty {
+            return false
+        }
+        func isKnown(_ candidate: String) -> Bool {
+            if index.contains(candidate) { return true }
+            if let morphology, morphology.isAvailable,
+               !morphology.morphologicalAnalysis(for: candidate, includeYoVariants: false).isEmpty {
+                return true
+            }
+            return false
+        }
+
+        let chars = Array(key)
+        let n = chars.count
+
+        // 1. Fused 2-word compound (e.g. "добрыйдень" = "добрый" + "день", "переведитекст" = "переведи" + "текст").
+        if n >= 6 {
+            for split in 3...(n - 3) {
+                let left = String(chars[0..<split])
+                let right = String(chars[split..<n])
+                if isKnown(left) && isKnown(right) { return true }
+            }
+        }
+
+        // 2. Fused 3-word compound (e.g. "seeyousoon" = "see" + "you" + "soon").
+        if n >= 9 {
+            for s1 in 3...(n - 6) {
+                let first = String(chars[0..<s1])
+                guard isKnown(first) else { continue }
+                for s2 in (s1 + 3)...(n - 3) {
+                    let second = String(chars[s1..<s2])
+                    guard isKnown(second) else { continue }
+                    let third = String(chars[s2..<n])
+                    if isKnown(third) { return true }
+                }
+            }
+        }
+
+        // 3. Single extra character / doubled letter typo (e.g. "докуммент" -> "документ",
+        //    "конфигуратция" -> "конфигурация", "лампочкку" -> "лампочку" -> stem "лампочк").
+        for i in 0..<n {
+            var edited = chars
+            edited.remove(at: i)
+            let candidate = String(edited)
+            if isKnown(candidate) { return true }
+            if i + 1 < n, chars[i] == chars[i + 1], candidate.count >= 7 {
+                let stem = String(candidate.dropLast())
+                let endings = (key.utf8.first.map { $0 < 128 } ?? false)
+                    ? ["s", "d", "e", "y"]
+                    : ["а", "я", "о", "е", "ы", "и", "у", "ю"]
+                if endings.contains(where: { isKnown(stem + $0) }) {
+                    return true
+                }
+            }
+        }
+
+        // 4. Single adjacent transposition typo.
+        for i in 0..<(n - 1) where chars[i] != chars[i + 1] {
+            var edited = chars
+            edited.swapAt(i, i + 1)
+            if isKnown(String(edited)) { return true }
+        }
+
+        // 5. Single missing interior character typo (e.g. "соотвественно" -> "соответственно",
+        //    "инфрмацию" -> "информацию", "occured" -> "occurred").
+        // Never inserts at the end `n`, because appending at the end is a prefix, not a typo.
+        if n >= 7 {
+            let isASCII = key.utf8.first.map { $0 < 128 } ?? false
+            let alphabet: [Character] = isASCII
+                ? Array("abcdefghijklmnopqrstuvwxyz")
+                : Array("абвгдеёжзийклмнопрстуфхцчшщъыьэюя")
+            for i in 0..<n {
+                for ch in alphabet {
+                    var edited = chars
+                    edited.insert(ch, at: i)
+                    if isKnown(String(edited)) { return true }
+                }
+            }
+        }
+
+        return false
+    }
+
     /// Evaluates a precomputed post-accept next-word follow-up through the exact same policy rules.
     static func prepareNextWord(before rawBefore: String, startsAtFieldStart: Bool,
                                 next: @autoclosure () -> NextWordIndex?,
@@ -597,7 +698,9 @@ enum PredictionDecision {
         guard after.isEmpty || after.first?.isNewline == true else { return .forbid(.rightText) }
 
         let before = rawBefore.replacingOccurrences(of: "\u{00A0}", with: " ")
-        if policy.mode == .legacy {
+        // Custom/external user servers MUST strictly retain legacy 0.6.2 request boundaries
+        // and context limits (zero expanded experimental model routing).
+        if policy.mode == .legacy || (guards.allowLocalModel && guards.usesExternalServer) {
             return evaluateLegacy(
                 before: before, after: after, startsAtFieldStart: startsAtFieldStart,
                 endsAtFieldEnd: endsAtFieldEnd, trigger: trigger,
@@ -662,6 +765,9 @@ enum PredictionDecision {
             if index().contains(prefix) {
                 return .forbid(.completedWord)
             }
+            if isLikelyTypoOrFusedWord(prefix, in: index(), morphology: morphology) {
+                return .forbid(.spellcheck)
+            }
             let preceding = String(before.dropLast(prefix.count))
             if let personal = personal() {
                 let context = useContext ? PersonalPredictionObservation.context(before: preceding,
@@ -682,6 +788,12 @@ enum PredictionDecision {
         case .nextWord:
             if isURLOrPath(before: before, completing: false) {
                 return .forbid(.urlOrPath)
+            }
+            if before.last == " ",
+               let prevWord = WordCompletionIndex.prefix(before: String(before.dropLast()), after: "",
+                                                         startsAtFieldStart: startsAtFieldStart),
+               isLikelyTypoOrFusedWord(prevWord, in: index(), morphology: morphology) {
+                return .forbid(.spellcheck)
             }
             if let replySuffix, before.last == " ", before.dropLast().last?.isWhitespace == false,
                let word = replySuffix(before, "") {
@@ -842,7 +954,9 @@ enum PredictionDecision {
         let candidates = index.candidates(for: prefix, limit: 5)
         let manualAlts = Array(candidates.prefix(3).map(\.suffix))
         func makeUncertain(reason: UncertaintyReason, rejected: String?) -> Decision {
-            let query: ModelQuery? = (policy.uncertaintyAction == .queryLocalModel && guards.allowLocalModel)
+            let allowQuery = policy.uncertaintyAction == .queryLocalModel
+                && guards.allowsExpandedModelRouting
+            let query: ModelQuery? = allowQuery
                 ? ModelQuery(before: before, prefix: prefix, contextWord: prefix)
                 : nil
             return .uncertain(UncertainOutcome(
@@ -905,7 +1019,7 @@ enum PredictionDecision {
         let manualAlts = Array(lookup.candidates.map(\.word).prefix(3))
         func makeUncertain(reason: UncertaintyReason, rejected: String?) -> Decision {
             let query: ModelQuery?
-            if policy.uncertaintyAction == .queryLocalModel && guards.allowLocalModel, let contextWord {
+            if policy.uncertaintyAction == .queryLocalModel && guards.allowsExpandedModelRouting, let contextWord {
                 query = ModelQuery(before: before, prefix: "", contextWord: contextWord)
             } else {
                 query = nil
@@ -1111,6 +1225,9 @@ enum PredictionDecision {
             if prefixIsExact && (!policy.preserveExactWordDominanceRule || legacyBestSuffix == nil) {
                 return forbid(.completedWord)
             }
+            if !prefixIsExact && isLikelyTypoOrFusedWord(prefix, in: wordIndex, morphology: effMorphology) {
+                return forbid(.spellcheck)
+            }
             // Also catch inflected Russian finished words missing from words_ru.json when OpenCorpora
             // confirms `prefix` is an exact valid wordform that grammatically agrees with left context
             // (e.g. "без шаблонных фраз" -> "фраз" is already a complete agreeing genitive plural).
@@ -1287,6 +1404,9 @@ enum PredictionDecision {
             } else {
                 contextWord = nil
             }
+            if let contextWord, isLikelyTypoOrFusedWord(contextWord, in: index(), morphology: effMorphology) {
+                return forbid(.spellcheck)
+            }
 
             let lookup = next()?.lookup(before: before, startsAtFieldStart: startsAtFieldStart) ?? .empty
             let personalHistory = personal()
@@ -1437,7 +1557,7 @@ enum PredictionDecision {
             case .lowQuality, .nonPositiveUtility, .missedTimeliness: mappedReason = .lowSupport
             }
             let query: ModelQuery?
-            if allowModelQuery, policy.uncertaintyAction == .queryLocalModel, guards.allowLocalModel, let contextWord {
+            if allowModelQuery, policy.uncertaintyAction == .queryLocalModel, guards.allowsExpandedModelRouting, let contextWord {
                 query = ModelQuery(before: before, prefix: prefix, contextWord: contextWord)
             } else {
                 query = nil
