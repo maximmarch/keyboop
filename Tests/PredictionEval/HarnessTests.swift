@@ -510,9 +510,17 @@ func testStage2PoliciesAndRollback() throws {
 
     // 5. weighted-model with mock querier: queries ONLY uncertain non-forbidden positions, 0 forbid queries, never falls back to rejected weak candidate
     var queriedPrompts: [String] = []
+    let strongMetrics = PredictiveLocalModel.TokenMetrics(
+        meanLogProb: -0.15,
+        lengthNormalizedProb: exp(-0.15),
+        firstContentTokenProb: exp(-0.12),
+        minTokenProb: exp(-0.20),
+        tokenCount: 2,
+        marginOverSecond: 2.0
+    )
     let mockSuccess: V2ModelQuerier = { query, _, _ in
         queriedPrompts.append(query.before)
-        return ("решения", 12.0)
+        return V2ModelQueryResponse(suffix: "решения", metrics: strongMetrics, latencyMS: 12.0, modelID: "qwen3-0.6b-base")
     }
     let wmWeak1 = PredictionV2Harness.evaluatePosition(weakOneWord, index: index, next: weightedNext,
                                                        config: V2PolicyConfig(mode: .weightedModel),
@@ -527,7 +535,7 @@ func testStage2PoliciesAndRollback() throws {
     check(queriedPrompts == ["Хочу более качественные "], "mock model should only be called once, got \(queriedPrompts)")
 
     // Mock timeout/nil must NEVER fall back to rejected weak candidate 'дороги'
-    let mockTimeout: V2ModelQuerier = { _, _, _ in (nil, 650.0) }
+    let mockTimeout: V2ModelQuerier = { _, _, _ in V2ModelQueryResponse(suffix: nil, metrics: nil, latencyMS: 650.0, modelID: "qwen3-0.6b-base") }
     let wmTimeout = PredictionV2Harness.evaluatePosition(weakOneWord, index: index, next: weightedNext,
                                                          config: V2PolicyConfig(mode: .weightedModel),
                                                          speed: .ideal, modelQuerier: mockTimeout)
@@ -540,7 +548,10 @@ func testStage2PoliciesAndRollback() throws {
                                   passages: [], positions: forbidPositions)
     for mode in [V2Policy.suppressWeak, .weightedSilent, .weightedWait, .weightedModel] {
         var forbidCalls = 0
-        let guardQuerier: V2ModelQuerier = { _, _, _ in forbidCalls += 1; return ("bad", 5.0) }
+        let guardQuerier: V2ModelQuerier = { _, _, _ in
+            forbidCalls += 1
+            return V2ModelQueryResponse(suffix: "bad", metrics: strongMetrics, latencyMS: 5.0, modelID: "qwen3-0.6b-base")
+        }
         let rep = PredictionV2Harness.evaluateDataset(
             forbidDataset, index: index, next: mode.usesWeightedResource ? weightedNext : legacyNext,
             speed: .ideal, config: V2PolicyConfig(mode: mode), readyTimeMS: 1.0,
@@ -657,7 +668,18 @@ func testStage4UnifiedPolicyAndAblations() throws {
     let forbidRight = makePos(id: "s4-forbid-right", lang: "ru", task: .abstain, abstainKind: .forbid,
                               left: "Спасибо за обратную ", prefix: "", rightText: " связь")
     var forbidModelCalls = 0
-    let guardQuerier: V2ModelQuerier = { _, _, _ in forbidModelCalls += 1; return ("bad", 5.0) }
+    let strongMetrics = PredictiveLocalModel.TokenMetrics(
+        meanLogProb: -0.15,
+        lengthNormalizedProb: exp(-0.15),
+        firstContentTokenProb: exp(-0.12),
+        minTokenProb: exp(-0.20),
+        tokenCount: 2,
+        marginOverSecond: 2.0
+    )
+    let guardQuerier: V2ModelQuerier = { _, _, _ in
+        forbidModelCalls += 1
+        return V2ModelQueryResponse(suffix: "bad", metrics: strongMetrics, latencyMS: 5.0, modelID: "qwen3-0.6b-base")
+    }
     let forbidDataset = V2Dataset(schemaVersion: "2.0", datasetVersion: "2.0.0", split: "dev", sealed: false,
                                   passages: [], positions: [forbidURL, forbidRight])
     let forbidRep = PredictionV2Harness.evaluateDataset(
@@ -682,6 +704,369 @@ func testStage4UnifiedPolicyAndAblations() throws {
           "causalHistory must learn from prior turns only and never leak future turns")
 }
 
+// MARK: - 12. Section 5: Real TokenMetrics Calibration & Differential App vs Harness Parity
+
+func testDifferentialAppVsHarnessParityAndRealCalibration() throws {
+    // Note on macOS-only API difference:
+    // Live WordCompletion.swift optionally invokes AppKit's NSSpellChecker for OS-level spellcheck
+    // when available; offline PredictionComparison relies on the deterministic algorithmic
+    // `PredictionDecision.isLikelyTypoOrFusedWord` + `RussianMorphology` + `WordCompletionIndex`.
+    // On identical context, candidates, TokenMetrics, and deterministic clock events,
+    // the app pipeline (PredictionDecision + PredictionRanker + DisplayStabilizer) and
+    // PredictionComparison harness MUST produce IDENTICAL decisions!
+    let resources = URL(fileURLWithPath: "Sources/Keyboop/Resources")
+    let data = LayoutData.shared
+    check(data.isLoaded, "LayoutData must load")
+    let index = try CompletionVocabulary.index(words: data.wordsRu.union(data.wordsEn), resources: resources)
+    let weightedNext = try NextWordIndex.load(in: resources)
+    let morphology = RussianMorphology.load(from: resources.appendingPathComponent("morphology_ru_v1.json"))
+
+    let pos = V2Position(
+        id: "diff-1", familyID: "diff", docID: "diff", split: "dev",
+        language: "ru", domain: "work", task: .nextWord, abstainKind: nil,
+        leftContext: "Сегодня встреча в ", prefix: "", expected: "офисе",
+        acceptableAlternatives: [], phenomena: [], sequenceID: nil, stepIndex: nil,
+        caretOffset: nil, targetSpan: nil, rightText: nil, fieldContext: nil
+    )
+
+    // Case A: Weak model logprobs (below qwen3-0.6b-base threshold 0.65 -> calibrated < 0.50)
+    // MUST abstain under unified ranker, NEVER get hardcoded 0.78!
+    let weakMetrics = PredictiveLocalModel.TokenMetrics(
+        meanLogProb: -1.40,
+        lengthNormalizedProb: exp(-1.40),
+        firstContentTokenProb: exp(-1.40),
+        minTokenProb: exp(-1.60),
+        tokenCount: 2,
+        marginOverSecond: 0.05
+    )
+    let weakQuerier: V2ModelQuerier = { _, _, _ in
+        V2ModelQueryResponse(suffix: "офисе", metrics: weakMetrics, latencyMS: 18.0, modelID: "qwen3-0.6b-base")
+    }
+    var cfg = V2PolicyConfig(mode: .unified)
+    cfg.modelID = "qwen3-0.6b-base"
+
+    let weakEval = PredictionV2Harness.evaluatePosition(
+        pos, index: index, next: weightedNext, morphology: morphology,
+        config: cfg, speed: .ideal, modelQuerier: weakQuerier
+    )
+
+    // Run exact app pipeline directly for differential comparison:
+    func runAppPipeline(metrics: PredictiveLocalModel.TokenMetrics?, suffix: String?, latencyMS: Double) -> String? {
+        var policy = cfg.decisionPolicy(for: pos.leftContext, completing: false)
+        policy.uncertaintyAction = .queryLocalModel
+        let guards = PredictionDecision.GuardContext(allowLocalModel: true)
+        let eval = PredictionDecision.evaluateUnified(
+            before: pos.leftContext, after: "", startsAtFieldStart: true,
+            trigger: .nextWord, index: index, next: weightedNext,
+            personal: nil, morphology: morphology, policy: policy, guards: guards
+        )
+        var stabilizer = PredictionRanker.DisplayStabilizer()
+        let binding = PredictionRanker.DisplayStabilizer.ContextBinding(appID: "eval", fieldID: "f1", tabID: "t1", dictionaryScopeID: "default")
+        let reqID: UInt64 = 1
+        guard let fastResult = eval.rankResult, let baseCtx = eval.rankContext else { return nil }
+        _ = stabilizer.beginFastEvaluation(
+            requestID: reqID, nowMS: 1.0, deadlineMS: 1.0 + Double(PredictionDecision.modelBudgetMS),
+            contextBinding: binding, prefix: baseCtx.prefix,
+            rankResult: fastResult, allowDeferToModel: eval.decision.shouldQueryModel
+        )
+        if eval.decision.shouldQueryModel, let suffix, !suffix.isEmpty, let metrics {
+            let activeProfile = PredictiveLocalModel.ConfidenceProfileResolver.resolve(
+                modelID: "qwen3-0.6b-base", policyKind: .unifiedRanker, task: .nextWord, language: .ru
+            )
+            let modelScore = PredictionRanker.ModelScore.calibrated(
+                meanLogProb: metrics.meanLogProb,
+                firstContentTokenProb: metrics.firstContentTokenProb,
+                minTokenProb: metrics.minTokenProb,
+                tokenCount: metrics.tokenCount,
+                marginOverSecond: metrics.marginOverSecond,
+                modelID: "qwen3-0.6b-base",
+                task: baseCtx.task,
+                confidenceThreshold: activeProfile.activeThreshold,
+                latencyMS: latencyMS,
+                profile: activeProfile.profileID
+            )
+            guard modelScore.effectiveScore != nil else { return nil }
+            let raw = PredictionRanker.RawCandidate(
+                insertionSuffix: suffix, fullForm: baseCtx.prefix + suffix,
+                task: baseCtx.task, sources: [.localModel], modelScore: modelScore
+            )
+            let reranked = PredictionRanker.rank(
+                candidates: eval.rawFastCandidates + [raw], context: baseCtx,
+                poolConfig: policy.rankerPoolConfig, scoringConfig: policy.rankerScoringConfig,
+                utilityPolicy: policy.rankerUtilityPolicy, morphology: morphology
+            )
+            _ = stabilizer.receiveAsyncResponse(
+                requestID: reqID, nowMS: 1.0 + latencyMS, contextBinding: binding, rankResult: reranked
+            )
+        }
+        return stabilizer.visibleSuggestion?.fullSuffix
+    }
+
+    let appWeak = runAppPipeline(metrics: weakMetrics, suffix: "офисе", latencyMS: 18.0)
+    check(weakEval.autoShown == appWeak && appWeak == nil,
+          "weak model metrics must match app pipeline (abstain, no hardcoded 0.78): harness=\(String(describing: weakEval.autoShown)) app=\(String(describing: appWeak))")
+
+    // Case B: Missing metrics (nil) must NEVER invent 0.78; must abstain identically to app.
+    let nilMetricsQuerier: V2ModelQuerier = { _, _, _ in
+        V2ModelQueryResponse(suffix: "офисе", metrics: nil, latencyMS: 15.0, modelID: "qwen3-0.6b-base")
+    }
+    let nilMetricsEval = PredictionV2Harness.evaluatePosition(
+        pos, index: index, next: weightedNext, morphology: morphology,
+        config: cfg, speed: .ideal, modelQuerier: nilMetricsQuerier
+    )
+    check(nilMetricsEval.autoShown == nil,
+          "missing TokenMetrics must abstain under unified ranker, got \(String(describing: nilMetricsEval.autoShown))")
+
+    // Case C: Strong model logprobs (above threshold) -> MUST match app pipeline AND show "офисе".
+    let strongMetrics = PredictiveLocalModel.TokenMetrics(
+        meanLogProb: -0.08,
+        lengthNormalizedProb: exp(-0.08),
+        firstContentTokenProb: exp(-0.06),
+        minTokenProb: exp(-0.10),
+        tokenCount: 2,
+        marginOverSecond: 2.5
+    )
+    let strongQuerier: V2ModelQuerier = { _, _, _ in
+        V2ModelQueryResponse(suffix: "офисе", metrics: strongMetrics, latencyMS: 18.0, modelID: "qwen3-0.6b-base")
+    }
+    let strongEval = PredictionV2Harness.evaluatePosition(
+        pos, index: index, next: weightedNext, morphology: morphology,
+        config: cfg, speed: .ideal, modelQuerier: strongQuerier
+    )
+    let appStrong = runAppPipeline(metrics: strongMetrics, suffix: "офисе", latencyMS: 18.0)
+    check(strongEval.autoShown == appStrong && appStrong == "офисе",
+          "strong model metrics must match app pipeline ('офисе'): harness=\(String(describing: strongEval.autoShown)) app=\(String(describing: appStrong))")
+
+    // Case D: Sequential replay MUST ALSO route weak model through PredictionRanker + DisplayStabilizer (never bypass!).
+    var simWeak = TypingSessionSimulator(
+        index: index, next: weightedNext, morphology: morphology,
+        config: cfg, fixedLookupMS: 1.0, modelQuerier: weakQuerier
+    )
+    simWeak.seedBuffer("Сегодня встреча в")
+    simWeak.typeCharacter(" ", atMS: 0)
+    simWeak.advanceClock(toMS: 200)
+    check(simWeak.visibleSuggestion == nil,
+          "sequential simulator MUST NOT bypass ranker with weak model suffix, got \(String(describing: simWeak.visibleSuggestion))")
+
+    var simStrong = TypingSessionSimulator(
+        index: index, next: weightedNext, morphology: morphology,
+        config: cfg, fixedLookupMS: 1.0, modelQuerier: strongQuerier
+    )
+    simStrong.seedBuffer("Сегодня встреча в")
+    simStrong.typeCharacter(" ", atMS: 0)
+    simStrong.advanceClock(toMS: 200)
+    check(simStrong.visibleSuggestion == "офисе",
+          "sequential simulator with strong model metrics must show 'офисе', got \(String(describing: simStrong.visibleSuggestion))")
+}
+
+// MARK: - 13. Section 6: Hit@3 Invariant (Top-1 ⊆ Top-3), MRR & Reference Math
+
+func testHit3InvariantAndMRRReferenceMath() throws {
+    let index = WordCompletionIndex(
+        words: ["согласовать", "согласование", "согласовано"],
+        frequencies: ["согласовать": 1000, "согласование": 300, "согласовано": 100]
+    )
+    let next = NextWordIndex(one: [:], two: [:])
+
+    // Position 1: Rank #1 exact -> MRR = 1.0, Top-1 = true, Hit@3 = true
+    let p1 = V2Position(
+        id: "mrr-1", familyID: "mrr", docID: "mrr", split: "dev", language: "ru", domain: "work",
+        task: .completion, abstainKind: nil, leftContext: "Нужно согласов", prefix: "согласов",
+        expected: "ать", acceptableAlternatives: [], phenomena: [], sequenceID: nil, stepIndex: nil,
+        caretOffset: nil, targetSpan: nil, rightText: nil, fieldContext: nil
+    )
+    // Position 2: Rank #2 exact -> MRR = 0.5, Top-1 = false, Hit@3 = true
+    let p2 = V2Position(
+        id: "mrr-2", familyID: "mrr", docID: "mrr", split: "dev", language: "ru", domain: "work",
+        task: .completion, abstainKind: nil, leftContext: "Нужно согласов", prefix: "согласов",
+        expected: "ание", acceptableAlternatives: [], phenomena: [], sequenceID: nil, stepIndex: nil,
+        caretOffset: nil, targetSpan: nil, rightText: nil, fieldContext: nil
+    )
+    // Position 3: Rank #3 exact -> MRR = 1/3, Top-1 = false, Hit@3 = true
+    let p3 = V2Position(
+        id: "mrr-3", familyID: "mrr", docID: "mrr", split: "dev", language: "ru", domain: "work",
+        task: .completion, abstainKind: nil, leftContext: "Нужно согласов", prefix: "согласов",
+        expected: "ано", acceptableAlternatives: [], phenomena: [], sequenceID: nil, stepIndex: nil,
+        caretOffset: nil, targetSpan: nil, rightText: nil, fieldContext: nil
+    )
+    // Position 4: Model-only next-word answer (NOT in dictionary initial top3!) ->
+    // Post-merge finalTop3 MUST contain model answer so Top-1 ⊆ Top-3 holds 100%!
+    let p4 = V2Position(
+        id: "mrr-4", familyID: "mrr", docID: "mrr", split: "dev", language: "ru", domain: "work",
+        task: .nextWord, abstainKind: nil, leftContext: "Сегодня встреча в ", prefix: "",
+        expected: "офисе", acceptableAlternatives: [], phenomena: [], sequenceID: nil, stepIndex: nil,
+        caretOffset: nil, targetSpan: nil, rightText: nil, fieldContext: nil
+    )
+
+    let strongMetrics = PredictiveLocalModel.TokenMetrics(
+        meanLogProb: -0.05,
+        lengthNormalizedProb: exp(-0.05),
+        firstContentTokenProb: exp(-0.05),
+        minTokenProb: exp(-0.05),
+        tokenCount: 2,
+        marginOverSecond: 3.0
+    )
+    let modelQuerier: V2ModelQuerier = { _, completing, _ in
+        if !completing {
+            return V2ModelQueryResponse(suffix: "офисе", metrics: strongMetrics, latencyMS: 10.0, modelID: "qwen3-0.6b-base")
+        }
+        return V2ModelQueryResponse(suffix: nil, metrics: nil, latencyMS: 5.0, modelID: "qwen3-0.6b-base")
+    }
+    var cfg = V2PolicyConfig(mode: .unified)
+    cfg.modelID = "qwen3-0.6b-base"
+
+    let dataset = V2Dataset(
+        schemaVersion: "2.0", datasetVersion: "2.0.0", split: "dev", sealed: false,
+        passages: [], positions: [p1, p2, p3, p4]
+    )
+    let report = PredictionV2Harness.evaluateDataset(
+        dataset, index: index, next: next, morphology: nil,
+        speed: .ideal, config: cfg, readyTimeMS: 1.0, modelQuerier: modelQuerier
+    )
+
+    // Verify Top-1 ⊆ Top-3 invariant on EVERY position!
+    for posEval in report.positions {
+        if posEval.top1Exact {
+            check(posEval.hit3Exact, "Top-1 ⊆ Top-3 violated on \(posEval.id): top1Exact=true but hit3Exact=false, top3=\(posEval.top3Candidates)")
+        }
+        if let shown = posEval.autoShown {
+            check(posEval.top3Candidates.contains(shown),
+                  "autoShown '\(shown)' must be present in final top3Candidates on \(posEval.id), got \(posEval.top3Candidates)")
+        }
+    }
+
+    let p4Eval = report.positions.first(where: { $0.id == "mrr-4" })!
+    check(p4Eval.initialTop3Candidates.isEmpty, "p4 pre-model initialTop3 should be empty")
+    check(p4Eval.autoShown == "офисе" && p4Eval.top1Exact && p4Eval.hit3Exact,
+          "p4 post-merge model answer must be in final top3 (Top-1 ⊆ Top-3)")
+    check(approx(p4Eval.mrr, 1.0), "p4 final MRR must be 1.0, got \(p4Eval.mrr)")
+    check(approx(p4Eval.initialMRR, 0.0), "p4 initial MRR must be 0.0, got \(p4Eval.initialMRR)")
+
+    let all = report.stratified.first(where: { $0.group == "all" })!
+    // Expected final MRR across [1.0, 0.5, 1/3, 1.0] = (1 + 0.5 + 1/3 + 1) / 4 = 17/24 = 0.708333...
+    let expectedMRR = (1.0 + 0.5 + (1.0 / 3.0) + 1.0) / 4.0
+    check(approx(all.mrr, expectedMRR, eps: 1e-4),
+          "expected dataset MRR=\(expectedMRR), got \(String(describing: all.mrr))")
+    check(all.hit3Exact == 4 && all.top1Exact <= all.hit3Exact,
+          "expected hit3Exact=4 and top1Exact <= hit3Exact")
+}
+
+// MARK: - 14. Section 9: Hybrid & Legacy-Model Policies + Speed Cadences
+
+func testHybridAndLegacyModelPoliciesAndCadences() throws {
+    let resources = URL(fileURLWithPath: "Sources/Keyboop/Resources")
+    let data = LayoutData.shared
+    check(data.isLoaded, "LayoutData must load")
+    let index = try CompletionVocabulary.index(words: data.wordsRu.union(data.wordsEn), resources: resources)
+    let legacyNext = try JSONDecoder().decode(
+        NextWordIndex.self,
+        from: Data(contentsOf: resources.appendingPathComponent("next_words.json"))
+    )
+    let weightedNext = try NextWordIndex.load(in: resources)
+    let morphology = RussianMorphology.load(from: resources.appendingPathComponent("morphology_ru_v1.json"))
+
+    // Verify all required V2Policy cases exist:
+    for raw in ["baseline", "legacy-model", "weighted-silent", "weighted-model", "unified",
+                "hybrid-s2comp-s4next", "hybrid-s4comp-s2next"] {
+        check(V2Policy(rawValue: raw) != nil, "missing V2Policy case '\(raw)'")
+    }
+    // Verify all required V2Speed cases exist:
+    for raw in ["60", "80", "120", "180", "200", "250", "400", "ideal", "natural"] {
+        check(V2Speed(rawValue: raw) != nil, "missing V2Speed case '\(raw)'")
+    }
+
+    // Verify hybrid routing:
+    // hybrid-s2comp-s4next uses weightedConfidence for completion and unifiedRanker for next-word.
+    let hS2S4 = V2PolicyConfig(mode: .hybridS2CompS4Next)
+    check(hS2S4.decisionPolicy(for: "Нужно предлож", completing: true).mode == .weightedConfidence,
+          "hybrid-s2comp-s4next must use weightedConfidence for completion")
+    check(hS2S4.decisionPolicy(for: "Спасибо за обратную ", completing: false).mode == .unifiedRanker,
+          "hybrid-s2comp-s4next must use unifiedRanker for next-word")
+
+    // hybrid-s4comp-s2next uses unifiedRanker for completion and weightedConfidence for next-word.
+    let hS4S2 = V2PolicyConfig(mode: .hybridS4CompS2Next)
+    check(hS4S2.decisionPolicy(for: "Нужно предлож", completing: true).mode == .unifiedRanker,
+          "hybrid-s4comp-s2next must use unifiedRanker for completion")
+    check(hS4S2.decisionPolicy(for: "Спасибо за обратную ", completing: false).mode == .weightedConfidence,
+          "hybrid-s4comp-s2next must use weightedConfidence for next-word")
+
+    // legacy-model queries model on uncertain legacy positions using legacy routing.
+    let strongMetrics = PredictiveLocalModel.TokenMetrics(
+        meanLogProb: -0.1, lengthNormalizedProb: exp(-0.1),
+        firstContentTokenProb: exp(-0.1), minTokenProb: exp(-0.1),
+        tokenCount: 1, marginOverSecond: 2.0
+    )
+    let mockQuerier: V2ModelQuerier = { _, _, _ in
+        V2ModelQueryResponse(suffix: "офисе", metrics: strongMetrics, latencyMS: 10.0, modelID: "qwen3-0.6b-base")
+    }
+    let posUncertain = V2Position(
+        id: "leg-1", familyID: "leg", docID: "leg", split: "dev", language: "ru", domain: "work",
+        task: .nextWord, abstainKind: nil, leftContext: "Сегодня встреча в ", prefix: "",
+        expected: "офисе", acceptableAlternatives: [], phenomena: [], sequenceID: nil, stepIndex: nil,
+        caretOffset: nil, targetSpan: nil, rightText: nil, fieldContext: nil
+    )
+    let legEval = PredictionV2Harness.evaluatePosition(
+        posUncertain, index: index, next: legacyNext, morphology: nil,
+        config: V2PolicyConfig(mode: .legacyModel), speed: .ideal, modelQuerier: mockQuerier
+    )
+    check(legEval.autoShown == "офисе" && legEval.hit3Exact,
+          "legacy-model must surface model answer and keep Top-1 ⊆ Top-3, got \(String(describing: legEval.autoShown))")
+
+    // Natural cadence sequential replay runs cleanly and produces valid non-negative metrics.
+    let passage = V2Passage(
+        sequenceID: "nat-1", docID: "nat-1", familyID: "nat", split: "dev",
+        language: "ru", domain: "work", fullTargetText: "Спасибо за обратную связь, коллеги.",
+        positionIDs: [], replayEligible: true
+    )
+    let natReplay = V2SequentialReplay.replayPassage(
+        passage, positions: [], index: index, next: weightedNext, morphology: morphology,
+        speed: .natural, config: V2PolicyConfig(mode: .unified), modelQuerier: nil
+    )
+    check(natReplay.targetChars == passage.fullTargetText.count, "natural replay must cover full passage")
+    check(natReplay.visibleReplacements == 0, "natural replay must have 0 visible_replacements")
+}
+
+// MARK: - 15. Section 15: Stability Metrics & Strong Dict Never Delayed Waiting for Model
+
+func testStabilityMetricsAndStrongDictImmediate() {
+    let index = WordCompletionIndex(words: ["предложение"], frequencies: ["предложение": 1000])
+    let next = NextWordIndex(one: ["обратную": "связь"], two: ["за обратную": "связь"])
+    var slowModelCalls = 0
+    let slowMetrics = PredictiveLocalModel.TokenMetrics(
+        meanLogProb: -0.05, lengthNormalizedProb: exp(-0.05),
+        firstContentTokenProb: exp(-0.05), minTokenProb: exp(-0.05),
+        tokenCount: 1, marginOverSecond: 2.0
+    )
+    let slowModel: V2ModelQuerier = { _, _, _ in
+        slowModelCalls += 1
+        return V2ModelQueryResponse(suffix: "другое", metrics: slowMetrics, latencyMS: 450.0, modelID: "qwen3-0.6b-base")
+    }
+
+    var cfg = V2PolicyConfig(mode: .unified)
+    cfg.modelID = "qwen3-0.6b-base"
+
+    // 1. Strong dictionary suggestion MUST appear immediately at debounce + fastLookup (121ms),
+    //    NEVER delayed 450ms waiting for the model, with 0 model calls and 0 visible_replacements!
+    var sim = TypingSessionSimulator(
+        index: index, next: next, morphology: nil,
+        config: cfg, fixedLookupMS: 1.0, modelQuerier: slowModel
+    )
+    sim.seedBuffer("пре")
+    sim.typeCharacter("д", atMS: 0)
+    sim.advanceClock(toMS: 122.0)
+    check(sim.visibleSuggestion == "ложение",
+          "strong dict suggestion must appear at 122ms without waiting for 450ms model, got \(String(describing: sim.visibleSuggestion))")
+    check(slowModelCalls == 0, "strong dict suggestion must trigger 0 model calls, got \(slowModelCalls)")
+    check(sim.visibleReplacements == 0, "visibleReplacements must be 0, got \(sim.visibleReplacements)")
+
+    // Hold visible for 80ms then accept -> avgStableDisplayMS should reflect ~80ms stable display!
+    _ = sim.accept(mode: .word, atMS: 201.0)
+    check(sim.avgStableDisplayMS != nil && (sim.avgStableDisplayMS ?? 0) >= 79.0,
+          "avgStableDisplayMS should measure ~80ms stable display before accept, got \(String(describing: sim.avgStableDisplayMS))")
+    check(sim.flickerReappearances == 0, "normal accept flow must have 0 flickerReappearances")
+    check(sim.usableBeforeNextKeyCount >= 1, "usableBeforeNextKeyCount should record timely display")
+}
+
 @main
 enum HarnessTestsRunner {
     static func main() {
@@ -697,7 +1082,11 @@ enum HarnessTestsRunner {
             testStratificationAndCandidateAvailability()
             try testStage2PoliciesAndRollback()
             try testStage4UnifiedPolicyAndAblations()
-            print("Task 1.4 + Stage 2 + Stage 4 harness TDD tests: all 11 suites passed")
+            try testDifferentialAppVsHarnessParityAndRealCalibration()
+            try testHit3InvariantAndMRRReferenceMath()
+            try testHybridAndLegacyModelPoliciesAndCadences()
+            testStabilityMetricsAndStrongDictImmediate()
+            print("Task 1.4 + Stage 2 + Stage 4 + Stage 4.5 harness TDD tests: all 15 suites passed")
         } catch {
             fputs("FAIL: \(error)\n", stderr)
             exit(1)
