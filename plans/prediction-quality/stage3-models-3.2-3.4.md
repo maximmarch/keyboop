@@ -1,6 +1,7 @@
 # Stage 3 Model Evaluation Report — Tasks 3.2, 3.3, and 3.4
 
-Date: 2026-12-17 · Base Keyboop 0.6.2 (`76c9482`) · Evaluation Branch Base (`10a8f41`)  
+Date: 2026-12-17 · Base Keyboop 0.6.2 (`76c9482`) · Evaluation Branch Base (`10a8f41`)
+
 Related: [Specification](spec.md) · [Implementation Plan](implementation-plan.md) · [Task 3.1 Admission Audit](model-audit-3.1-3.2.md)
 
 ---
