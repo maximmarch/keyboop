@@ -14,9 +14,11 @@ do {
     let resources = URL(fileURLWithPath: "Sources/Keyboop/Resources")
     if args.first == "--v2-eval" {
         var remaining = Array(args.dropFirst())
-        let v2Usage = "Expected --v2-eval <dataset.json> [--speed 60|120|200|400|ideal] "
-            + "[--policy baseline|suppress-weak|weighted-silent|weighted-wait|weighted-model|unified] "
-            + "[--port <number>] [--confidence qwen3|baseline] "
+        let allowedSpeeds = V2Speed.allCases.map(\.rawValue).joined(separator: "|")
+        let allowedPolicies = V2Policy.allCases.map(\.rawValue).joined(separator: "|")
+        let v2Usage = "Expected --v2-eval <dataset.json> [--speed \(allowedSpeeds)] "
+            + "[--policy \(allowedPolicies)] "
+            + "[--port <number>] [--model-id <id>] [--confidence qwen3|baseline] "
             + "[--pool-limit 3|5|8] [--no-morphology] [--no-corroboration] [--no-context-support] "
             + "[--no-frequency] [--no-history] [--no-model] [--no-utility] "
             + "[--[ru-|en-]min-share <Double>] [--[ru-|en-]min-margin <Double>] [--[ru-|en-]min-total <Int>] "
@@ -31,7 +33,7 @@ do {
         var speed: V2Speed = .ideal
         var policyConfig = V2PolicyConfig(mode: .baseline)
         var v2BaseURL: URL?
-        var v2Confidence: PredictiveLocalModel.Confidence = .qwen3
+        var v2ConfidenceOverride: PredictiveLocalModel.Confidence? = nil
         var jsonOut: URL?
         var positionsOut: URL?
         var allowSealedHoldout = false
@@ -119,15 +121,14 @@ do {
             case "--speed":
                 guard idx < remaining.count, let parsed = V2Speed(rawValue: remaining[idx]) else {
                     throw NSError(domain: "KeyboopEvaluation", code: 1,
-                                  userInfo: [NSLocalizedDescriptionKey: "Invalid --speed value; expected 60|120|200|400|ideal"])
+                                  userInfo: [NSLocalizedDescriptionKey: "Invalid --speed value; expected \(allowedSpeeds)"])
                 }
                 speed = parsed
                 idx += 1
             case "--policy":
                 guard idx < remaining.count, let parsed = V2Policy(rawValue: remaining[idx]) else {
-                    let allowed = V2Policy.allCases.map(\.rawValue).joined(separator: "|")
                     throw NSError(domain: "KeyboopEvaluation", code: 1,
-                                  userInfo: [NSLocalizedDescriptionKey: "Invalid --policy value; expected \(allowed)"])
+                                  userInfo: [NSLocalizedDescriptionKey: "Invalid --policy value; expected \(allowedPolicies)"])
                 }
                 policyConfig.mode = parsed
                 idx += 1
@@ -138,12 +139,19 @@ do {
                                   userInfo: [NSLocalizedDescriptionKey: "Invalid --port value: \(port)"])
                 }
                 v2BaseURL = URL(string: "http://127.0.0.1:\(port)")
+            case "--model-id":
+                guard idx < remaining.count, !remaining[idx].hasPrefix("--") else {
+                    throw NSError(domain: "KeyboopEvaluation", code: 1,
+                                  userInfo: [NSLocalizedDescriptionKey: "Expected model ID after --model-id"])
+                }
+                policyConfig.modelID = remaining[idx]
+                idx += 1
             case "--confidence":
                 guard idx < remaining.count, (remaining[idx] == "qwen3" || remaining[idx] == "baseline") else {
                     throw NSError(domain: "KeyboopEvaluation", code: 1,
                                   userInfo: [NSLocalizedDescriptionKey: "Invalid --confidence value; expected qwen3|baseline"])
                 }
-                v2Confidence = remaining[idx] == "qwen3" ? .qwen3 : .baseline
+                v2ConfidenceOverride = remaining[idx] == "qwen3" ? .qwen3 : .baseline
                 idx += 1
             case "--json-out":
                 guard idx < remaining.count, !remaining[idx].hasPrefix("--") else {
@@ -182,18 +190,22 @@ do {
             config: policyConfig,
             baseURL: v2BaseURL,
             apiKey: v2ApiKey,
-            confidence: v2Confidence,
+            confidence: v2ConfidenceOverride,
             allowSealedHoldout: allowSealedHoldout
         )
-        print("section\tgroup\tspeed\tpolicy\ttotal\tpositives\tcand_avail_%\ttop1_%\thit3_%\ttop1_acc_%\thit3_acc_%\tcoverage_%\tprec_shown_%\textra_pos_mismatch\textra_forbid\textra_low_utility\tforbid_model_queries\tpot_saved_per_pos\tstandalone_pot_saved_per_pos\tsim_cli_p50_ms\tsim_cli_p95_ms\tsim_cli_p99_ms\tlate_%\tpool_recall_lost\tright_lemma_wrong_ending")
+        print("section\tgroup\tspeed\tpolicy\ttotal\tpositives\tcand_avail_%\tinit_top1_%\tinit_hit3_%\ttop1_%\thit3_%\tmrr\ttop1_acc_%\thit3_acc_%\tmanual_hit3_%\tcoverage_%\tprec_shown_%\textra_pos_mismatch\textra_forbid\textra_low_utility\tforbid_model_queries\tpot_saved_per_pos\tstandalone_pot_saved_per_pos\tsim_cli_p50_ms\tsim_cli_p95_ms\tsim_cli_p99_ms\tlate_%\tpool_recall_lost\tright_lemma_wrong_ending")
         for s in report.stratified {
             let pot = s.potentialSavedPerPosition.map { String(format: "%.2f", $0) } ?? "-"
             let sp = s.standalonePotentialSavedPerPosition.map { String(format: "%.2f", $0) } ?? "-"
+            let mrrStr = s.mrr.map { String(format: "%.3f", $0) } ?? "-"
             let row = [
                 "positions", s.group, report.speed, report.policy,
                 String(s.totalPositions), String(s.positives),
-                number(s.candidateAvailabilityPercent), number(s.top1Percent), number(s.hit3Percent),
+                number(s.candidateAvailabilityPercent),
+                number(s.initialTop1Percent), number(s.initialHit3Percent),
+                number(s.top1Percent), number(s.hit3Percent), mrrStr,
                 number(s.top1AcceptablePercent), number(s.hit3AcceptablePercent),
+                number(s.manualHit3Percent),
                 number(s.coveragePercent), number(s.precisionAmongShownPercent),
                 String(s.extraShowsPositiveMismatch), String(s.extraShowsForbid),
                 String(s.extraShowsLowUtility), String(s.forbidModelQueries),
@@ -205,7 +217,7 @@ do {
             print(row.joined(separator: "\t"))
         }
         print("")
-        print("section\tgroup\tspeed\tpolicy\tpassages\ttarget_chars\tshown\taccepted\tskipped_spans\tnet_savings\tnet_per_100_shows\tsim_net_per_1000_chars\tideal_net_per_1000_chars\tsim_cli_p50_ms\tsim_cli_p95_ms\tsim_cli_p99_ms\teditor_measured_p95_ms\tlate_%\tcancel_%\tready_ms\tpeak_rss_mb")
+        print("section\tgroup\tspeed\tpolicy\tpassages\ttarget_chars\tshown\taccepted\tskipped_spans\tnet_savings\tnet_per_100_shows\tsim_net_per_1000_chars\tideal_net_per_1000_chars\tsim_cli_p50_ms\tsim_cli_p95_ms\tsim_cli_p99_ms\teditor_measured_p95_ms\tusable_before_next_key_%\tlate_%\tcancel_%\tvisible_replacements\tavg_stable_display_ms\tflicker_reappearances\trepeat_shows\tready_ms\tpeak_rss_mb")
         for p in report.passageSummaries {
             let row = [
                 "passages", p.group, p.speed, report.policy,
@@ -215,7 +227,10 @@ do {
                 number(p.simNetSavingsPer1000Chars), number(p.idealNetSavingsPer1000Chars),
                 milliseconds(p.simCliP50MS), milliseconds(p.simCliP95MS), milliseconds(p.simCliP99MS),
                 milliseconds(p.editorMeasuredP95MS),
+                number(p.usableBeforeNextKeyRatePercent),
                 number(p.lateRatePercent), number(p.cancelRatePercent),
+                String(p.visibleReplacements), number(p.avgStableDisplayMS),
+                String(p.flickerReappearances), String(p.repeatShows),
                 number(report.readyTimeMS), number(report.peakRSSMB)
             ]
             print(row.joined(separator: "\t"))

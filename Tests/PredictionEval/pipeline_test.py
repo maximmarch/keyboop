@@ -122,8 +122,27 @@ with TemporaryDirectory() as v2_dir:
     assert all_passages.get("editorMeasuredP95MS") is None
     assert 0.0 <= all_passages["lateRatePercent"] <= 100.0, all_passages
     assert 0.0 <= all_passages["cancelRatePercent"] <= 100.0, all_passages
+    assert all_passages["visibleReplacements"] == 0, all_passages
+    assert "visible_replacements" in v2_stdout and "usable_before_next_key_%" in v2_stdout
     pos_lines = pos_out.read_text(encoding="utf-8").splitlines()
     assert len(pos_lines) == 901, len(pos_lines)
+
+    # Stage 4.5: verify natural cadence, hybrid policy, and Top-1 <= Hit@3 invariant
+    nat_json_out = v2_tmp / "v2_dev_natural_hybrid.json"
+    nat_stdout = subprocess.check_output(
+        command + ["--v2-eval", str(v2_dev), "--speed", "natural",
+                   "--policy", "hybrid-s2comp-s4next", "--model-id", "qwen3-0.6b-base",
+                   "--json-out", str(nat_json_out)],
+        cwd=root, text=True
+    )
+    assert "natural" in nat_stdout and "hybrid-s2comp-s4next" in nat_stdout
+    nat_json = json.loads(nat_json_out.read_text(encoding="utf-8"))
+    assert nat_json["speed"] == "natural" and nat_json["policy"] == "hybrid-s2comp-s4next"
+    nat_all = {row["group"]: row for row in nat_json["stratified"]}["all"]
+    assert nat_all["hit3Exact"] >= nat_all["top1Exact"], nat_all
+    assert nat_all["extraShowsForbid"] == 0 and nat_all["forbidModelQueries"] == 0, nat_all
+    nat_passages = {row["group"]: row for row in nat_json["passageSummaries"]}["all"]
+    assert nat_passages["visibleReplacements"] == 0, nat_passages
 
 
 class ModelServer(BaseHTTPRequestHandler):
