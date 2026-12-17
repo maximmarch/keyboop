@@ -489,3 +489,103 @@ live_pilot_policy: "anonymized aggregates only; zero user text, app/site names, 
 > Для живого пилота на Mac (Этап 4.4) контроль без подсказок и базовый прогон 0.6.2
 > снимаются на одних и тех же фиксированных заданиях в одинаковых редакторах с записью
 > только обезличенных агрегатов (`tools/benchmark-prediction --usage` и время задания).
+
+---
+
+## Стенд v2 (`--v2-eval`), паспорт этапа 4 и протокол 4.4
+
+### 1. Команда `--v2-eval`
+
+Режим `--v2-eval` оценивает наборы `Tests/PredictionEval/datasets/v2/{dev,calibration,holdout_sealed}.json`
+по единому коду приложения (`PredictionV2Harness`, `V2SequentialReplay`, `PredictionDecision`, `PredictionRanker`, `RussianMorphology`)
+с разделением на одиночные позиции и последовательное воспроизведение связных фрагментов:
+
+```bash
+tools/benchmark-prediction --v2-eval Tests/PredictionEval/datasets/v2/dev.json \
+  --speed ideal \
+  --policy unified \
+  [--port 18181 --confidence qwen3|baseline] \
+  [--pool-limit 3|5|8] \
+  [--no-morphology] [--no-corroboration] [--no-context-support] \
+  [--no-frequency] [--no-history] [--no-model] [--no-utility] \
+  [--json-out /tmp/v2_report.json] [--positions-out /tmp/v2_positions.tsv]
+```
+
+- **Политики (`--policy`):** `baseline` (0.6.2 legacy), `suppress-weak`, `weighted-silent`, `weighted-wait`, `weighted-model`, `unified` (этап 4).
+- **Скорости (`--speed`):** `60`, `120`, `200`, `400` мс и `ideal`. Задержки CLI (`sim_cli_p50/p95/p99_ms`) всегда выводятся отдельно от пустой колонки `editor_measured_p95_ms`.
+- **Защита закрытого набора:** любой файл с `holdout`/`sealed` в имени или `"sealed": true` в JSON отклоняется до загрузки словарей без явного флага `--allow-sealed-holdout`.
+- **Независимость семейств:** повторные прогоны на разных скоростях (`ideal` и `120ms`) никогда не объединяются как независимые наблюдения; 95%-е доверительные интервалы считаются парным бутстрэпом по кластерам `family_id` (отдельно для каждой скорости).
+
+### 2. Зафиксированный паспорт конфигурации этапа 4 (`stage4-ranker-v1-locked`)
+
+```yaml
+ranker_version: "stage4-ranker-v1-locked"
+default_app_policy: "legacy"  # 0.6.2 по умолчанию; этап 4 включается локально (не синхронизируется)
+local_override_env:
+  - "KEYBOOP_PREDICTION_POLICY_MODE=legacy|weightedConfidence|unifiedRanker"
+  - "KEYBOOP_PREDICTION_ENABLE_MORPHOLOGY=0|1"
+  - "KEYBOOP_PREDICTION_ENABLE_UTILITY=0|1"
+  - "KEYBOOP_PREDICTION_POOL_LIMIT=3|5|8"
+resources_sha256:
+  word_frequencies: "8a21a2f9e4f3c93ed3227cc08d6578c227d3a96826e6fd56df51e1f12dc64019"
+  next_words: "c77a9a87f321ffabd1605584c6f1dfe8e7fec747913fc18f967d5657bbaa1f373"
+  next_words_weighted: "0b1f5dc00faa3eb849ede8990c21b29ecbb71ff614cdf6f531be1846605eb032"
+  completion_dictionary_ru: "f484d99d03633c72128f6b6cb65d96149b3fee52f19849fd127754c076280b51"
+  morphology_ru_v1: "eccb2d762581406d7b6a146ee676fb47747076326d5386647511b7a7e715d46c"
+  infill_words: "1444881b008109bb0e908f4ae7531825ce4001579b00707ad893f067a8a5ba7d"
+pool_locked:
+  max_candidates: 8
+  reserve_model_slot: true
+  reserve_history_slot: true
+  min_prefix_length: 3
+  min_completion_suffix_length: 2
+  min_next_word_length: 2
+  preserve_exact_word_dominance_rule: true
+scoring_locked:
+  w_context_support: 0.45
+  w_frequency: 0.65
+  w_morphology: 1.00  # ограничено ±0.35, никогда не перебивает защищённые источники
+  w_multi_source_corroboration: 0.20
+  w_history: 0.40
+  w_calibrated_model: 0.55
+utility_locked:
+  enable_utility_gating: true
+  abstain_threshold: 0.0
+  accept_action_cost: 1.0
+  wrong_show_penalty: 1.00
+  include_trailing_space_in_savings: true
+  min_leader_quality_score: 0.25
+  min_next_word_predictive_evidence: 0.40
+  min_leader_margin: 0.10
+  min_completion_leader_margin: 0.014
+  strong_dictionary_quality_threshold: 0.50
+  strong_dictionary_margin_threshold: 0.15
+model_confidence_profiles:
+  qwen3-0.6b-base_calibrated: { completion: 0.44, next_word: 0.65 }
+  qwen3-0.6b-base_default_062: { completion: 0.16, next_word: 0.15 }
+  qwen3-1.7b-base_calibrated_stage3: { completion: 0.57, next_word: 0.54 }
+v2_datasets_sha256:
+  dev: "a5b35d6cd02900931d0c9bfa43ddfa5a276c8362394c713a0a8108b9f50a4306"
+  calibration: "7bb55780c0fc4fbcc664236c1b763fb8e007dada038362b8e7b235d6357f1fb1"
+  holdout_sealed: "16eed9aca104a6d2dc7f78fe7dfe38955ab206c1be01597024e1b0e3f3d3133a"
+```
+
+### 3. Протокол однократного закрытого прогона (Задача 4.4)
+
+Скрипт `Tests/PredictionEval/run_sealed_holdout_4_4.py` компилирует временный драйвер поверх неизменённых
+исходников `Sources/Keyboop/*.swift`, прогоняет зафиксированные конфигурации на `holdout_sealed.json`
+(450 позиций, 58 связных фрагментов; скорости `ideal` и `120ms`, при необходимости поднимая изолированный
+loopback `llama-server` с одноразовым Bearer-токеном и `--gpu-layers 99 --ctx-size 512 --parallel 1`)
+и вычисляет парные 95%-е доверительные интервалы бутстрэпом по `family_id` (2 000 перевыборок):
+
+```bash
+python3 Tests/PredictionEval/run_sealed_holdout_4_4.py \
+  --dataset Tests/PredictionEval/datasets/v2/holdout_sealed.json \
+  --allow-sealed-holdout \
+  --out-dir /tmp/keyboop-sealed-4-4 \
+  --resamples 2000
+```
+
+**Правила воспроизводимости и честности:**
+- После открытия `holdout_sealed.json` запрещено менять веса, пороги или эвристики ранжировщика; при любых изменениях требуется новый независимый закрытый набор.
+- Результаты офлайн-прогона и синтетической скорости `120ms` публикуются отдельно от живого пилота на Mac (`plans/prediction-quality/stage4-final-4.4.md`). Рост реального принятия и экономии в редакторах не заявляется до сбора ≥ 500 показов с задержкой на каждый период A–B / B–A.

@@ -67,12 +67,16 @@ OpenSubtitles 2018 проекта FrequencyWords (Hermit Dave). Keyboop прео
 - [OpenSubtitles](https://www.opensubtitles.org/), P. Lison and J. Tiedemann, “OpenSubtitles2016: Extracting Large Parallel Corpora from Movie and TV Subtitles”, LREC 2016.
 - [Лицензия CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)
 
-`next_words.json` и `infill_words.json` используют данные WM Keyboard (Wasi Master). Взяты
+`next_words.json`, `next_words_weighted.json` и `infill_words.json` используют данные WM Keyboard (Wasi Master). Взяты
 `{ru,en}_bigrams.txt.gz` и `{ru,en}_trigrams.txt.gz` из каталогов соответствующих языков.
 Исходные таблицы основаны на Leipzig Corpora Collection (Universität Leipzig,
-CC BY 4.0) и предложениях участников Tatoeba (CC BY 2.0 FR / CC0). Keyboop
-отбирает по одному продолжению и дополняет результат собственными фразами.
-Для вставки между словами сравниваются частоты возможных вставок и частота
+CC BY 4.0) и предложениях участников Tatoeba (CC BY 2.0 FR / CC0). Для `next_words.json` Keyboop
+отбирает по одному продолжению и дополняет результат собственными фразами (`tools/next-word-phrases.json`).
+`next_words_weighted.json` (`27 794` контекста из одного слова и `47 151` контекст из двух слов;
+SHA-256 `0b1f5dc00faa3eb849ede8990c21b29ecbb71ff614cdf6f531be1846605eb032`) сохраняет до пяти
+конкурирующих продолжений на ключ, их наблюдаемые частоты, суммарную частоту опубликованных
+сочетаний до отсечения и признак ручного дополнения (`sharesNote: "published_combinations_only"`).
+Для вставки между словами (`infill_words.json`) сравниваются частоты возможных вставок и частота
 соседства двух исходных слов без вставки.
 
 - [WM Keyboard, источники и лицензии по файлам](https://github.com/wasi-master/wmkeyboard-data/blob/663e989ac1de7505a103b2ebdbdc7aa6f4c4d9b5/data/README.md)
@@ -92,6 +96,14 @@ Keyboop фильтрует русские словоформы wordfreq по м�
 и преобразует веса в целые числа на миллиард слов. Для записей вне wordfreq используются пересчитанные частоты
 FrequencyWords из базового ресурса. Производный JSON распространяется под
 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+
+`morphology_ru_v1.json` (`41 382` словоформы, `7 443` леммы, `51 352` морфологических разбора;
+SHA-256 `eccb2d762581406d7b6a146ee676fb47747076326d5386647511b7a7e715d46c`) — компактный
+локальный индекс грамматических признаков русского языка (часть речи, падеж, число, род, лицо и время)
+для проверки согласования словоформ без Python в рантайме. Генерируется скриптом
+`tools/build-morphology-index.py` из той же закреплённой ревизии OpenCorpora `417150`
+([CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/)) по словарю дописывания Keyboop.
+Производный файл распространяется под [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 
 - [OpenCorpora, морфологический словарь русского языка](https://opencorpora.org/?page=downloads)
   и проект АОТ. Используется ревизия 417150 из
