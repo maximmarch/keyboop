@@ -440,6 +440,136 @@ func testStratificationAndCandidateAvailability() {
     check(all.forbidModelQueries == 0, "expected 0 forbid model queries, got \(all.forbidModelQueries)")
 }
 
+// MARK: - 10. Stage 2 Policies, Weighted Dictionary, Mock Model & Rollback Tests
+
+func testStage2PoliciesAndRollback() throws {
+    let resources = URL(fileURLWithPath: "Sources/Keyboop/Resources")
+    let data = LayoutData.shared
+    check(data.isLoaded, "LayoutData must load")
+    let index = try CompletionVocabulary.index(words: data.wordsRu.union(data.wordsEn), resources: resources)
+    let legacyNext = try JSONDecoder().decode(
+        NextWordIndex.self,
+        from: Data(contentsOf: resources.appendingPathComponent("next_words.json"))
+    )
+    let weightedNext = try NextWordIndex.load(in: resources)
+    check(legacyNext.loadSource == .legacyFallback, "legacy next_words.json must decode as legacyFallback")
+    check(weightedNext.loadSource == .weighted, "bundled next_words_weighted.json must load as weighted")
+
+    func makePos(id: String, lang: String = "ru", task: V2Task, abstainKind: V2AbstainKind? = nil,
+                 left: String, prefix: String = "", expected: String? = nil,
+                 rightText: String? = nil, field: V2FieldContext? = nil) -> V2Position {
+        V2Position(
+            id: id, familyID: "fam-\(id)", docID: "doc-\(id)", split: "dev",
+            language: lang, domain: "work", task: task, abstainKind: abstainKind,
+            leftContext: left, prefix: prefix, expected: expected,
+            acceptableAlternatives: [], phenomena: [], sequenceID: nil, stepIndex: nil,
+            caretOffset: nil, targetSpan: nil, rightText: rightText, fieldContext: field
+        )
+    }
+
+    let weakOneWord = makePos(id: "s2-weak1", task: .abstain, abstainKind: .lowUtility, left: "Хочу более качественные ")
+    let weakTwoWordSingleObs = makePos(id: "s2-weak2", task: .abstain, abstainKind: .lowUtility, left: "Мне нужны новые ")
+    let strongManual = makePos(id: "s2-manual", task: .nextWord, left: "Спасибо за обратную ", expected: "связь")
+    let forbidURL = makePos(id: "s2-url", task: .abstain, abstainKind: .forbid, left: "https://example.org/docs", prefix: "https://example.org/docs")
+    let forbidRight = makePos(id: "s2-right", task: .abstain, abstainKind: .forbid, left: "Спасибо за обратную ", rightText: "уже")
+    let forbidCompleted = makePos(id: "s2-done", task: .abstain, abstainKind: .forbid, left: "Нужен проект", prefix: "проект")
+    let forbidSecure = makePos(id: "s2-sec", task: .abstain, abstainKind: .forbid, left: "Спасибо за обратную ",
+                               field: V2FieldContext(secureField: true, windowSwitched: nil))
+
+    // 1. Baseline (legacy rollback): shows 'дороги', 'ботинки', and 'связь'
+    let baseWeak1 = PredictionV2Harness.evaluatePosition(weakOneWord, index: index, next: legacyNext, policy: .baseline)
+    let baseWeak2 = PredictionV2Harness.evaluatePosition(weakTwoWordSingleObs, index: index, next: legacyNext, policy: .baseline)
+    let baseManual = PredictionV2Harness.evaluatePosition(strongManual, index: index, next: legacyNext, policy: .baseline)
+    check(baseWeak1.autoShown == "дороги", "baseline rollback must preserve legacy 'дороги', got \(String(describing: baseWeak1.autoShown))")
+    check(baseWeak2.autoShown == "ботинки", "baseline rollback must preserve legacy 'ботинки', got \(String(describing: baseWeak2.autoShown))")
+    check(baseManual.autoShown == "связь", "baseline must show 'связь'")
+
+    // 2. suppress-weak (legacy dict + suppress uncorroborated 1-word only): hides 'дороги', keeps legacy 2-word 'ботинки' and 'связь'
+    let swWeak1 = PredictionV2Harness.evaluatePosition(weakOneWord, index: index, next: legacyNext, policy: .suppressWeak)
+    let swWeak2 = PredictionV2Harness.evaluatePosition(weakTwoWordSingleObs, index: index, next: legacyNext, policy: .suppressWeak)
+    let swManual = PredictionV2Harness.evaluatePosition(strongManual, index: index, next: legacyNext, policy: .suppressWeak)
+    check(swWeak1.autoShown == nil && !swWeak1.wouldQueryModel, "suppress-weak must hide uncorroborated 1-word 'дороги'")
+    check(swWeak2.autoShown == "ботинки", "suppress-weak on legacy dict keeps legacy 2-word 'ботинки' (isolates dict factor)")
+    check(swManual.autoShown == "связь", "suppress-weak must keep 'связь'")
+
+    // 3. weighted-silent (real weighted dict + weighted confidence policy, no model): hides BOTH 'дороги' AND single-obs 'ботинки', keeps 'связь'
+    let wsWeak1 = PredictionV2Harness.evaluatePosition(weakOneWord, index: index, next: weightedNext, policy: .weightedSilent)
+    let wsWeak2 = PredictionV2Harness.evaluatePosition(weakTwoWordSingleObs, index: index, next: weightedNext, policy: .weightedSilent)
+    let wsManual = PredictionV2Harness.evaluatePosition(strongManual, index: index, next: weightedNext, policy: .weightedSilent)
+    check(wsWeak1.autoShown == nil && !wsWeak1.wouldQueryModel, "weighted-silent must hide 'дороги'")
+    check(wsWeak2.autoShown == nil && !wsWeak2.wouldQueryModel, "weighted-silent must hide single-observation 2-word 'ботинки'")
+    check(!wsWeak2.top3Candidates.isEmpty, "weighted-silent uncertain position still surfaces manual alternatives")
+    check(wsManual.autoShown == "связь" && !wsManual.wouldQueryModel, "weighted-silent must preserve 'связь'")
+
+    // 4. weighted-wait (waitForLetters uncertainty mode, no model): hides weak next-words, 0 model queries, tags waitForLetters
+    let wwWeak1 = PredictionV2Harness.evaluatePosition(weakOneWord, index: index, next: weightedNext, policy: .weightedWait)
+    let wwManual = PredictionV2Harness.evaluatePosition(strongManual, index: index, next: weightedNext, policy: .weightedWait)
+    check(wwWeak1.autoShown == nil && !wwWeak1.wouldQueryModel && wwWeak1.source.contains("waitForLetters"),
+          "weighted-wait must stay silent with waitForLetters action, got source=\(wwWeak1.source)")
+    check(wwManual.autoShown == "связь", "weighted-wait must preserve 'связь'")
+
+    // 5. weighted-model with mock querier: queries ONLY uncertain non-forbidden positions, 0 forbid queries, never falls back to rejected weak candidate
+    var queriedPrompts: [String] = []
+    let mockSuccess: V2ModelQuerier = { query, _, _ in
+        queriedPrompts.append(query.before)
+        return ("решения", 12.0)
+    }
+    let wmWeak1 = PredictionV2Harness.evaluatePosition(weakOneWord, index: index, next: weightedNext,
+                                                       config: V2PolicyConfig(mode: .weightedModel),
+                                                       speed: .ideal, modelQuerier: mockSuccess)
+    let wmManual = PredictionV2Harness.evaluatePosition(strongManual, index: index, next: weightedNext,
+                                                        config: V2PolicyConfig(mode: .weightedModel),
+                                                        speed: .ideal, modelQuerier: mockSuccess)
+    check(wmWeak1.autoShown == "решения" && wmWeak1.source == "model" && wmWeak1.wouldQueryModel,
+          "weighted-model must query mock model on uncertain position and surface model answer")
+    check(wmManual.autoShown == "связь" && !wmManual.wouldQueryModel,
+          "weighted-model must NOT query model when confident dictionary answer exists")
+    check(queriedPrompts == ["Хочу более качественные "], "mock model should only be called once, got \(queriedPrompts)")
+
+    // Mock timeout/nil must NEVER fall back to rejected weak candidate 'дороги'
+    let mockTimeout: V2ModelQuerier = { _, _, _ in (nil, 650.0) }
+    let wmTimeout = PredictionV2Harness.evaluatePosition(weakOneWord, index: index, next: weightedNext,
+                                                         config: V2PolicyConfig(mode: .weightedModel),
+                                                         speed: .ideal, modelQuerier: mockTimeout)
+    check(wmTimeout.autoShown == nil && wmTimeout.wouldQueryModel,
+          "weighted-model timeout must stay silent and NEVER fall back to rejected 'дороги'")
+
+    // 6. Zero negative-show / zero forbid-model-query regression across ALL Stage 2 policies
+    let forbidPositions = [forbidURL, forbidRight, forbidCompleted, forbidSecure]
+    let forbidDataset = V2Dataset(schemaVersion: "2.0", datasetVersion: "2.0.0", split: "dev", sealed: false,
+                                  passages: [], positions: forbidPositions)
+    for mode in [V2Policy.suppressWeak, .weightedSilent, .weightedWait, .weightedModel] {
+        var forbidCalls = 0
+        let guardQuerier: V2ModelQuerier = { _, _, _ in forbidCalls += 1; return ("bad", 5.0) }
+        let rep = PredictionV2Harness.evaluateDataset(
+            forbidDataset, index: index, next: mode.usesWeightedResource ? weightedNext : legacyNext,
+            speed: .ideal, config: V2PolicyConfig(mode: mode), readyTimeMS: 1.0,
+            modelQuerier: mode == .weightedModel ? guardQuerier : nil
+        )
+        let all = rep.stratified.first(where: { $0.group == "all" })!
+        check(all.extraShowsForbid == 0, "\(mode.rawValue): expected 0 forbid shows, got \(all.extraShowsForbid)")
+        check(all.forbidModelQueries == 0, "\(mode.rawValue): expected 0 forbid model queries, got \(all.forbidModelQueries)")
+        check(forbidCalls == 0, "\(mode.rawValue): mock model must receive 0 calls on forbid positions")
+        check(rep.positions.allSatisfy { $0.top3Candidates.isEmpty }, "\(mode.rawValue): forbid positions must return empty top3")
+    }
+
+    // 7. Threshold overrides & per-language RU/EN overrides without affecting baseline rollback
+    var customCfg = V2PolicyConfig(mode: .weightedSilent)
+    customCfg.ru.minCompletionSuffixLength = 6
+    customCfg.en.minCompletionSuffixLength = 2
+    let ruShortComp = makePos(id: "s2-ru-short", lang: "ru", task: .completion, left: "Нужно предлож", prefix: "предлож", expected: "ение")
+    let enShortComp = makePos(id: "s2-en-short", lang: "en", task: .completion, left: "Please confirm sched", prefix: "sched", expected: "ule")
+    let ruEval = PredictionV2Harness.evaluatePosition(ruShortComp, index: index, next: weightedNext, config: customCfg, speed: .ideal)
+    let enEval = PredictionV2Harness.evaluatePosition(enShortComp, index: index, next: weightedNext, config: customCfg, speed: .ideal)
+    check(ruEval.autoShown == nil, "RU override minCompletionSuffixLength=6 should suppress 4-char 'ение'")
+    check(enEval.autoShown == "ule", "EN override minCompletionSuffixLength=2 should allow 3-char 'ule', got \(String(describing: enEval.autoShown))")
+
+    // Baseline ignores overrides (exact rollback)
+    var baseWithOverrides = V2PolicyConfig(mode: .baseline)
+    baseWithOverrides.global.minCompletionSuffixLength = 99
+    check(baseWithOverrides.decisionPolicy(for: "Нужно предлож") == .legacy, "baseline config must always resolve to .legacy")
+}
+
 @main
 enum HarnessTestsRunner {
     static func main() {
@@ -453,7 +583,8 @@ enum HarnessTestsRunner {
             try testAppParityOnSyntheticSequences()
             try testSealedHoldoutGuard()
             testStratificationAndCandidateAvailability()
-            print("Task 1.4 harness TDD tests: all 9 suites passed")
+            try testStage2PoliciesAndRollback()
+            print("Task 1.4 + Stage 2 harness TDD tests: all 10 suites passed")
         } catch {
             fputs("FAIL: \(error)\n", stderr)
             exit(1)

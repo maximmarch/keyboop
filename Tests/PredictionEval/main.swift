@@ -14,17 +14,62 @@ do {
     let resources = URL(fileURLWithPath: "Sources/Keyboop/Resources")
     if args.first == "--v2-eval" {
         var remaining = Array(args.dropFirst())
+        let v2Usage = "Expected --v2-eval <dataset.json> [--speed 60|120|200|400|ideal] "
+            + "[--policy baseline|suppress-weak|weighted-silent|weighted-wait|weighted-model] "
+            + "[--port <number>] [--confidence qwen3|baseline] "
+            + "[--[ru-|en-]min-share <Double>] [--[ru-|en-]min-margin <Double>] [--[ru-|en-]min-total <Int>] "
+            + "[--[ru-|en-]min-next-len <Int>] [--[ru-|en-]min-comp-suffix <Int>] [--[ru-|en-]min-comp-lead <Double>] "
+            + "[--[ru-|en-][no-]allow-one-word] [--[ru-|en-][no-]allow-legacy-two-word] [--[ru-|en-][no-]trust-manual] "
+            + "[--json-out <path>] [--positions-out <path>] [--allow-sealed-holdout]"
         guard let datasetPath = remaining.first, !datasetPath.hasPrefix("--") else {
             throw NSError(domain: "KeyboopEvaluation", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "Expected --v2-eval <dataset.json> [--speed 60|120|200|400|ideal] [--policy baseline] [--json-out <path>] [--positions-out <path>] [--allow-sealed-holdout]"])
+                          userInfo: [NSLocalizedDescriptionKey: v2Usage])
         }
         remaining.removeFirst()
         var speed: V2Speed = .ideal
-        var policy: V2Policy = .baseline
+        var policyConfig = V2PolicyConfig(mode: .baseline)
+        var v2BaseURL: URL?
+        var v2Confidence: PredictiveLocalModel.Confidence = .qwen3
         var jsonOut: URL?
         var positionsOut: URL?
         var allowSealedHoldout = false
         var idx = 0
+
+        func nextDouble(_ opt: String) throws -> Double {
+            guard idx < remaining.count, let v = Double(remaining[idx]), v.isFinite else {
+                throw NSError(domain: "KeyboopEvaluation", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "Expected numeric Double after \(opt)"])
+            }
+            idx += 1
+            return v
+        }
+        func nextInt(_ opt: String) throws -> Int {
+            guard idx < remaining.count, let v = Int(remaining[idx]) else {
+                throw NSError(domain: "KeyboopEvaluation", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "Expected integer after \(opt)"])
+            }
+            idx += 1
+            return v
+        }
+        func parseOverride(_ opt: String, _ target: inout V2PolicyOverrides) throws -> Bool {
+            switch opt {
+            case "min-share": target.minNextWordPublishedShare = try nextDouble("--" + opt)
+            case "min-margin": target.minNextWordRelativeMargin = try nextDouble("--" + opt)
+            case "min-total": target.minNextWordTotalFrequency = try nextInt("--" + opt)
+            case "min-next-len": target.minNextWordLength = try nextInt("--" + opt)
+            case "min-comp-suffix": target.minCompletionSuffixLength = try nextInt("--" + opt)
+            case "min-comp-lead": target.minCompletionLeadRatio = try nextDouble("--" + opt)
+            case "allow-one-word": target.allowUncorroboratedOneWordNextWord = true
+            case "no-allow-one-word": target.allowUncorroboratedOneWordNextWord = false
+            case "allow-legacy-two-word": target.allowLegacyTwoWordNextWord = true
+            case "no-allow-legacy-two-word": target.allowLegacyTwoWordNextWord = false
+            case "trust-manual": target.trustManualPhrases = true
+            case "no-trust-manual": target.trustManualPhrases = false
+            default: return false
+            }
+            return true
+        }
+
         while idx < remaining.count {
             let opt = remaining[idx]
             idx += 1
@@ -40,10 +85,25 @@ do {
                 idx += 1
             case "--policy":
                 guard idx < remaining.count, let parsed = V2Policy(rawValue: remaining[idx]) else {
+                    let allowed = V2Policy.allCases.map(\.rawValue).joined(separator: "|")
                     throw NSError(domain: "KeyboopEvaluation", code: 1,
-                                  userInfo: [NSLocalizedDescriptionKey: "Invalid --policy value; expected baseline"])
+                                  userInfo: [NSLocalizedDescriptionKey: "Invalid --policy value; expected \(allowed)"])
                 }
-                policy = parsed
+                policyConfig.mode = parsed
+                idx += 1
+            case "--port":
+                let port = try nextInt(opt)
+                guard (1...65535).contains(port) else {
+                    throw NSError(domain: "KeyboopEvaluation", code: 1,
+                                  userInfo: [NSLocalizedDescriptionKey: "Invalid --port value: \(port)"])
+                }
+                v2BaseURL = URL(string: "http://127.0.0.1:\(port)")
+            case "--confidence":
+                guard idx < remaining.count, (remaining[idx] == "qwen3" || remaining[idx] == "baseline") else {
+                    throw NSError(domain: "KeyboopEvaluation", code: 1,
+                                  userInfo: [NSLocalizedDescriptionKey: "Invalid --confidence value; expected qwen3|baseline"])
+                }
+                v2Confidence = remaining[idx] == "qwen3" ? .qwen3 : .baseline
                 idx += 1
             case "--json-out":
                 guard idx < remaining.count, !remaining[idx].hasPrefix("--") else {
@@ -60,15 +120,29 @@ do {
                 positionsOut = URL(fileURLWithPath: remaining[idx])
                 idx += 1
             default:
-                throw NSError(domain: "KeyboopEvaluation", code: 1,
-                              userInfo: [NSLocalizedDescriptionKey: "Unknown --v2-eval option: \(opt)"])
+                var handled = false
+                if opt.hasPrefix("--ru-") {
+                    handled = try parseOverride(String(opt.dropFirst(5)), &policyConfig.ru)
+                } else if opt.hasPrefix("--en-") {
+                    handled = try parseOverride(String(opt.dropFirst(5)), &policyConfig.en)
+                } else if opt.hasPrefix("--") {
+                    handled = try parseOverride(String(opt.dropFirst(2)), &policyConfig.global)
+                }
+                if !handled {
+                    throw NSError(domain: "KeyboopEvaluation", code: 1,
+                                  userInfo: [NSLocalizedDescriptionKey: "Unknown --v2-eval option: \(opt)"])
+                }
             }
         }
+        let v2ApiKey = ProcessInfo.processInfo.environment["KEYBOOP_EVAL_API_KEY"]
         let report = try PredictionV2Harness.run(
             datasetURL: URL(fileURLWithPath: datasetPath),
             resources: resources,
             speed: speed,
-            policy: policy,
+            config: policyConfig,
+            baseURL: v2BaseURL,
+            apiKey: v2ApiKey,
+            confidence: v2Confidence,
             allowSealedHoldout: allowSealedHoldout
         )
         print("section\tgroup\tspeed\tpolicy\ttotal\tpositives\tcand_avail_%\ttop1_%\thit3_%\ttop1_acc_%\thit3_acc_%\tcoverage_%\tprec_shown_%\textra_pos_mismatch\textra_forbid\textra_low_utility\tforbid_model_queries\tpot_saved_per_pos\tstandalone_pot_saved_per_pos\tsim_cli_p50_ms\tsim_cli_p95_ms\tsim_cli_p99_ms\tlate_%")
