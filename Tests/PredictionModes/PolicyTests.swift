@@ -509,4 +509,132 @@ func runPolicyTests(check: (Bool, String) -> Void) {
     )
     check(envWeighted.mode == .weightedConfidence && envWeighted.uncertaintyAction == .waitForLetters,
           "local-only policy switches cleanly via environment/defaults")
+
+    // --- Test 10: Stage 4 Unified Ranker Integration & Rollback Switches ---
+    let envUnified = PredictionDecision.Policy.localCurrent(
+        defaults: testSuite,
+        environment: [
+            "KEYBOOP_PREDICTION_POLICY_MODE": "unifiedRanker",
+            "KEYBOOP_PREDICTION_UNCERTAINTY_ACTION": "silent",
+            "KEYBOOP_PREDICTION_ENABLE_MORPHOLOGY": "0",
+            "KEYBOOP_PREDICTION_ENABLE_UTILITY": "false",
+            "KEYBOOP_PREDICTION_POOL_LIMIT": "5"
+        ]
+    )
+    check(envUnified.mode == .unifiedRanker && envUnified.uncertaintyAction == .silent
+          && !envUnified.rankerScoringConfig.enableMorphology
+          && !envUnified.rankerUtilityPolicy.enableUtilityGating
+          && envUnified.rankerPoolConfig.maxCandidates == 5,
+          "local-only unifiedRanker switches morphology, utility, and pool limit independently")
+
+    let morphURL = URL(fileURLWithPath: "Sources/Keyboop/Resources/morphology_ru_v1.json")
+    let morphology = RussianMorphology.load(from: morphURL)
+    check(morphology.isAvailable, "bundled morphology_ru_v1.json loads cleanly for Stage 4 integration")
+
+    let unifiedPolicy = PredictionDecision.Policy.unified(uncertainty: .silent)
+
+    // Russian morphological agreement disambiguates identical prefix 'предлож' by left context!
+    let pluralEval = PredictionDecision.evaluateUnified(
+        before: "Нужны качественные предлож", after: "", startsAtFieldStart: true,
+        trigger: .completion(useContext: true), index: completionIndex, next: weightedNext,
+        morphology: morphology, policy: unifiedPolicy, guards: .automatic
+    )
+    let neutSingEval = PredictionDecision.evaluateUnified(
+        before: "Рассмотрим ваше предлож", after: "", startsAtFieldStart: true,
+        trigger: .completion(useContext: true), index: completionIndex, next: weightedNext,
+        morphology: morphology, policy: unifiedPolicy, guards: .automatic
+    )
+    let genPlurEval = PredictionDecision.evaluateUnified(
+        before: "Нет новых предлож", after: "", startsAtFieldStart: true,
+        trigger: .completion(useContext: true), index: completionIndex, next: weightedNext,
+        morphology: morphology, policy: unifiedPolicy, guards: .automatic
+    )
+    check(pluralEval.rankResult?.ranked.first?.candidate.insertionSuffix == "ения"
+          && neutSingEval.rankResult?.ranked.first?.candidate.insertionSuffix == "ение"
+          && genPlurEval.rankResult?.ranked.first?.candidate.insertionSuffix == "ений",
+          "unified ranker + RussianMorphology disambiguates 'качественные/ваше/нет новых предлож'")
+
+    // Graceful degradation when morphology is .unavailable (zero crash, only morphology disables).
+    let unavailEval = PredictionDecision.evaluateUnified(
+        before: "Нет новых предлож", after: "", startsAtFieldStart: true,
+        trigger: .completion(useContext: true), index: completionIndex, next: weightedNext,
+        morphology: .unavailable, policy: unifiedPolicy, guards: .automatic
+    )
+    check(unavailEval.rankResult?.ranked.first?.candidate.insertionSuffix != "ений"
+          && unavailEval.rankResult?.ranked.first?.scoreBreakdown.morphology == 0.0,
+          "unavailable morphology degrades gracefully without crash and falls back to frequency order")
+
+    // Exact-word >4x dominance rule preserved in unifiedRanker:
+    // 'образ' (weight 40) vs 'образование' (weight 1000 -> 25x > 4x) is allowed;
+    // 'макет' (weight 300) vs 'макетирование' (weight 10 -> not >4x) is Hard Forbid!
+    let dominantExact = PredictionDecision.evaluateUnified(
+        before: "Получил образ", after: "", startsAtFieldStart: true,
+        trigger: .completion(useContext: true), index: completionIndex, next: weightedNext,
+        morphology: morphology, policy: unifiedPolicy, guards: .automatic
+    )
+    let completedExact = PredictionDecision.evaluateUnified(
+        before: "Собрал макет", after: "", startsAtFieldStart: true,
+        trigger: .completion(useContext: true), index: completionIndex, next: weightedNext,
+        morphology: morphology, policy: unifiedPolicy, guards: .automatic
+    )
+    check(!dominantExact.decision.isForbidden && dominantExact.rankResult?.ranked.first?.candidate.insertionSuffix == "ование"
+          && completedExact.decision.isForbidden,
+          "unified ranker preserves 0.6.2 >4x exact-word dominance while hard-forbidding completed words")
+
+    // Next-word weak single-observation ('более качественные ') stays suppressed even with morphology ON;
+    // strong manual phrase ('Спасибо за обратную ') stays fast and strong!
+    let unifiedWeakNW = PredictionDecision.evaluateUnified(
+        before: "Хочу более качественные ", after: "", startsAtFieldStart: true,
+        trigger: .nextWord, index: completionIndex, next: weightedNext,
+        morphology: morphology, policy: unifiedPolicy, guards: .automatic
+    )
+    let unifiedStrongNW = PredictionDecision.evaluateUnified(
+        before: "Спасибо за обратную ", after: "", startsAtFieldStart: true,
+        trigger: .nextWord, index: completionIndex, next: weightedNext,
+        morphology: morphology, policy: unifiedPolicy, guards: .automatic
+    )
+    check(unifiedWeakNW.decision.choice == .skip(.noMatch)
+          && unifiedStrongNW.decision.choice == .dictionary(prefix: "", suffix: "связь"),
+          "unified ranker suppresses 'более качественные дороги' while keeping fast 'Спасибо за обратную связь'")
+
+    // Protected personal term retains priority and is never overturned by morphology.
+    let unifiedProtected = PredictionDecision.evaluateUnified(
+        before: "Проверь сборку в Xco", after: "", startsAtFieldStart: true,
+        trigger: .completion(useContext: true), index: completionIndex, next: weightedNext,
+        dictionaryCompletion: { $0 == "Xco" ? "Xcode" : nil },
+        morphology: morphology, policy: unifiedPolicy, guards: .automatic
+    )
+    check(unifiedProtected.decision.choice == .reference(prefix: "Xco", suffix: "de", source: .personalDictionary)
+          && unifiedProtected.isStrongImmediateAnswer,
+          "unified ranker keeps explicit personal term on protected fast path")
+
+    // Auto #1 == manual[0] invariant in unified ranker.
+    if case let .confident(shown) = pluralEval.decision {
+        let manual = PredictionDecision.applyManualTrigger(
+            to: pluralEval.decision, before: "Нужны качественные предлож", startsAtFieldStart: true,
+            index: completionIndex, next: weightedNext
+        )
+        check(manual.alternatives.first == shown.suffix && pluralEval.manualAlternatives.first == shown.suffix,
+              "unified ranker enforces #1 auto == manual[0]")
+    }
+
+    // Disabled nextWord (useContext: false) never secretly pulls next-word context support.
+    let ctxWordIndex = WordCompletionIndex(
+        words: ["согласование", "согласовать"],
+        frequencies: ["согласование": 500, "согласовать": 500]
+    )
+    let noCtxEval = PredictionDecision.evaluateUnified(
+        before: "Сегодня отправлю на согласо", after: "", startsAtFieldStart: true,
+        trigger: .completion(useContext: false), index: ctxWordIndex, next: weightedNext,
+        morphology: .unavailable, policy: unifiedPolicy, guards: .automatic
+    )
+    let withCtxEval = PredictionDecision.evaluateUnified(
+        before: "Сегодня отправлю на согласо", after: "", startsAtFieldStart: true,
+        trigger: .completion(useContext: true), index: ctxWordIndex, next: weightedNext,
+        morphology: .unavailable, policy: unifiedPolicy, guards: .automatic
+    )
+    let noCtxHasNW = noCtxEval.rankResult?.ranked.contains(where: { $0.candidate.sources.contains(.nextWordPhrases) }) ?? false
+    let withCtxHasNW = withCtxEval.rankResult?.ranked.contains(where: { $0.candidate.sources.contains(.nextWordPhrases) }) ?? false
+    check(!noCtxHasNW && withCtxHasNW,
+          "completion(useContext: false) respects disabled next-word toggle while useContext: true corroborates")
 }

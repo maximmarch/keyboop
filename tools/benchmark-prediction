@@ -9,7 +9,7 @@ fi
 
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/keyboop-prediction-eval.XXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
-sources=(Sources/Keyboop/{WordCompletionIndex,NextWordIndex,LayoutData,ExtraWords,PredictionPhrase,PredictiveLocalModel,WordCompletionRequest,PredictionReferenceIndex,PersonalPredictionStore,PredictionDecision,PredictionAlternatives,PredictionComparison,PredictionUsage}.swift)
+sources=(Sources/Keyboop/{WordCompletionIndex,NextWordIndex,LayoutData,ExtraWords,PredictionPhrase,PredictionStyle,PredictiveLocalModel,WordCompletionRequest,PredictionReferenceIndex,PersonalPredictionStore,RussianMorphology,PredictionRanker,PredictionDecision,PredictionAlternatives,PredictionComparison,PredictionUsage}.swift)
 swiftc -O -swift-version 5 -module-cache-path "$scratch/modules" \
   "${sources[@]}" Sources/Keyboop/GapPrediction.swift Tests/PredictionEval/{GapEvaluation,main}.swift -o "$scratch/bench"
 KEYBOOP_DATA_DIR="$PWD/Sources/Keyboop/Resources" "$scratch/bench" "$@"

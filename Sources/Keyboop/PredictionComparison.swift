@@ -871,14 +871,19 @@ enum V2Policy: String, CaseIterable, Codable {
     case weightedSilent = "weighted-silent"
     case weightedWait = "weighted-wait"
     case weightedModel = "weighted-model"
+    case unified = "unified"
 
     var usesWeightedResource: Bool {
         switch self {
         case .baseline, .suppressWeak:
             return false
-        case .weightedSilent, .weightedWait, .weightedModel:
+        case .weightedSilent, .weightedWait, .weightedModel, .unified:
             return true
         }
+    }
+
+    var usesUnifiedRanker: Bool {
+        self == .unified
     }
 
     var defaultDecisionPolicy: PredictionDecision.Policy {
@@ -891,6 +896,8 @@ enum V2Policy: String, CaseIterable, Codable {
             return .weighted(uncertainty: .waitForLetters)
         case .weightedModel:
             return .weighted(uncertainty: .queryLocalModel)
+        case .unified:
+            return .unified(uncertainty: .silent)
         }
     }
 
@@ -898,7 +905,7 @@ enum V2Policy: String, CaseIterable, Codable {
         switch self {
         case .baseline, .weightedModel:
             return true
-        case .suppressWeak, .weightedSilent, .weightedWait:
+        case .suppressWeak, .weightedSilent, .weightedWait, .unified:
             return false
         }
     }
@@ -915,18 +922,60 @@ struct V2PolicyOverrides: Equatable, Hashable, Codable {
     var trustManualPhrases: Bool?
     var minCompletionLeadRatio: Double?
 
+    // Stage 4 unified ranker overrides & ablation switches.
+    var poolLimit: Int?
+    var enableMorphology: Bool?
+    var enableMultiSourceCorroboration: Bool?
+    var enableContextSupport: Bool?
+    var enableFrequency: Bool?
+    var enableHistory: Bool?
+    var enableCalibratedModel: Bool?
+    var enableUtilityGating: Bool?
+    var preserveExactWordDominanceRule: Bool?
+    var wContextSupport: Double?
+    var wFrequency: Double?
+    var wMorphology: Double?
+    var wMultiSourceCorroboration: Double?
+    var wHistory: Double?
+    var wCalibratedModel: Double?
+    var minLeaderQualityScore: Double?
+    var minNextWordPredictiveEvidence: Double?
+    var minLeaderMargin: Double?
+    var minCompletionLeaderMargin: Double?
+    var wrongShowPenalty: Double?
+    var includeTrailingSpaceInSavings: Bool?
+    var qualityNormalization: Double?
+    var marginNormalization: Double?
+
     var isEmpty: Bool {
         minNextWordLength == nil && minCompletionSuffixLength == nil &&
         minNextWordPublishedShare == nil && minNextWordRelativeMargin == nil &&
         minNextWordTotalFrequency == nil && allowUncorroboratedOneWordNextWord == nil &&
         allowLegacyTwoWordNextWord == nil && trustManualPhrases == nil &&
-        minCompletionLeadRatio == nil
+        minCompletionLeadRatio == nil &&
+        poolLimit == nil && enableMorphology == nil &&
+        enableMultiSourceCorroboration == nil && enableContextSupport == nil &&
+        enableFrequency == nil && enableHistory == nil &&
+        enableCalibratedModel == nil && enableUtilityGating == nil &&
+        preserveExactWordDominanceRule == nil &&
+        wContextSupport == nil && wFrequency == nil && wMorphology == nil &&
+        wMultiSourceCorroboration == nil && wHistory == nil && wCalibratedModel == nil &&
+        minLeaderQualityScore == nil && minNextWordPredictiveEvidence == nil &&
+        minLeaderMargin == nil && minCompletionLeaderMargin == nil &&
+        wrongShowPenalty == nil && includeTrailingSpaceInSavings == nil &&
+        qualityNormalization == nil && marginNormalization == nil
     }
 
     func apply(to base: PredictionDecision.Policy) -> PredictionDecision.Policy {
         var policy = base
-        if let v = minNextWordLength { policy.minNextWordLength = v }
-        if let v = minCompletionSuffixLength { policy.minCompletionSuffixLength = v }
+        if let v = minNextWordLength {
+            policy.minNextWordLength = v
+            policy.rankerPoolConfig.minNextWordLength = v
+        }
+        if let v = minCompletionSuffixLength {
+            policy.minCompletionSuffixLength = v
+            policy.rankerPoolConfig.minCompletionSuffixLength = v
+        }
         if let v = minNextWordPublishedShare { policy.minNextWordPublishedShare = v }
         if let v = minNextWordRelativeMargin { policy.minNextWordRelativeMargin = v }
         if let v = minNextWordTotalFrequency { policy.minNextWordTotalFrequency = v }
@@ -934,6 +983,29 @@ struct V2PolicyOverrides: Equatable, Hashable, Codable {
         if let v = allowLegacyTwoWordNextWord { policy.allowLegacyTwoWordNextWord = v }
         if let v = trustManualPhrases { policy.trustManualPhrases = v }
         if let v = minCompletionLeadRatio { policy.minCompletionLeadRatio = v }
+        if let v = poolLimit { policy.rankerPoolConfig.maxCandidates = v }
+        if let v = enableMorphology { policy.rankerScoringConfig.enableMorphology = v }
+        if let v = enableMultiSourceCorroboration { policy.rankerScoringConfig.enableMultiSourceCorroboration = v }
+        if let v = enableContextSupport { policy.rankerScoringConfig.enableContextSupport = v }
+        if let v = enableFrequency { policy.rankerScoringConfig.enableFrequency = v }
+        if let v = enableHistory { policy.rankerScoringConfig.enableHistory = v }
+        if let v = enableCalibratedModel { policy.rankerScoringConfig.enableCalibratedModel = v }
+        if let v = enableUtilityGating { policy.rankerUtilityPolicy.enableUtilityGating = v }
+        if let v = preserveExactWordDominanceRule { policy.preserveExactWordDominanceRule = v }
+        if let v = wContextSupport { policy.rankerScoringConfig.wContextSupport = v }
+        if let v = wFrequency { policy.rankerScoringConfig.wFrequency = v }
+        if let v = wMorphology { policy.rankerScoringConfig.wMorphology = v }
+        if let v = wMultiSourceCorroboration { policy.rankerScoringConfig.wMultiSourceCorroboration = v }
+        if let v = wHistory { policy.rankerScoringConfig.wHistory = v }
+        if let v = wCalibratedModel { policy.rankerScoringConfig.wCalibratedModel = v }
+        if let v = minLeaderQualityScore { policy.rankerUtilityPolicy.minLeaderQualityScore = v }
+        if let v = minNextWordPredictiveEvidence { policy.rankerUtilityPolicy.minNextWordPredictiveEvidence = v }
+        if let v = minLeaderMargin { policy.rankerUtilityPolicy.minLeaderMargin = v }
+        if let v = minCompletionLeaderMargin { policy.rankerUtilityPolicy.minCompletionLeaderMargin = v }
+        if let v = wrongShowPenalty { policy.rankerUtilityPolicy.wrongShowPenalty = v }
+        if let v = includeTrailingSpaceInSavings { policy.rankerUtilityPolicy.includeTrailingSpaceInSavings = v }
+        if let v = qualityNormalization { policy.rankerUtilityPolicy.qualityNormalization = v }
+        if let v = marginNormalization { policy.rankerUtilityPolicy.marginNormalization = v }
         return policy
     }
 }
@@ -1125,6 +1197,7 @@ struct TypingSessionSimulator {
 
     let index: WordCompletionIndex
     let next: NextWordIndex
+    let morphology: RussianMorphology?
     let policy: V2Policy
     let config: V2PolicyConfig
     let fixedLookupMS: Double?
@@ -1147,13 +1220,14 @@ struct TypingSessionSimulator {
     private var lastAccepted: AcceptedRecord?
 
     init(index: WordCompletionIndex, next: NextWordIndex, policy: V2Policy = .baseline, fixedLookupMS: Double? = nil) {
-        self.init(index: index, next: next, config: V2PolicyConfig(mode: policy), fixedLookupMS: fixedLookupMS, modelQuerier: nil)
+        self.init(index: index, next: next, morphology: nil, config: V2PolicyConfig(mode: policy), fixedLookupMS: fixedLookupMS, modelQuerier: nil)
     }
 
-    init(index: WordCompletionIndex, next: NextWordIndex, config: V2PolicyConfig,
+    init(index: WordCompletionIndex, next: NextWordIndex, morphology: RussianMorphology? = nil, config: V2PolicyConfig,
          fixedLookupMS: Double? = nil, modelQuerier: V2ModelQuerier? = nil) {
         self.index = index
         self.next = next
+        self.morphology = morphology
         self.policy = config.mode
         self.config = config
         self.fixedLookupMS = fixedLookupMS
@@ -1368,7 +1442,8 @@ struct TypingSessionSimulator {
         }
         let start = DispatchTime.now().uptimeNanoseconds
         let decision = PredictionV2Harness.resolveDecision(before: buffer, after: rightText, trigger: trigger,
-                                                           index: index, next: next, config: config)
+                                                           index: index, next: next, morphology: morphology,
+                                                           hasModelQuerier: modelQuerier != nil, config: config)
         let measured = elapsedMS(start)
         var lookupMS = fixedLookupMS ?? measured
         switch decision {
@@ -1383,7 +1458,7 @@ struct TypingSessionSimulator {
             return (item.suffix, false, lookupMS)
         case let .uncertain(info):
             let shouldQuery = decision.shouldQueryModel
-            if config.mode == .weightedModel, shouldQuery, let query = info.modelQuery, let querier = modelQuerier {
+            if (config.mode == .weightedModel || config.mode == .unified), shouldQuery, let query = info.modelQuery, let querier = modelQuerier {
                 let completing: Bool
                 if case .completion = trigger { completing = true } else { completing = false }
                 let (modelSuffix, modelMS) = querier(query, completing, modelBudgetMS)
@@ -1416,12 +1491,13 @@ enum V2SequentialReplay {
     static func replayPassage(_ passage: V2Passage, positions: [V2Position],
                               index: WordCompletionIndex, next: NextWordIndex,
                               speed: V2Speed, policy: V2Policy = .baseline) -> V2PassageReplayResult {
-        replayPassage(passage, positions: positions, index: index, next: next,
+        replayPassage(passage, positions: positions, index: index, next: next, morphology: nil,
                       speed: speed, config: V2PolicyConfig(mode: policy), modelQuerier: nil)
     }
 
     static func replayPassage(_ passage: V2Passage, positions: [V2Position],
                               index: WordCompletionIndex, next: NextWordIndex,
+                              morphology: RussianMorphology? = nil,
                               speed: V2Speed, config: V2PolicyConfig,
                               modelQuerier: V2ModelQuerier? = nil) -> V2PassageReplayResult {
         let chars = Array(passage.fullTargetText)
@@ -1440,7 +1516,8 @@ enum V2SequentialReplay {
             func resolveVisible(before: String, trigger: PredictionDecision.Trigger) -> String? {
                 let start = DispatchTime.now().uptimeNanoseconds
                 let decision = PredictionV2Harness.resolveDecision(before: before, after: "", trigger: trigger,
-                                                                   index: index, next: next, config: config)
+                                                                   index: index, next: next, morphology: morphology,
+                                                                   hasModelQuerier: modelQuerier != nil, config: config)
                 var ms = elapsedMS(start)
                 switch decision {
                 case .forbid:
@@ -1453,7 +1530,7 @@ enum V2SequentialReplay {
                     latencies.append(ms)
                     return item.suffix.isEmpty ? nil : item.suffix
                 case let .uncertain(info):
-                    if config.mode == .weightedModel, decision.shouldQueryModel,
+                    if (config.mode == .weightedModel || config.mode == .unified), decision.shouldQueryModel,
                        let query = info.modelQuery, let querier = modelQuerier {
                         let completing: Bool
                         if case .completion = trigger { completing = true } else { completing = false }
@@ -1526,7 +1603,7 @@ enum V2SequentialReplay {
         }
 
         let stepMS = speed.intervalMS!
-        var sim = TypingSessionSimulator(index: index, next: next, config: config, modelQuerier: modelQuerier)
+        var sim = TypingSessionSimulator(index: index, next: next, morphology: morphology, config: config, modelQuerier: modelQuerier)
         var caret = 0
         var clockMS = 0.0
         while caret < chars.count {
@@ -1598,6 +1675,8 @@ struct V2PositionEvaluation: Codable {
     let potentialSavedKeys: Int
     let simLookupMS: Double
     let lateForSpeed: Bool
+    let poolRecallLost: Bool
+    let rightLemmaWrongEnding: Bool
     let phenomena: [String]
 }
 
@@ -1619,6 +1698,8 @@ struct V2StratifiedMetrics: Codable {
     var extraShowsForbid = 0
     var extraShowsLowUtility = 0
     var forbidModelQueries = 0
+    var poolRecallLostCount = 0
+    var rightLemmaWrongEndingCount = 0
     var potentialSavedKeys = 0
     var standalonePositives = 0
     var standalonePotentialSavedKeys = 0
@@ -1672,7 +1753,7 @@ struct V2StratifiedMetrics: Codable {
         case group, totalPositions, positives, negatives, negativesForbid, negativesLowUtility
         case candidateAvailable, top1Exact, hit3Exact, top1Acceptable, hit3Acceptable
         case shownTotal, shownPositive, extraShowsPositiveMismatch, extraShowsForbid, extraShowsLowUtility
-        case forbidModelQueries, potentialSavedKeys, standalonePositives, standalonePotentialSavedKeys
+        case forbidModelQueries, poolRecallLostCount, rightLemmaWrongEndingCount, potentialSavedKeys, standalonePositives, standalonePotentialSavedKeys
         case candidateAvailabilityPercent, top1Percent, hit3Percent, top1AcceptablePercent, hit3AcceptablePercent
         case coveragePercent, precisionAmongShownPercent, precisionPositiveShownPercent
         case potentialSavedPerPosition, standalonePotentialSavedPerPosition
@@ -1698,6 +1779,8 @@ struct V2StratifiedMetrics: Codable {
         try c.encode(extraShowsForbid, forKey: .extraShowsForbid)
         try c.encode(extraShowsLowUtility, forKey: .extraShowsLowUtility)
         try c.encode(forbidModelQueries, forKey: .forbidModelQueries)
+        try c.encode(poolRecallLostCount, forKey: .poolRecallLostCount)
+        try c.encode(rightLemmaWrongEndingCount, forKey: .rightLemmaWrongEndingCount)
         try c.encode(potentialSavedKeys, forKey: .potentialSavedKeys)
         try c.encode(standalonePositives, forKey: .standalonePositives)
         try c.encode(standalonePotentialSavedKeys, forKey: .standalonePotentialSavedKeys)
@@ -1741,6 +1824,8 @@ struct V2StratifiedMetrics: Codable {
         extraShowsForbid = try c.decode(Int.self, forKey: .extraShowsForbid)
         extraShowsLowUtility = try c.decode(Int.self, forKey: .extraShowsLowUtility)
         forbidModelQueries = try c.decode(Int.self, forKey: .forbidModelQueries)
+        poolRecallLostCount = try c.decodeIfPresent(Int.self, forKey: .poolRecallLostCount) ?? 0
+        rightLemmaWrongEndingCount = try c.decodeIfPresent(Int.self, forKey: .rightLemmaWrongEndingCount) ?? 0
         potentialSavedKeys = try c.decode(Int.self, forKey: .potentialSavedKeys)
         standalonePositives = try c.decode(Int.self, forKey: .standalonePositives)
         standalonePotentialSavedKeys = try c.decode(Int.self, forKey: .standalonePotentialSavedKeys)
@@ -1815,14 +1900,70 @@ enum PredictionV2Harness {
 
     static func resolveDecision(before: String, after: String, trigger: PredictionDecision.Trigger,
                                 index: WordCompletionIndex, next: NextWordIndex,
+                                morphology: RussianMorphology? = nil,
+                                personal: PersonalPredictionHistory? = nil,
+                                hasModelQuerier: Bool = false,
                                 config: V2PolicyConfig = V2PolicyConfig()) -> PredictionDecision.Decision {
-        let decisionPolicy = config.decisionPolicy(for: before)
-        let guards = PredictionDecision.GuardContext(allowLocalModel: config.mode.defaultAllowLocalModel)
+        var decisionPolicy = config.decisionPolicy(for: before)
+        let allowModel: Bool
+        if config.mode == .unified {
+            allowModel = hasModelQuerier && decisionPolicy.rankerScoringConfig.enableCalibratedModel
+            if allowModel { decisionPolicy.uncertaintyAction = .queryLocalModel }
+        } else {
+            allowModel = config.mode.defaultAllowLocalModel
+        }
+        let guards = PredictionDecision.GuardContext(allowLocalModel: allowModel)
+        let activePersonal = (config.mode == .unified && !decisionPolicy.rankerScoringConfig.enableHistory) ? nil : personal
         return PredictionDecision.evaluate(
             before: before, after: after, startsAtFieldStart: true,
             trigger: trigger, index: index, next: next,
+            personal: activePersonal,
+            morphology: config.mode == .unified ? morphology : nil,
             policy: decisionPolicy, guards: guards
         )
+    }
+
+    static func causalHistory(for position: V2Position) -> PersonalPredictionHistory? {
+        guard let priorTurns = position.priorTurns, !priorTurns.isEmpty else { return nil }
+        let currentTurn = position.turnIndex ?? Int.max
+        let eligible = priorTurns.filter { $0.turnIndex < currentTurn }.sorted { $0.turnIndex < $1.turnIndex }
+        guard !eligible.isEmpty else { return nil }
+        var history = PersonalPredictionHistory()
+        let baseDate = Date()
+        var step = 0
+        for turn in eligible {
+            let words = turn.text.split(whereSeparator: { !$0.isLetter }).map(String.init)
+            for idx in words.indices {
+                let word = words[idx]
+                guard word.count >= 2 else { continue }
+                let ctxStart = max(0, idx - 2)
+                let ctx = Array(words[ctxStart..<idx]).map(WordCompletionIndex.key)
+                if let obs = PersonalPredictionObservation(word: word, context: ctx,
+                                                           at: baseDate.addingTimeInterval(Double(step - 1000))) {
+                    history.record(obs)
+                    step += 1
+                }
+            }
+        }
+        return history
+    }
+
+    static func isRightLemmaWrongEnding(position: V2Position, completing: Bool,
+                                        autoShown: String?, top1Exact: Bool,
+                                        morphology: RussianMorphology?) -> Bool {
+        guard position.isPositive, !top1Exact,
+              let autoShown, !autoShown.isEmpty,
+              let expected = position.expected, !expected.isEmpty,
+              let morphology, morphology.isAvailable else { return false }
+        let shownTok = String(autoShown.prefix(while: \.isLetter))
+        let expTok = String(expected.prefix(while: \.isLetter))
+        guard !shownTok.isEmpty, !expTok.isEmpty else { return false }
+        let shownFull = (completing ? position.prefix : "") + shownTok
+        let expFull = (completing ? position.prefix : "") + expTok
+        guard shownFull.lowercased() != expFull.lowercased() else { return false }
+        let shownLemmas = Set(morphology.morphologicalAnalysis(for: shownFull).map(\.lemma))
+        let expLemmas = Set(morphology.morphologicalAnalysis(for: expFull).map(\.lemma))
+        return !shownLemmas.isEmpty && !expLemmas.isEmpty && !shownLemmas.isDisjoint(with: expLemmas)
     }
 
     static func resolveChoice(before: String, after: String, trigger: PredictionDecision.Trigger,
@@ -1869,11 +2010,12 @@ enum PredictionV2Harness {
 
     static func evaluatePosition(_ position: V2Position, index: WordCompletionIndex, next: NextWordIndex,
                                  policy: V2Policy = .baseline, speed: V2Speed = .ideal) -> V2PositionEvaluation {
-        evaluatePosition(position, index: index, next: next,
+        evaluatePosition(position, index: index, next: next, morphology: nil,
                          config: V2PolicyConfig(mode: policy), speed: speed, modelQuerier: nil)
     }
 
     static func evaluatePosition(_ position: V2Position, index: WordCompletionIndex, next: NextWordIndex,
+                                 morphology: RussianMorphology? = nil,
                                  config: V2PolicyConfig, speed: V2Speed = .ideal,
                                  modelQuerier: V2ModelQuerier? = nil) -> V2PositionEvaluation {
         if position.fieldContext?.blocksPrediction == true {
@@ -1883,7 +2025,8 @@ enum PredictionV2Harness {
                 expected: position.expected, autoShown: nil, top3Candidates: [], source: "blocked",
                 wouldQueryModel: false, candidateAvailable: false, top1Exact: false, hit3Exact: false,
                 top1Acceptable: false, hit3Acceptable: false, potentialSavedKeys: 0,
-                simLookupMS: 0, lateForSpeed: false, phenomena: position.phenomena
+                simLookupMS: 0, lateForSpeed: false, poolRecallLost: false, rightLemmaWrongEnding: false,
+                phenomena: position.phenomena
             )
         }
 
@@ -1892,13 +2035,37 @@ enum PredictionV2Harness {
         // Derive trigger solely from left context (same as live app) to avoid any label leakage.
         let completing = before.last != " " && before.last != "\u{00A0}"
         let trigger: PredictionDecision.Trigger = completing ? .completion(useContext: true) : .nextWord
+        let personal = config.mode == .unified ? causalHistory(for: position) : nil
 
         let start = DispatchTime.now().uptimeNanoseconds
-        let decision = resolveDecision(before: before, after: after, trigger: trigger,
-                                       index: index, next: next, config: config)
+        let unifiedEval: PredictionDecision.UnifiedEvaluation?
+        let decision: PredictionDecision.Decision
+        if config.mode == .unified {
+            var decisionPolicy = config.decisionPolicy(for: before)
+            let allowModel = (modelQuerier != nil) && decisionPolicy.rankerScoringConfig.enableCalibratedModel
+            if allowModel { decisionPolicy.uncertaintyAction = .queryLocalModel }
+            let activePersonal = decisionPolicy.rankerScoringConfig.enableHistory ? personal : nil
+            let guards = PredictionDecision.GuardContext(allowLocalModel: allowModel)
+            let evaluated = PredictionDecision.evaluateUnified(
+                before: before, after: after, startsAtFieldStart: true,
+                trigger: trigger, index: index, next: next,
+                personal: activePersonal,
+                morphology: morphology,
+                policy: decisionPolicy, guards: guards
+            )
+            unifiedEval = evaluated
+            decision = evaluated.decision
+        } else {
+            unifiedEval = nil
+            decision = resolveDecision(before: before, after: after, trigger: trigger,
+                                       index: index, next: next, morphology: nil,
+                                       personal: nil, hasModelQuerier: modelQuerier != nil, config: config)
+        }
         var lookupMS = elapsedMS(start)
         let top3: [String]
-        if config.mode == .baseline {
+        if let unifiedEval {
+            top3 = unifiedEval.manualAlternatives
+        } else if config.mode == .baseline {
             top3 = PredictionAlternatives.suffixes(for: decision.choice, before: before, startsAtFieldStart: true,
                                                    index: index, next: next)
         } else {
@@ -1948,7 +2115,7 @@ enum PredictionV2Harness {
                 wouldQueryModel = false
             case let .uncertain(info):
                 wouldQueryModel = decision.shouldQueryModel
-                if config.mode == .weightedModel, decision.shouldQueryModel,
+                if (config.mode == .weightedModel || config.mode == .unified), decision.shouldQueryModel,
                    let query = info.modelQuery, let querier = modelQuerier {
                     let remaining = (speed.intervalMS ?? .infinity) - Double(PredictionDecision.debounceMS) - lookupMS
                     let budget = min(modelBudgetMS, remaining)
@@ -1956,8 +2123,34 @@ enum PredictionV2Harness {
                         let (modelSuffix, modelMS) = querier(query, completing, budget)
                         lookupMS += modelMS
                         if let modelSuffix, !modelSuffix.isEmpty {
-                            rawShown = modelSuffix
-                            source = "model"
+                            if config.mode == .unified, let unifiedEval, let baseCtx = unifiedEval.rankContext {
+                                let decisionPolicy = config.decisionPolicy(for: before)
+                                let modelRaw = PredictionRanker.RawCandidate(
+                                    insertionSuffix: modelSuffix,
+                                    fullForm: baseCtx.prefix + modelSuffix,
+                                    task: baseCtx.task,
+                                    sources: [.localModel],
+                                    modelScore: PredictionRanker.ModelScore(calibratedProbability: 0.78, latencyMS: modelMS)
+                                )
+                                let reranked = PredictionRanker.rank(
+                                    candidates: unifiedEval.rawFastCandidates + [modelRaw],
+                                    context: baseCtx,
+                                    poolConfig: decisionPolicy.rankerPoolConfig,
+                                    scoringConfig: decisionPolicy.rankerScoringConfig,
+                                    utilityPolicy: decisionPolicy.rankerUtilityPolicy,
+                                    morphology: decisionPolicy.rankerScoringConfig.enableMorphology ? morphology : nil
+                                )
+                                if let winner = reranked.decision.shownCandidate {
+                                    rawShown = winner.candidate.insertionSuffix
+                                    source = "unified:model"
+                                } else {
+                                    rawShown = nil
+                                    source = "uncertain:unifiedModelAbstain:\(info.reason.rawValue)"
+                                }
+                            } else {
+                                rawShown = modelSuffix
+                                source = "model"
+                            }
                         } else {
                             // Never fall back to rejected weak candidate on timeout / low confidence.
                             rawShown = nil
@@ -1995,6 +2188,20 @@ enum PredictionV2Harness {
             acceptable.contains { V2AcceptanceMatcher.matchesCandidate(cand, expected: $0) }
         }
 
+        let poolRecallLost: Bool
+        if position.isPositive, let pool = unifiedEval?.rankResult?.pool, !expected.isEmpty {
+            let expTok = String(expected.prefix(while: \.isLetter))
+            let expectedFull = (completing ? position.prefix : "") + expTok
+            poolRecallLost = !expTok.isEmpty && pool.recallLost(expectedFullForm: expectedFull)
+        } else {
+            poolRecallLost = false
+        }
+        let rightLemmaWrongEnd = isRightLemmaWrongEnding(
+            position: position, completing: completing,
+            autoShown: autoShown, top1Exact: top1Exact,
+            morphology: morphology
+        )
+
         let potentialSaved: Int
         if top1Exact, let autoShown, let first = autoShown.split(separator: " ").first {
             // Standalone position potential savings (word chars minus 1 accept action).
@@ -2010,6 +2217,7 @@ enum PredictionV2Harness {
             wouldQueryModel: wouldQueryModel, candidateAvailable: available,
             top1Exact: top1Exact, hit3Exact: hit3Exact, top1Acceptable: top1Acceptable, hit3Acceptable: hit3Acceptable,
             potentialSavedKeys: potentialSaved, simLookupMS: lookupMS, lateForSpeed: lateForSpeed,
+            poolRecallLost: poolRecallLost, rightLemmaWrongEnding: rightLemmaWrongEnd,
             phenomena: position.phenomena
         )
     }
@@ -2017,17 +2225,19 @@ enum PredictionV2Harness {
     static func evaluateDataset(_ dataset: V2Dataset, index: WordCompletionIndex, next: NextWordIndex,
                                 speed: V2Speed, policy: V2Policy = .baseline,
                                 readyTimeMS: Double) -> V2BenchmarkReport {
-        evaluateDataset(dataset, index: index, next: next, speed: speed,
+        evaluateDataset(dataset, index: index, next: next, morphology: nil, speed: speed,
                         config: V2PolicyConfig(mode: policy), readyTimeMS: readyTimeMS, modelQuerier: nil)
     }
 
     static func evaluateDataset(_ dataset: V2Dataset, index: WordCompletionIndex, next: NextWordIndex,
+                                morphology: RussianMorphology? = nil,
                                 speed: V2Speed, config: V2PolicyConfig,
                                 readyTimeMS: Double,
                                 modelQuerier: V2ModelQuerier? = nil) -> V2BenchmarkReport {
         // 1. Evaluate every position (stratified synthetic diagnostics).
         let posEvals = dataset.positions.map {
-            evaluatePosition($0, index: index, next: next, config: config, speed: speed, modelQuerier: modelQuerier)
+            evaluatePosition($0, index: index, next: next, morphology: morphology,
+                             config: config, speed: speed, modelQuerier: modelQuerier)
         }
 
         // Build ordered stratification groups:
@@ -2068,6 +2278,8 @@ enum PredictionV2Harness {
                 if row.task != .abstain {
                     m.positives += 1
                     if row.candidateAvailable { m.candidateAvailable += 1 }
+                    if row.poolRecallLost { m.poolRecallLostCount += 1 }
+                    if row.rightLemmaWrongEnding { m.rightLemmaWrongEndingCount += 1 }
                     if row.top1Exact { m.top1Exact += 1 }
                     if row.hit3Exact { m.hit3Exact += 1 }
                     if row.top1Acceptable { m.top1Acceptable += 1 }
@@ -2102,7 +2314,8 @@ enum PredictionV2Harness {
         let positionsBySeq = Dictionary(grouping: dataset.positions.filter { $0.sequenceID != nil }, by: { $0.sequenceID! })
         let simReplays = eligiblePassages.map { passage in
             V2SequentialReplay.replayPassage(passage, positions: positionsBySeq[passage.sequenceID] ?? [],
-                                             index: index, next: next, speed: speed, config: config,
+                                             index: index, next: next, morphology: morphology,
+                                             speed: speed, config: config,
                                              modelQuerier: modelQuerier)
         }
         let idealReplays: [V2PassageReplayResult]
@@ -2111,7 +2324,8 @@ enum PredictionV2Harness {
         } else {
             idealReplays = eligiblePassages.map { passage in
                 V2SequentialReplay.replayPassage(passage, positions: positionsBySeq[passage.sequenceID] ?? [],
-                                                 index: index, next: next, speed: .ideal, config: config,
+                                                 index: index, next: next, morphology: morphology,
+                                                 speed: .ideal, config: config,
                                                  modelQuerier: modelQuerier)
             }
         }
@@ -2210,9 +2424,13 @@ enum PredictionV2Harness {
                 from: Data(contentsOf: resources.appendingPathComponent(NextWordIndex.legacyResourceName))
             )
         }
+        let morphURL = resources.appendingPathComponent("morphology_ru_v1.json")
+        let morphology: RussianMorphology? = FileManager.default.fileExists(atPath: morphURL.path)
+            ? RussianMorphology.load(from: morphURL)
+            : nil
         let modelComparison: ModelComparison?
         let querier: V2ModelQuerier?
-        if config.mode == .weightedModel, let baseURL {
+        if (config.mode == .weightedModel || config.mode == .unified), let baseURL {
             let cmp = try ModelComparison(endpoint: baseURL, apiKey: apiKey)
             try cmp.requireReady()
             modelComparison = cmp
@@ -2225,7 +2443,7 @@ enum PredictionV2Harness {
         }
         let readyMS = elapsedMS(readyStart)
         return withExtendedLifetime(modelComparison) {
-            evaluateDataset(dataset, index: index, next: next, speed: speed,
+            evaluateDataset(dataset, index: index, next: next, morphology: morphology, speed: speed,
                             config: config, readyTimeMS: readyMS, modelQuerier: querier)
         }
     }

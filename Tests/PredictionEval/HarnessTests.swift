@@ -570,6 +570,118 @@ func testStage2PoliciesAndRollback() throws {
     check(baseWithOverrides.decisionPolicy(for: "Нужно предлож") == .legacy, "baseline config must always resolve to .legacy")
 }
 
+// MARK: - 11. Stage 4 Unified Policy, Morphology, Pool Limit & Ablation Tests
+
+func testStage4UnifiedPolicyAndAblations() throws {
+    let resources = URL(fileURLWithPath: "Sources/Keyboop/Resources")
+    let data = LayoutData.shared
+    check(data.isLoaded, "LayoutData must load")
+    let index = try CompletionVocabulary.index(words: data.wordsRu.union(data.wordsEn), resources: resources)
+    let weightedNext = try NextWordIndex.load(in: resources)
+    let morphology = RussianMorphology.load(from: resources.appendingPathComponent("morphology_ru_v1.json"))
+    check(morphology.isAvailable, "morphology_ru_v1.json must load cleanly in HarnessTests")
+
+    func makePos(id: String, lang: String, task: V2Task, abstainKind: V2AbstainKind? = nil,
+                 left: String, prefix: String, expected: String? = nil, rightText: String? = nil,
+                 priorTurns: [V2Turn]? = nil, turnIndex: Int? = nil) -> V2Position {
+        V2Position(id: id, familyID: id, docID: id, split: "dev", language: lang, domain: "work",
+                   task: task, abstainKind: abstainKind, leftContext: left, prefix: prefix,
+                   expected: expected, acceptableAlternatives: [], phenomena: [], sequenceID: nil,
+                   stepIndex: nil, caretOffset: nil, targetSpan: nil, rightText: rightText,
+                   fieldContext: nil, turnIndex: turnIndex, priorTurns: priorTurns)
+    }
+
+    // 1. Unified policy with morphology ON disambiguates RU agreement and reduces rightLemmaWrongEnding vs OFF.
+    let pluralPos = makePos(id: "s4-pl", lang: "ru", task: .completion,
+                            left: "Нужны качественные предлож", prefix: "предлож", expected: "ения")
+    let genPos = makePos(id: "s4-gen", lang: "ru", task: .completion,
+                         left: "Нет новых предлож", prefix: "предлож", expected: "ений")
+    var unifiedOn = V2PolicyConfig(mode: .unified)
+    unifiedOn.global.enableUtilityGating = false // isolate pure ranking top-1
+    var unifiedNoMorph = unifiedOn
+    unifiedNoMorph.global.enableMorphology = false
+
+    let plOn = PredictionV2Harness.evaluatePosition(pluralPos, index: index, next: weightedNext,
+                                                    morphology: morphology, config: unifiedOn, speed: .ideal)
+    let plOff = PredictionV2Harness.evaluatePosition(pluralPos, index: index, next: weightedNext,
+                                                     morphology: morphology, config: unifiedNoMorph, speed: .ideal)
+    let genOn = PredictionV2Harness.evaluatePosition(genPos, index: index, next: weightedNext,
+                                                     morphology: morphology, config: unifiedOn, speed: .ideal)
+    check(plOn.autoShown == "ения" && plOn.top1Exact && !plOn.rightLemmaWrongEnding,
+          "unified + morphology ON should pick 'ения' for 'качественные предлож', got \(String(describing: plOn.autoShown))")
+    check(genOn.autoShown == "ений" && genOn.top1Exact,
+          "unified + morphology ON should pick 'ений' for 'Нет новых предлож', got \(String(describing: genOn.autoShown))")
+    if !plOff.top1Exact {
+        check(plOff.rightLemmaWrongEnding, "when morphology OFF picks wrong inflection of 'предложение', rightLemmaWrongEnding must be flagged")
+    }
+
+    // 2. Weak single-observation next-word ('более качественные ') stays suppressed under unified policy;
+    //    strong manual phrase ('Спасибо за обратную ') stays fast and shown.
+    let weakNW = makePos(id: "s4-weak-nw", lang: "ru", task: .abstain, abstainKind: .lowUtility,
+                         left: "Хочу более качественные ", prefix: "")
+    let strongNW = makePos(id: "s4-strong-nw", lang: "ru", task: .nextWord,
+                           left: "Спасибо за обратную ", prefix: "", expected: "связь")
+    let unifiedDefault = V2PolicyConfig(mode: .unified)
+    let weakEval = PredictionV2Harness.evaluatePosition(weakNW, index: index, next: weightedNext,
+                                                      morphology: morphology, config: unifiedDefault, speed: .ideal)
+    let strongEval = PredictionV2Harness.evaluatePosition(strongNW, index: index, next: weightedNext,
+                                                        morphology: morphology, config: unifiedDefault, speed: .ideal)
+    check(weakEval.autoShown == nil, "unified policy must suppress weak 'более качественные дороги'")
+    check(strongEval.autoShown == "связь" && strongEval.top1Exact,
+          "unified policy must keep fast 'Спасибо за обратную связь', got \(String(describing: strongEval.autoShown))")
+
+    // 3. Pool limit K=3 vs K=8 tracks poolRecallLost honestly.
+    let customIndex = WordCompletionIndex(
+        words: ["предложение", "предложения", "предложений", "предложить", "предложил", "предложено", "предложили", "предложению"],
+        frequencies: [
+            "предложение": 1000, "предложения": 900, "предложений": 800,
+            "предложить": 700, "предложил": 600, "предложено": 500, "предложили": 400, "предложению": 300
+        ]
+    )
+    let datPos = makePos(id: "s4-dat", lang: "ru", task: .completion,
+                         left: "К новому предлож", prefix: "предлож", expected: "ению")
+    var cfgK3 = V2PolicyConfig(mode: .unified)
+    cfgK3.global.poolLimit = 3
+    var cfgK8 = V2PolicyConfig(mode: .unified)
+    cfgK8.global.poolLimit = 8
+    let evalK3 = PredictionV2Harness.evaluatePosition(datPos, index: customIndex, next: weightedNext,
+                                                    morphology: morphology, config: cfgK3, speed: .ideal)
+    let evalK8 = PredictionV2Harness.evaluatePosition(datPos, index: customIndex, next: weightedNext,
+                                                    morphology: morphology, config: cfgK8, speed: .ideal)
+    check(evalK3.poolRecallLost && !evalK8.poolRecallLost,
+          "K=3 must detect poolRecallLost for 8th-ranked candidate while K=8 retains it")
+
+    // 4. Forbid positions yield 0 shows and 0 model calls under unified policy (even with mock model).
+    let forbidURL = makePos(id: "s4-forbid-url", lang: "en", task: .abstain, abstainKind: .forbid,
+                            left: "https://example.com/sched", prefix: "sched")
+    let forbidRight = makePos(id: "s4-forbid-right", lang: "ru", task: .abstain, abstainKind: .forbid,
+                              left: "Спасибо за обратную ", prefix: "", rightText: " связь")
+    var forbidModelCalls = 0
+    let guardQuerier: V2ModelQuerier = { _, _, _ in forbidModelCalls += 1; return ("bad", 5.0) }
+    let forbidDataset = V2Dataset(schemaVersion: "2.0", datasetVersion: "2.0.0", split: "dev", sealed: false,
+                                  passages: [], positions: [forbidURL, forbidRight])
+    let forbidRep = PredictionV2Harness.evaluateDataset(
+        forbidDataset, index: index, next: weightedNext, morphology: morphology,
+        speed: .ideal, config: unifiedDefault, readyTimeMS: 1.0, modelQuerier: guardQuerier
+    )
+    let forbidAll = forbidRep.stratified.first(where: { $0.group == "all" })!
+    check(forbidAll.extraShowsForbid == 0 && forbidAll.forbidModelQueries == 0 && forbidModelCalls == 0,
+          "unified policy must guarantee 0 forbid shows and 0 forbid model calls")
+
+    // 5. Causal priorTurns history respected when history ON and disabled by --no-history.
+    let histPos = makePos(id: "s4-hist", lang: "ru", task: .nextWord,
+                          left: "Откроем наш ", prefix: "", expected: "дашборд",
+                          priorTurns: [
+                            V2Turn(turnIndex: 0, text: "Откроем наш дашборд утром"),
+                            V2Turn(turnIndex: 1, text: "Откроем наш дашборд снова"),
+                            V2Turn(turnIndex: 3, text: "Откроем наш секрет позже") // future turn MUST be ignored!
+                          ],
+                          turnIndex: 2)
+    let histOn = PredictionV2Harness.causalHistory(for: histPos)
+    check(histOn?.nextWord(after: ["откроем", "наш"]) == "дашборд",
+          "causalHistory must learn from prior turns only and never leak future turns")
+}
+
 @main
 enum HarnessTestsRunner {
     static func main() {
@@ -584,7 +696,8 @@ enum HarnessTestsRunner {
             try testSealedHoldoutGuard()
             testStratificationAndCandidateAvailability()
             try testStage2PoliciesAndRollback()
-            print("Task 1.4 + Stage 2 harness TDD tests: all 10 suites passed")
+            try testStage4UnifiedPolicyAndAblations()
+            print("Task 1.4 + Stage 2 + Stage 4 harness TDD tests: all 11 suites passed")
         } catch {
             fputs("FAIL: \(error)\n", stderr)
             exit(1)

@@ -5,6 +5,7 @@ import Foundation
 enum PredictionPolicyMode: String, Equatable, Hashable, CaseIterable {
     case legacy
     case weightedConfidence
+    case unifiedRanker
 }
 
 /// Text-only routing shared by live predictions and evaluation. AX checks and network work stay with the caller.
@@ -32,6 +33,12 @@ enum PredictionDecision {
         var allowLegacyTwoWordNextWord: Bool = true
         var trustManualPhrases: Bool = true
         var minCompletionLeadRatio: Double = 1.25
+
+        // Stage 4 unified ranker configuration (all independently toggleable for rollback/ablation).
+        var rankerPoolConfig: PredictionRanker.PoolConfiguration = .full8
+        var rankerScoringConfig: PredictionRanker.ScoringConfiguration = .default
+        var rankerUtilityPolicy: PredictionRanker.UtilityPolicy = .default
+        var preserveExactWordDominanceRule: Bool = true
 
         static let legacy = Policy(mode: .legacy, uncertaintyAction: .queryLocalModel)
 
@@ -62,19 +69,67 @@ enum PredictionDecision {
             )
         }
 
+        static func unified(
+            uncertainty: UncertaintyAction = .queryLocalModel,
+            poolConfig: PredictionRanker.PoolConfiguration = .calibrated,
+            scoringConfig: PredictionRanker.ScoringConfiguration = .calibrated,
+            utilityPolicy: PredictionRanker.UtilityPolicy = .calibrated,
+            preserveExactWordDominanceRule: Bool = true
+        ) -> Policy {
+            var p = Policy(mode: .unifiedRanker, uncertaintyAction: uncertainty)
+            p.minCompletionSuffixLength = poolConfig.minCompletionSuffixLength
+            p.minNextWordLength = poolConfig.minNextWordLength
+            p.rankerPoolConfig = poolConfig
+            p.rankerScoringConfig = scoringConfig
+            p.rankerUtilityPolicy = utilityPolicy
+            p.preserveExactWordDominanceRule = preserveExactWordDominanceRule
+            return p
+        }
+
         // Local-only keys (intentionally excluded from synced AppSettings).
         static let localModeDefaultsKey = "keyboop.local.predictionPolicyMode"
         static let localUncertaintyDefaultsKey = "keyboop.local.predictionUncertaintyAction"
+        static let localEnableMorphologyDefaultsKey = "keyboop.local.predictionEnableMorphology"
+        static let localEnableUtilityDefaultsKey = "keyboop.local.predictionEnableUtility"
+        static let localPoolLimitDefaultsKey = "keyboop.local.predictionPoolLimit"
 
-        static func localCurrent(defaults: UserDefaults = .standard,
+        private static func parseLocalBool(_ raw: String?) -> Bool? {
+            guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else { return nil }
+            if ["1", "true", "yes", "on"].contains(raw) { return true }
+            if ["0", "false", "no", "off"].contains(raw) { return false }
+            return nil
+        }
+
+        static func localCurrent(defaults: Foundation.UserDefaults = .standard,
                                  environment: [String: String] = ProcessInfo.processInfo.environment) -> Policy {
             let modeRaw = environment["KEYBOOP_PREDICTION_POLICY_MODE"] ?? defaults.string(forKey: localModeDefaultsKey)
-            guard let modeRaw, let mode = PredictionPolicyMode(rawValue: modeRaw), mode != .legacy else {
+            guard let modeRaw, let mode = PredictionPolicyMode(rawValue: modeRaw), mode != PredictionPolicyMode.legacy else {
                 return .legacy
             }
             let actionRaw = environment["KEYBOOP_PREDICTION_UNCERTAINTY_ACTION"] ?? defaults.string(forKey: localUncertaintyDefaultsKey)
             let action = actionRaw.flatMap(UncertaintyAction.init(rawValue:)) ?? .queryLocalModel
-            return .weighted(uncertainty: action)
+            switch mode {
+            case .legacy:
+                return .legacy
+            case .weightedConfidence:
+                return .weighted(uncertainty: action)
+            case .unifiedRanker:
+                var policy = Policy.unified(uncertainty: action)
+                if let morphFlag = parseLocalBool(environment["KEYBOOP_PREDICTION_ENABLE_MORPHOLOGY"])
+                    ?? (defaults.object(forKey: localEnableMorphologyDefaultsKey) as? Bool) {
+                    policy.rankerScoringConfig.enableMorphology = morphFlag
+                }
+                if let utilFlag = parseLocalBool(environment["KEYBOOP_PREDICTION_ENABLE_UTILITY"])
+                    ?? (defaults.object(forKey: localEnableUtilityDefaultsKey) as? Bool) {
+                    policy.rankerUtilityPolicy.enableUtilityGating = utilFlag
+                }
+                if let limitStr = environment["KEYBOOP_PREDICTION_POOL_LIMIT"], let limit = Int(limitStr), (1...16).contains(limit) {
+                    policy.rankerPoolConfig.maxCandidates = limit
+                } else if let limit = defaults.object(forKey: localPoolLimitDefaultsKey) as? Int, (1...16).contains(limit) {
+                    policy.rankerPoolConfig.maxCandidates = limit
+                }
+                return policy
+            }
         }
     }
 
@@ -133,6 +188,24 @@ enum PredictionDecision {
         let suffix: String
         let source: Source
         let corroborated: Bool
+        let manualAlternatives: [String]
+
+        init(prefix: String, suffix: String, source: Source, corroborated: Bool, manualAlternatives: [String] = []) {
+            self.prefix = prefix
+            self.suffix = suffix
+            self.source = source
+            self.corroborated = corroborated
+            self.manualAlternatives = manualAlternatives
+        }
+    }
+
+    struct UnifiedEvaluation: Equatable {
+        let decision: Decision
+        let rankResult: PredictionRanker.RankResult?
+        let rawFastCandidates: [PredictionRanker.RawCandidate]
+        let rankContext: PredictionRanker.RankContext?
+        let isStrongImmediateAnswer: Bool
+        let manualAlternatives: [String]
     }
 
     struct ModelQuery: Equatable, Hashable {
@@ -422,6 +495,7 @@ enum PredictionDecision {
     static func prepareNextWord(before rawBefore: String, startsAtFieldStart: Bool,
                                 next: @autoclosure () -> NextWordIndex?,
                                 personal: @autoclosure () -> PersonalPredictionHistory? = nil,
+                                morphology: RussianMorphology? = nil,
                                 policy: Policy = .legacy) -> String? {
         let before = rawBefore.replacingOccurrences(of: "\u{00A0}", with: " ")
         if policy.mode == .legacy {
@@ -430,7 +504,7 @@ enum PredictionDecision {
         let decision = evaluate(
             before: before, after: "", startsAtFieldStart: startsAtFieldStart,
             trigger: .nextWord, index: WordCompletionIndex(words: []), next: next(),
-            personal: personal(), policy: policy,
+            personal: personal(), morphology: morphology, policy: policy,
             guards: GuardContext(allowLocalModel: false)
         )
         if case let .confident(suggestion) = decision {
@@ -451,6 +525,9 @@ enum PredictionDecision {
         case let .protected(item):
             return (decision, [item.suffix])
         case let .confident(item):
+            if !item.manualAlternatives.isEmpty {
+                return (decision, Array(item.manualAlternatives.prefix(3)))
+            }
             if item.source == .personal { return (decision, [item.suffix]) }
             let alts = rankedAlternatives(primarySuffix: item.suffix, prefix: item.prefix,
                                           before: before, startsAtFieldStart: startsAtFieldStart,
@@ -508,6 +585,7 @@ enum PredictionDecision {
                          personal: @autoclosure () -> PersonalPredictionHistory? = nil,
                          preparedNextWord: String? = nil,
                          dictionaryCompletion: ((String) -> String?)? = nil,
+                         morphology: RussianMorphology? = nil,
                          policy: Policy = .legacy,
                          guards: GuardContext = .automatic) -> Decision {
         // 1. Hard-forbid environment & editor guards (never overridden, even on manual trigger).
@@ -528,6 +606,17 @@ enum PredictionDecision {
                 personal: personal(), preparedNextWord: preparedNextWord,
                 dictionaryCompletion: dictionaryCompletion, guards: guards
             )
+        }
+        if policy.mode == .unifiedRanker {
+            return evaluateUnified(
+                before: rawBefore, after: after, startsAtFieldStart: startsAtFieldStart,
+                endsAtFieldEnd: endsAtFieldEnd, trigger: trigger,
+                index: index(), next: next(), references: references(),
+                useFieldReferences: useFieldReferences, replySuffix: replySuffix,
+                personal: personal(), preparedNextWord: preparedNextWord,
+                dictionaryCompletion: dictionaryCompletion, morphology: morphology,
+                policy: policy, guards: guards
+            ).decision
         }
 
         // Weighted confidence policy
@@ -917,6 +1006,461 @@ enum PredictionDecision {
         }
     }
 
+    /// Stage 4 unified pipeline evaluation combining multi-candidate frequency completions,
+    /// weighted multi-candidate next-word lookup, allowed personal history, optional local model,
+    /// Russian morphological agreement, and utility-based show/abstain gating.
+    static func evaluateUnified(
+        before rawBefore: String, after: String, startsAtFieldStart: Bool,
+        endsAtFieldEnd: Bool = true, trigger: Trigger,
+        index: @autoclosure () -> WordCompletionIndex,
+        next: @autoclosure () -> NextWordIndex?,
+        references: @autoclosure () -> PredictionReferenceIndex? = nil,
+        useFieldReferences: Bool = false,
+        replySuffix: ((_ before: String, _ prefix: String) -> String?)? = nil,
+        personal: @autoclosure () -> PersonalPredictionHistory? = nil,
+        preparedNextWord: String? = nil,
+        dictionaryCompletion: ((String) -> String?)? = nil,
+        morphology: RussianMorphology? = nil,
+        lengthMode: PredictionLength = .phrase,
+        maxVisibleCharacters: Int? = nil,
+        timelinessProbability: Double = 1.0,
+        modelCandidate: (suffix: String, score: PredictionRanker.ModelScore)? = nil,
+        policy: Policy = .unified(),
+        guards: GuardContext = .automatic
+    ) -> UnifiedEvaluation {
+        func forbid(_ reason: ForbidReason) -> UnifiedEvaluation {
+            UnifiedEvaluation(
+                decision: .forbid(reason),
+                rankResult: nil,
+                rawFastCandidates: [],
+                rankContext: nil,
+                isStrongImmediateAnswer: false,
+                manualAlternatives: []
+            )
+        }
+        func protect(_ suggestion: ProtectedSuggestion) -> UnifiedEvaluation {
+            UnifiedEvaluation(
+                decision: .protected(suggestion),
+                rankResult: nil,
+                rawFastCandidates: [],
+                rankContext: nil,
+                isStrongImmediateAnswer: true,
+                manualAlternatives: [suggestion.suffix]
+            )
+        }
+
+        // 1. Hard-forbid environment & editor guards.
+        if guards.cancelled { return forbid(.cancelled) }
+        if guards.secureInput { return forbid(.secureInput) }
+        if guards.privateField { return forbid(.privateField) }
+        if guards.modeDisabled { return forbid(.modeDisabled) }
+        if guards.hasSelection { return forbid(.selectionActive) }
+        guard after.isEmpty || after.first?.isNewline == true else { return forbid(.rightText) }
+
+        let before = rawBefore.replacingOccurrences(of: "\u{00A0}", with: " ")
+        if PredictionReferenceIndex.isInsideCode(before) {
+            return forbid(.insideCode)
+        }
+
+        let effMorphology: RussianMorphology? = policy.rankerScoringConfig.enableMorphology ? morphology : nil
+        // Fetch up to 16 raw dictionary candidates so CandidatePool can accurately track K=3/5/8 evictions.
+        let poolLimit = max(16, policy.rankerPoolConfig.maxCandidates)
+
+        switch trigger {
+        case let .completion(useContext):
+            if isURLOrPath(before: before, completing: true) {
+                return forbid(.urlOrPath)
+            }
+            guard let (prefix, term) = completionStart(before: before, after: after, startsAtFieldStart: startsAtFieldStart,
+                                                       dictionaryCompletion: dictionaryCompletion) else {
+                return forbid(.ineligible)
+            }
+            // Protected priority: explicit personal term, glossary/field, incoming reply.
+            if let term {
+                switch term {
+                case let .reference(stem, suffix, source):
+                    return protect(ProtectedSuggestion(prefix: stem, suffix: suffix, source: source))
+                case .skip:
+                    return forbid(.completedWord)
+                default:
+                    return forbid(.ineligible)
+                }
+            }
+            let wordIndex = index()
+            if let references = references(), useFieldReferences || !references.isEmpty {
+                switch references.lookup(prefix: prefix, before: before, after: after, startsAtFieldStart: startsAtFieldStart,
+                                         endsAtFieldEnd: endsAtFieldEnd, useField: useFieldReferences) {
+                case .finishedWord:
+                    return forbid(.completedWord)
+                case let .suggestion(suffix, source):
+                    guard !wordIndex.contains(prefix) else { return forbid(.completedWord) }
+                    return protect(ProtectedSuggestion(prefix: prefix, suffix: suffix, source: source))
+                case .noMatch:
+                    break
+                }
+            }
+            if let replySuffix, let suffix = replySuffix(before, prefix) {
+                return protect(ProtectedSuggestion(prefix: prefix, suffix: suffix, source: .reply))
+            }
+
+            // Preserve 0.6.2's >4x exact-word dominance rule:
+            // - Truly completed words (where no longer form dominates by >4x) remain Hard Forbid (0 model calls, 0 shows).
+            // - Prefixes that happen to be rare/short dictionary words while a longer word dominates >4x enter the pool.
+            let prefixIsExact = wordIndex.contains(prefix)
+            let legacyBestSuffix = wordIndex.suffix(for: prefix, preferredWord: nil)
+            if prefixIsExact && (!policy.preserveExactWordDominanceRule || legacyBestSuffix == nil) {
+                return forbid(.completedWord)
+            }
+            // Also catch inflected Russian finished words missing from words_ru.json when OpenCorpora
+            // confirms `prefix` is an exact valid wordform that grammatically agrees with left context
+            // (e.g. "без шаблонных фраз" -> "фраз" is already a complete agreeing genitive plural).
+            if !prefixIsExact, let effMorphology, effMorphology.isAvailable,
+               !effMorphology.morphologicalAnalysis(for: prefix, includeYoVariants: false).isEmpty {
+                let precedingWords = String(before.dropLast(prefix.count))
+                    .split(whereSeparator: \.isWhitespace).map(String.init)
+                if effMorphology.agreementScore(leftContextWords: precedingWords, candidateWord: prefix, prefix: "").score > 0 {
+                    return forbid(.completedWord)
+                }
+            }
+
+            let preceding = String(before.dropLast(prefix.count))
+            let normalizedPrefix = prefix.precomposedStringWithCanonicalMapping
+            let prefixKey = WordCompletionIndex.key(normalizedPrefix)
+            let isAllUpper = normalizedPrefix == normalizedPrefix.uppercased() && normalizedPrefix != prefixKey
+
+            var rawFast: [PredictionRanker.RawCandidate] = []
+            var seenLowerSuffixes: Set<String> = []
+
+            if !prefixIsExact {
+                let dictCandidates = wordIndex.candidates(for: prefix, limit: poolLimit)
+                let topPrimary = dictCandidates.first?.primaryWeight ?? 0
+                let isRanked = dictCandidates.first?.isRankedScale ?? false
+                for cand in dictCandidates {
+                    seenLowerSuffixes.insert(cand.suffix.precomposedStringWithCanonicalMapping.lowercased())
+                    rawFast.append(PredictionRanker.RawCandidate(
+                        insertionSuffix: cand.suffix,
+                        fullForm: prefix + cand.suffix,
+                        task: .completion,
+                        sources: [.frequencyDict],
+                        completionWeights: PredictionRanker.CompletionWeights(completionCandidate: cand)
+                    ))
+                }
+                // Capture 2-char frequency-dominant suffixes or unique 3+-char forms returned by index.suffix(for:).
+                if let legacyBestSuffix {
+                    let key = legacyBestSuffix.precomposedStringWithCanonicalMapping.lowercased()
+                    if !seenLowerSuffixes.contains(key) {
+                        seenLowerSuffixes.insert(key)
+                        let syntheticPrimary = topPrimary > 0 ? max(topPrimary * 5 / 4, topPrimary + 1) : 1000
+                        rawFast.append(PredictionRanker.RawCandidate(
+                            insertionSuffix: legacyBestSuffix,
+                            fullForm: prefix + legacyBestSuffix,
+                            task: .completion,
+                            sources: [.frequencyDict],
+                            completionWeights: PredictionRanker.CompletionWeights(
+                                primary: syntheticPrimary,
+                                auxiliary: 0,
+                                hasPrimary: true,
+                                hasAuxiliary: false,
+                                isRankedScale: isRanked
+                            )
+                        ))
+                    }
+                }
+            } else if let dominantSuffix = legacyBestSuffix {
+                // Prefix is in dictionary, but a longer word strictly dominates by >4x.
+                seenLowerSuffixes.insert(dominantSuffix.precomposedStringWithCanonicalMapping.lowercased())
+                rawFast.append(PredictionRanker.RawCandidate(
+                    insertionSuffix: dominantSuffix,
+                    fullForm: prefix + dominantSuffix,
+                    task: .completion,
+                    sources: [.frequencyDict],
+                    completionWeights: PredictionRanker.CompletionWeights(
+                        primary: 4000,
+                        auxiliary: 0,
+                        hasPrimary: true,
+                        hasAuxiliary: false,
+                        isRankedScale: false
+                    )
+                ))
+            }
+
+            // Context support from next-word table ONLY when useContext is enabled (respects disabled next-word toggle).
+            if useContext, let nextLookup = next()?.lookup(before: preceding, startsAtFieldStart: startsAtFieldStart) {
+                let twoWords = Set(nextLookup.twoWord?.candidates.map(\.word) ?? [])
+                let oneWords = Set(nextLookup.oneWord?.candidates.map(\.word) ?? [])
+                for nw in nextLookup.candidates where nw.word.hasPrefix(prefixKey) && nw.word.count > prefixKey.count {
+                    let rawTail = String(nw.word.dropFirst(prefixKey.count))
+                    let casedTail = isAllUpper ? rawTail.uppercased() : rawTail
+                    // On exact-word prefixes, only allow context corroboration matching the >4x dominant form.
+                    if prefixIsExact && !seenLowerSuffixes.contains(casedTail.precomposedStringWithCanonicalMapping.lowercased()) {
+                        continue
+                    }
+                    let bothAgree = twoWords.contains(nw.word) && oneWords.contains(nw.word)
+                    rawFast.append(PredictionRanker.RawCandidate(
+                        insertionSuffix: casedTail,
+                        fullForm: prefix + casedTail,
+                        task: .completion,
+                        sources: [.nextWordPhrases],
+                        contextSupport: PredictionRanker.ContextSupport(nextWordCandidate: nw, bothOrdersAgree: bothAgree)
+                    ))
+                }
+            }
+
+            // Allowed personal learned history (competes via wHistory + reserved history slot).
+            let personalHistory = personal()
+            if let personalHistory {
+                let context = useContext ? PersonalPredictionObservation.context(before: preceding,
+                                                                                 startsAtFieldStart: startsAtFieldStart) : []
+                if let histSuffix = personalHistory.completion(for: prefix, after: context) {
+                    if !prefixIsExact || seenLowerSuffixes.contains(histSuffix.precomposedStringWithCanonicalMapping.lowercased()) {
+                        rawFast.append(PredictionRanker.RawCandidate(
+                            insertionSuffix: histSuffix,
+                            fullForm: prefix + histSuffix,
+                            task: .completion,
+                            sources: [.learnedHistory],
+                            historyScore: 0.85
+                        ))
+                    }
+                }
+            }
+
+            var allCandidates = rawFast
+            if let modelCandidate, !modelCandidate.suffix.isEmpty, !prefixIsExact {
+                allCandidates.append(PredictionRanker.RawCandidate(
+                    insertionSuffix: modelCandidate.suffix,
+                    fullForm: prefix + modelCandidate.suffix,
+                    task: .completion,
+                    sources: [.localModel],
+                    modelScore: modelCandidate.score
+                ))
+            }
+
+            let rankContext = PredictionRanker.RankContext(
+                before: before,
+                prefix: prefix,
+                task: .completion,
+                lengthMode: lengthMode,
+                maxVisibleCharacters: maxVisibleCharacters,
+                modelEnabled: guards.allowLocalModel,
+                historyAllowed: personalHistory != nil,
+                prefixIsCompletedWord: prefixIsExact,
+                isForbidden: false,
+                timelinessProbability: timelinessProbability
+            )
+            let rankResult = PredictionRanker.rank(
+                candidates: allCandidates,
+                context: rankContext,
+                poolConfig: policy.rankerPoolConfig,
+                scoringConfig: policy.rankerScoringConfig,
+                utilityPolicy: policy.rankerUtilityPolicy,
+                morphology: effMorphology
+            )
+            return wrapUnifiedResult(
+                rankResult: rankResult,
+                rawFastCandidates: rawFast,
+                rankContext: rankContext,
+                before: before,
+                prefix: prefix,
+                contextWord: prefix,
+                allowModelQuery: !prefixIsExact,
+                preparedFallback: nil,
+                policy: policy,
+                guards: guards
+            )
+
+        case .infill:
+            return forbid(.ineligible)
+
+        case .nextWord:
+            if isURLOrPath(before: before, completing: false) {
+                return forbid(.urlOrPath)
+            }
+            if let replySuffix, before.last == " ", before.dropLast().last?.isWhitespace == false,
+               let word = replySuffix(before, "") {
+                return protect(ProtectedSuggestion(prefix: "", suffix: word, source: .reply))
+            }
+
+            let contextWord: String?
+            if before.last == " " {
+                contextWord = WordCompletionIndex.prefix(before: String(before.dropLast()), after: "",
+                                                         startsAtFieldStart: startsAtFieldStart)
+            } else {
+                contextWord = nil
+            }
+
+            let lookup = next()?.lookup(before: before, startsAtFieldStart: startsAtFieldStart) ?? .empty
+            let personalHistory = personal()
+            let personalMatch: String?
+            if before.last == " ", before.dropLast().last?.isWhitespace == false, let personalHistory {
+                let context = PersonalPredictionObservation.context(before: before, startsAtFieldStart: startsAtFieldStart)
+                personalMatch = personalHistory.nextWord(after: context)
+            } else {
+                personalMatch = nil
+            }
+
+            if lookup.isEmpty && personalMatch == nil && modelCandidate == nil && contextWord == nil {
+                return forbid(.ineligible)
+            }
+
+            var rawFast: [PredictionRanker.RawCandidate] = []
+            let twoWords = Set(lookup.twoWord?.candidates.map(\.word) ?? [])
+            let oneWords = Set(lookup.oneWord?.candidates.map(\.word) ?? [])
+            for cand in lookup.candidates {
+                let bothAgree = twoWords.contains(cand.word) && oneWords.contains(cand.word)
+                rawFast.append(PredictionRanker.RawCandidate(
+                    insertionSuffix: cand.word,
+                    fullForm: cand.word,
+                    task: .nextWord,
+                    sources: [.nextWordPhrases],
+                    contextSupport: PredictionRanker.ContextSupport(nextWordCandidate: cand, bothOrdersAgree: bothAgree)
+                ))
+            }
+            if let personalMatch {
+                rawFast.append(PredictionRanker.RawCandidate(
+                    insertionSuffix: personalMatch,
+                    fullForm: personalMatch,
+                    task: .nextWord,
+                    sources: [.learnedHistory],
+                    historyScore: 0.85
+                ))
+            }
+
+            var allCandidates = rawFast
+            if let modelCandidate, !modelCandidate.suffix.isEmpty {
+                allCandidates.append(PredictionRanker.RawCandidate(
+                    insertionSuffix: modelCandidate.suffix,
+                    fullForm: modelCandidate.suffix,
+                    task: .nextWord,
+                    sources: [.localModel],
+                    modelScore: modelCandidate.score
+                ))
+            }
+
+            let rankContext = PredictionRanker.RankContext(
+                before: before,
+                prefix: "",
+                task: .nextWord,
+                lengthMode: lengthMode,
+                maxVisibleCharacters: maxVisibleCharacters,
+                modelEnabled: guards.allowLocalModel,
+                historyAllowed: personalHistory != nil,
+                prefixIsCompletedWord: false,
+                isForbidden: false,
+                timelinessProbability: timelinessProbability
+            )
+            let rankResult = PredictionRanker.rank(
+                candidates: allCandidates,
+                context: rankContext,
+                poolConfig: policy.rankerPoolConfig,
+                scoringConfig: policy.rankerScoringConfig,
+                utilityPolicy: policy.rankerUtilityPolicy,
+                morphology: effMorphology
+            )
+            return wrapUnifiedResult(
+                rankResult: rankResult,
+                rawFastCandidates: rawFast,
+                rankContext: rankContext,
+                before: before,
+                prefix: "",
+                contextWord: contextWord,
+                allowModelQuery: contextWord != nil,
+                preparedFallback: preparedNextWord,
+                policy: policy,
+                guards: guards
+            )
+        }
+    }
+
+    private static func wrapUnifiedResult(
+        rankResult: PredictionRanker.RankResult,
+        rawFastCandidates: [PredictionRanker.RawCandidate],
+        rankContext: PredictionRanker.RankContext,
+        before: String,
+        prefix: String,
+        contextWord: String?,
+        allowModelQuery: Bool,
+        preparedFallback: String?,
+        policy: Policy,
+        guards: GuardContext
+    ) -> UnifiedEvaluation {
+        let manualAlts = rankResult.manualAlternatives(maxCount: 3).map(\.candidate.insertionSuffix)
+        switch rankResult.decision {
+        case .forbid:
+            return UnifiedEvaluation(
+                decision: .forbid(.ineligible),
+                rankResult: rankResult,
+                rawFastCandidates: rawFastCandidates,
+                rankContext: rankContext,
+                isStrongImmediateAnswer: false,
+                manualAlternatives: []
+            )
+        case let .protected(winner):
+            let refSource: PredictionReferenceIndex.Source
+            switch winner.candidate.primaryOrigin {
+            case .personalTerm: refSource = .personalDictionary
+            case .glossary: refSource = .glossary
+            case .incomingReply: refSource = .reply
+            default: refSource = .field
+            }
+            return UnifiedEvaluation(
+                decision: .protected(ProtectedSuggestion(prefix: prefix, suffix: winner.candidate.insertionSuffix, source: refSource)),
+                rankResult: rankResult,
+                rawFastCandidates: rawFastCandidates,
+                rankContext: rankContext,
+                isStrongImmediateAnswer: true,
+                manualAlternatives: [winner.candidate.insertionSuffix]
+            )
+        case let .show(winner):
+            let source: ConfidentSuggestion.Source = winner.candidate.primaryOrigin == .learnedHistory ? .personal : .dictionary
+            let suggestion = ConfidentSuggestion(
+                prefix: prefix,
+                suffix: winner.candidate.insertionSuffix,
+                source: source,
+                corroborated: winner.candidate.hasMultiSourceCorroboration,
+                manualAlternatives: manualAlts
+            )
+            return UnifiedEvaluation(
+                decision: .confident(suggestion),
+                rankResult: rankResult,
+                rawFastCandidates: rawFastCandidates,
+                rankContext: rankContext,
+                isStrongImmediateAnswer: rankResult.isStrongImmediateAnswer,
+                manualAlternatives: manualAlts
+            )
+        case let .abstain(reason):
+            let mappedReason: UncertaintyReason
+            switch reason {
+            case .noCandidates: mappedReason = .noCandidate
+            case .forbidden: mappedReason = .noCandidate
+            case .insufficientVisibleLength: mappedReason = .shortSuffix
+            case .insufficientMargin: mappedReason = .lowMarginOrShare
+            case .lowQuality, .nonPositiveUtility, .missedTimeliness: mappedReason = .lowSupport
+            }
+            let query: ModelQuery?
+            if allowModelQuery, policy.uncertaintyAction == .queryLocalModel, guards.allowLocalModel, let contextWord {
+                query = ModelQuery(before: before, prefix: prefix, contextWord: contextWord)
+            } else {
+                query = nil
+            }
+            let outcome = UncertainOutcome(
+                reason: mappedReason,
+                action: policy.uncertaintyAction,
+                prefix: prefix,
+                modelQuery: query,
+                manualAlternatives: manualAlts,
+                rejectedCandidate: rankResult.ranked.first?.candidate.insertionSuffix ?? preparedFallback
+            )
+            return UnifiedEvaluation(
+                decision: .uncertain(outcome),
+                rankResult: rankResult,
+                rawFastCandidates: rawFastCandidates,
+                rankContext: rankContext,
+                isStrongImmediateAnswer: false,
+                manualAlternatives: manualAlts
+            )
+        }
+    }
+
     static func resolve(before rawBefore: String, after: String, startsAtFieldStart: Bool,
                         endsAtFieldEnd: Bool = true, trigger: Trigger,
                         index: @autoclosure () -> WordCompletionIndex,
@@ -927,6 +1471,7 @@ enum PredictionDecision {
                         personal: @autoclosure () -> PersonalPredictionHistory? = nil,
                         preparedNextWord: String? = nil,
                         dictionaryCompletion: ((String) -> String?)? = nil,
+                        morphology: RussianMorphology? = nil,
                         policy: Policy = .legacy,
                         guards: GuardContext = .automatic) -> Choice {
         evaluate(
@@ -935,7 +1480,7 @@ enum PredictionDecision {
             index: index(), next: next(), references: references(),
             useFieldReferences: useFieldReferences, replySuffix: replySuffix,
             personal: personal(), preparedNextWord: preparedNextWord,
-            dictionaryCompletion: dictionaryCompletion,
+            dictionaryCompletion: dictionaryCompletion, morphology: morphology,
             policy: policy, guards: guards
         ).choice
     }
