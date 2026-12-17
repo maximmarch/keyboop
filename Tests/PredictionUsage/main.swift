@@ -528,3 +528,87 @@ let benchElapsedMS = (ProcessInfo.processInfo.systemUptime - benchStart) * 1000
 precondition(benchElapsedMS < 100, "200 telemetry cycles must enqueue non-blockingly on input thread (\(benchElapsedMS) ms)")
 _ = waitSnapshot(benchStore)
 print(String(format: "PASS: Task 1.2 telemetry lifecycle, multi-source, cross-period undo, storage edge cases, privacy (200 ops queued in %.2f ms)", benchElapsedMS))
+
+// MARK: - Stage 4.5 Section 14: Real ExperimentProfile, per-1k-char denominator, stability metrics & A/B isolation
+do {
+    let suiteName = "KeyboopTelemetryProfileTests." + UUID().uuidString
+    let testDefaults = UserDefaults(suiteName: suiteName)!
+    defer { testDefaults.removePersistentDomain(forName: suiteName) }
+
+    // 1. ExperimentProfile.resolve MUST reflect actual active policy mode (never hardcoded baseline062).
+    precondition(Telemetry.ExperimentProfile.resolve(defaults: testDefaults, environment: [:]) == .baseline062)
+    precondition(Telemetry.ExperimentProfile.resolve(defaults: testDefaults, environment: [
+        "KEYBOOP_PREDICTION_POLICY_MODE": "weightedConfidence"
+    ]) == .weightedConfidence)
+    precondition(Telemetry.ExperimentProfile.resolve(defaults: testDefaults, environment: [
+        "KEYBOOP_PREDICTION_POLICY_MODE": "unifiedRanker"
+    ]) == .unifiedRanker)
+    precondition(Telemetry.ExperimentProfile.resolve(defaults: testDefaults, environment: [
+        "KEYBOOP_PREDICTION_POLICY_MODE": "unifiedRanker",
+        "KEYBOOP_PREDICTION_ENABLE_MORPHOLOGY": "0"
+    ]) == .unifiedNoMorph)
+    precondition(Telemetry.ExperimentProfile.resolve(defaults: testDefaults, environment: [
+        "KEYBOOP_PREDICTION_POLICY_MODE": "unifiedRanker",
+        "KEYBOOP_PREDICTION_ENABLE_UTILITY": "false"
+    ]) == .unifiedNoUtility)
+
+    let cfg = Telemetry.ExperimentConfigSnapshot.resolve(
+        defaults: testDefaults,
+        environment: [
+            "KEYBOOP_PREDICTION_POLICY_MODE": "unifiedRanker",
+            "KEYBOOP_PREDICTION_EXPERIMENT_ID": "ab-exp-45"
+        ]
+    )
+    precondition(cfg.policyMode == "unifiedRanker" && cfg.experimentID == "ab-exp-45" && cfg.algorithmVersion == "stage4.5")
+
+    // 2. Application Support isolation: dev & custom experimental bundle IDs NEVER touch production "Keyboop".
+    precondition(PredictionUsageStore.appSupportFolderName(bundleID: "ru.keyboop.app", environment: [:]) == "Keyboop")
+    precondition(PredictionUsageStore.appSupportFolderName(bundleID: "ru.keyboop.app.dev", environment: [:]) == "Keyboop-Dev")
+    precondition(PredictionUsageStore.appSupportFolderName(bundleID: "ru.keyboop.app.exp1", environment: [:]) == "Keyboop-ru.keyboop.app.exp1")
+
+    // 3. Per-1,000-char denominator (typed + accepted - undone) and stability metrics (replacements, staleIgnored, cancels)
+    //    while keeping prediction-usage-v1.json 100% backward compatible!
+    let isoDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: isoDir) }
+    let isoStore = PredictionUsageStore(directory: isoDir, build: Usage.Build(id: "sec14-build", version: "0.6.2"))
+    let isoTracker = Telemetry.SessionTracker(store: isoStore)
+
+    // Record 995 physical typed RU chars + 1 accepted 6-char suggestion (saved=5, inserted=6 -> effective=1001? Wait: let's test undo subtraction too!)
+    isoTracker.recordTypedCharacters(count: 994, language: .ru)
+    let c1 = isoTracker.beginOpportunity(task: .completion, trigger: .auto, language: .ru,
+                                         profile: .unifiedRanker, model: .builtInQwen3_0_6B, keyUptime: 10.0)
+    _ = isoTracker.recordShow(correlationID: c1, language: .ru, task: .completion, trigger: .auto,
+                              attribution: Telemetry.Source.attribute([.frequencyDict])!,
+                              displayedSuffix: "ение", shownUptime: 10.05, v1Language: .ru)
+    let tok1 = isoTracker.recordAcceptConfirmed(correlationID: c1, saved: 5, acceptedUptime: 10.2, v1Language: .ru)
+    precondition(tok1 != nil)
+
+    // Record a second accept that gets undone immediately (its chars must be excluded from denominator!).
+    let c2 = isoTracker.beginOpportunity(task: .completion, trigger: .auto, language: .ru,
+                                         profile: .unifiedRanker, model: .builtInQwen3_0_6B, keyUptime: 11.0)
+    _ = isoTracker.recordShow(correlationID: c2, language: .ru, task: .completion, trigger: .auto,
+                              attribution: Telemetry.Source.attribute([.localModel])!,
+                              displayedSuffix: "связь", shownUptime: 11.08, v1Language: .ru)
+    let tok2 = isoTracker.recordAcceptConfirmed(correlationID: c2, saved: 4, acceptedUptime: 11.2, v1Language: .ru)!
+    _ = isoTracker.recordUndo(token: tok2, undoUptime: 11.5)
+
+    // Record stability metrics (1 replacement, 2 staleIgnored, 3 cancels).
+    let stabKey = Telemetry.SliceKey(language: .ru, task: .completion, trigger: .auto,
+                                     source: .localModel, profile: .unifiedRanker, model: .builtInQwen3_0_6B)
+    isoTracker.recordStability(key: stabKey, replacements: 1, staleIgnored: 2, cancels: 3)
+
+    let snap = waitSnapshot(isoStore)
+    guard case let .available(period) = snap.breakdown(for: "sec14-build") else {
+        preconditionFailure("Expected available breakdown for sec14-build")
+    }
+    // Denominator: 994 typed + 6 accepted (saved 5 + 1) + 5 accepted (saved 4 + 1) - 5 undone = 1000 effective chars!
+    precondition(period.effectiveChars(for: .ru) == 1000, "Expected 1000 effective RU chars, got \(period.effectiveChars(for: .ru))")
+    precondition(abs((period.showsPer1kChars(for: .ru) ?? -1) - 2.0) < 1e-6, "Expected 2.0 shows/1k chars")
+    let localSlice = period.slices.first(where: { $0.key == stabKey })?.metrics
+    precondition(localSlice?.replacements == 1 && localSlice?.staleIgnored == 2 && localSlice?.cancels == 3,
+                 "Stability metrics should persist cleanly")
+    // Verify prediction-usage-v1.json still decodes cleanly via legacy PredictionUsageStore.read!
+    let v1Rows = try PredictionUsageStore.read(isoDir.appendingPathComponent(PredictionUsageStore.filename))
+    precondition(v1Rows.count == 1 && v1Rows[0].ru.shown == 2 && v1Rows[0].ru.accepted == 2 && v1Rows[0].ru.undone == 1)
+    print("PASS: Stage 4.5 Section 14 telemetry profile, per-1k-char denominator, stability metrics & A/B isolation")
+}

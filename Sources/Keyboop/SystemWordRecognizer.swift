@@ -35,8 +35,18 @@ struct SystemWordQuery: Hashable {
             if completions.contains(where: { WordCompletionIndex.key($0).hasPrefix(key) }) { return .prefix }
         }
         guard word == key, key.count >= 4, let guesses else { return .unknown }
+        // Multi-word fused guess (e.g. "добрый день" for "добрыйдень", "see you soon" for "seeyousoon").
+        let isASCII = key.utf8.first.map { $0 < 128 }
+        for guess in guesses {
+            let parts = guess.split(separator: " ").map { WordCompletionIndex.key(String($0)) }
+            if parts.count >= 2,
+               parts.allSatisfy({ WordCompletionIndex.isWord($0) && $0.utf8.first.map { $0 < 128 } == isASCII }),
+               parts.joined() == key {
+                return .likelyTypo
+            }
+        }
         let close = Set(guesses.lazy.map(WordCompletionIndex.key).filter {
-            WordCompletionIndex.isWord($0) && $0.utf8.first.map { $0 < 128 } == key.utf8.first.map { $0 < 128 } &&
+            WordCompletionIndex.isWord($0) && $0.utf8.first.map { $0 < 128 } == isASCII &&
                 !$0.hasPrefix(key) && SymmetricDeleteIndex.isOneEdit(key, $0)
         })
         return close.count == 1 ? .likelyTypo : .unknown

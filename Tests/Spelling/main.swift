@@ -103,4 +103,10 @@ precondition(confidentPersonal.systemQuery(before: "мак", startsAtFieldStart:
 precondition(alreadyForbidden.systemQuery(before: "макет", startsAtFieldStart: true) == nil)
 precondition(uncertainCompletion.systemQuery(before: "макет", startsAtFieldStart: true) == full)
 precondition(uncertainNext.systemQuery(before: "Пришлю makte ", startsAtFieldStart: true) == typo)
+
+// Fused multi-word guesses (e.g. "добрый день" for "добрыйдень", "see you soon" for "seeyousoon")
+let fusedRu = SystemWordQuery("добрыйдень", mode: .completion)!
+precondition(fusedRu.assess(spelled: false, completions: [], guesses: ["добрый день"]) == .likelyTypo)
+let fusedEn = SystemWordQuery("seeyousoon", mode: .previous)!
+precondition(fusedEn.assess(spelled: false, completions: [], guesses: ["see you soon"]) == .likelyTypo)
 print("System spelling, timeout/cache and symmetric delete tests passed")

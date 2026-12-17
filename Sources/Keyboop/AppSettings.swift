@@ -53,6 +53,38 @@ extension Notification.Name {
 /// Настройки в UserDefaults.
 final class AppSettings {
     static let shared = AppSettings()
+    static let productionBundleID = "ru.keyboop.app"
+
+    static var isDevelopmentOrExperimentalBuild: Bool {
+        guard let bid = Bundle.main.bundleIdentifier, !bid.isEmpty else { return false }
+        return bid != productionBundleID
+    }
+
+    /// Bundle-ID-scoped Application Support folder name so dev/experimental builds never
+    /// read or overwrite production `~/Library/Application Support/Keyboop/` user data.
+    static func appSupportFolderName(
+        bundleID: String? = Bundle.main.bundleIdentifier,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String {
+        if let override = environment["KEYBOOP_DATA_DIR_NAME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty, !override.contains("/"), !override.contains("..") {
+            return override
+        }
+        guard let bundleID, !bundleID.isEmpty, bundleID != productionBundleID else {
+            return "Keyboop"
+        }
+        if bundleID == "ru.keyboop.app.dev" {
+            return "Keyboop-Dev"
+        }
+        let safe = bundleID.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "-", options: .regularExpression)
+        return "Keyboop-\(safe)"
+    }
+
+    static var appSupportDirectoryURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(appSupportFolderName(), isDirectory: true)
+    }
+
     private let d = UserDefaults.standard
 
     private enum Key {

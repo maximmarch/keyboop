@@ -101,19 +101,145 @@ enum PredictionRanker {
     struct ModelScore: Equatable, Hashable, Sendable {
         let calibratedProbability: Double?
         let logProbability: Double?
+        let meanLogProb: Double?
+        let lengthNormalizedProb: Double?
+        let firstContentTokenProb: Double?
+        let minTokenProb: Double?
+        let tokenCount: Int?
+        let marginOverSecond: Double?
         let latencyMS: Double?
         let profile: String?
 
         init(
             calibratedProbability: Double? = nil,
             logProbability: Double? = nil,
+            meanLogProb: Double? = nil,
+            lengthNormalizedProb: Double? = nil,
+            firstContentTokenProb: Double? = nil,
+            minTokenProb: Double? = nil,
+            tokenCount: Int? = nil,
+            marginOverSecond: Double? = nil,
             latencyMS: Double? = nil,
             profile: String? = nil
         ) {
             self.calibratedProbability = calibratedProbability
             self.logProbability = logProbability
+            self.meanLogProb = meanLogProb ?? logProbability
+            self.lengthNormalizedProb = lengthNormalizedProb
+            self.firstContentTokenProb = firstContentTokenProb
+            self.minTokenProb = minTokenProb
+            self.tokenCount = tokenCount
+            self.marginOverSecond = marginOverSecond
             self.latencyMS = latencyMS
             self.profile = profile
+        }
+
+        /// Shared model-aware calibration from real token logprobs.
+        /// Never invents a fake probability when logprobs are missing or invalid.
+        static func calibrated(
+            meanLogProb: Double?,
+            firstContentTokenProb: Double? = nil,
+            minTokenProb: Double? = nil,
+            tokenCount: Int? = nil,
+            marginOverSecond: Double? = nil,
+            modelID: String?,
+            task: Task,
+            confidenceThreshold: Double? = nil,
+            latencyMS: Double? = nil,
+            profile: String? = nil
+        ) -> ModelScore {
+            guard let meanLP = meanLogProb, meanLP.isFinite, meanLP <= 0 else {
+                return ModelScore(
+                    calibratedProbability: nil,
+                    logProbability: nil,
+                    meanLogProb: nil,
+                    lengthNormalizedProb: nil,
+                    firstContentTokenProb: nil,
+                    minTokenProb: nil,
+                    tokenCount: tokenCount,
+                    marginOverSecond: nil,
+                    latencyMS: latencyMS,
+                    profile: profile
+                )
+            }
+            if let tokenCount, tokenCount <= 0 {
+                return ModelScore(
+                    calibratedProbability: nil,
+                    logProbability: nil,
+                    meanLogProb: nil,
+                    lengthNormalizedProb: nil,
+                    firstContentTokenProb: nil,
+                    minTokenProb: nil,
+                    tokenCount: 0,
+                    marginOverSecond: nil,
+                    latencyMS: latencyMS,
+                    profile: profile
+                )
+            }
+            let lengthNorm = min(1.0, max(0.0, exp(min(0.0, meanLP))))
+            let cleanFirst = firstContentTokenProb.flatMap { $0.isFinite ? min(1.0, max(0.0, $0)) : nil }
+            let cleanMin = minTokenProb.flatMap { $0.isFinite ? min(1.0, max(0.0, $0)) : nil }
+            let cleanMargin = marginOverSecond.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+
+            let blended: Double
+            switch (cleanFirst, cleanMin) {
+            case let (f?, m?):
+                blended = 0.70 * lengthNorm + 0.15 * f + 0.15 * m
+            case let (f?, nil):
+                blended = 0.80 * lengthNorm + 0.20 * f
+            case let (nil, m?):
+                blended = 0.80 * lengthNorm + 0.20 * m
+            case (nil, nil):
+                blended = lengthNorm
+            }
+
+            let threshold = min(0.98, max(0.05, confidenceThreshold ?? defaultThreshold(modelID: modelID, task: task)))
+            // Smooth monotonic calibration anchored at `threshold` -> 0.50:
+            // - Below threshold: compressed into [0.0, 0.50) so weak model outputs never displace strong dictionary candidates.
+            // - Above threshold: rises smoothly into [0.50, 0.94] preserving strict ranking order across distinct logprobs.
+            let baseCalibrated: Double
+            if blended <= threshold {
+                let ratio = blended / threshold
+                baseCalibrated = 0.50 * pow(ratio, 1.35)
+            } else {
+                let above = (blended - threshold) / max(1e-6, 1.0 - threshold)
+                baseCalibrated = 0.50 + 0.44 * pow(above, 0.85)
+            }
+            let marginBoost: Double
+            if let cleanMargin {
+                // Logprob gap of ~2.0+ nats (~7x odds over 2nd token) adds up to +0.04.
+                marginBoost = 0.04 * min(1.0, cleanMargin / 2.0)
+            } else {
+                marginBoost = 0.0
+            }
+            let finalCalibrated = min(0.98, max(0.0, baseCalibrated + marginBoost))
+            return ModelScore(
+                calibratedProbability: finalCalibrated,
+                logProbability: meanLP,
+                meanLogProb: meanLP,
+                lengthNormalizedProb: lengthNorm,
+                firstContentTokenProb: cleanFirst,
+                minTokenProb: cleanMin,
+                tokenCount: tokenCount,
+                marginOverSecond: cleanMargin,
+                latencyMS: latencyMS,
+                profile: profile
+            )
+        }
+
+        private static func defaultThreshold(modelID: String?, task: Task) -> Double {
+            switch modelID {
+            case "qwen3-0.6b-base":
+                return task == .completion ? 0.44 : 0.65
+            case "qwen3-1.7b-base":
+                return task == .completion ? 0.57 : 0.54
+            case "qwen3.5-0.8b-base":
+                return task == .completion ? 0.35 : 0.55
+            case "gemma-4-e2b-it":
+                return task == .completion ? 0.95 : 0.93
+            default:
+                return task == .completion ? 0.55 : 0.65
+            }
         }
 
         /// Clamped [0, 1] effective score, safe against NaN / Infinity.
@@ -121,7 +247,7 @@ enum PredictionRanker {
             if let p = calibratedProbability, p.isFinite {
                 return min(1.0, max(0.0, p))
             }
-            if let lp = logProbability, lp.isFinite {
+            if let lp = meanLogProb ?? logProbability, lp.isFinite, lp <= 0 {
                 return min(1.0, max(0.0, exp(min(0.0, lp))))
             }
             return nil

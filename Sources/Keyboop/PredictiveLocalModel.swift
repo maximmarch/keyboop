@@ -8,12 +8,46 @@ final class PredictiveLocalModel {
         case failed(String)
     }
 
-    struct Confidence: Equatable {
+    struct TokenMetrics: Equatable, Hashable, Sendable {
+        let meanLogProb: Double
+        let lengthNormalizedProb: Double
+        let firstContentTokenProb: Double
+        let minTokenProb: Double
+        let tokenCount: Int
+        let marginOverSecond: Double?
+    }
+
+    enum ScoredEvent: Equatable {
+        case partial(String, TokenMetrics)
+        case finished(String?, TokenMetrics?)
+        case failed(String)
+    }
+
+    enum PolicyKind: String, Equatable, Hashable, Sendable, CaseIterable {
+        case legacy
+        case weightedConfidence
+        case unifiedRanker
+    }
+
+    enum TaskKind: String, Equatable, Hashable, Sendable, CaseIterable {
+        case completion
+        case nextWord
+        case infill
+    }
+
+    enum LanguageKind: String, Equatable, Hashable, Sendable, CaseIterable {
+        case ru, en, mixed, other
+    }
+
+    struct Confidence: Equatable, Hashable, Sendable {
         let completion: Double
         let nextWord: Double
 
         static let baseline = Self(completion: 0.08, nextWord: 0.15)
         static let qwen3 = Self(completion: 0.16, nextWord: 0.15)
+        /// Safe conservative fallback for unknown/custom/imported models in experimental modes.
+        /// Never silently applies another model's thresholds or loose legacy baseline.
+        static let conservativeFallback = Self(completion: 0.55, nextWord: 0.65)
         static func forModel(_ modelID: String?) -> Self {
             modelID == "qwen3-0.6b-base" ? .qwen3 : .baseline
         }
@@ -24,6 +58,8 @@ final class PredictiveLocalModel {
             switch modelID {
             case "qwen3-0.6b-base":
                 return Self(completion: 0.44, nextWord: 0.65)
+            case "qwen3-1.7b-base":
+                return Self(completion: 0.57, nextWord: 0.54)
             case "qwen3.5-0.8b-base":
                 return Self(completion: 0.35, nextWord: 0.55)
             case "gemma-4-e2b-it":
@@ -41,6 +77,109 @@ final class PredictiveLocalModel {
         func accepts(_ meanLogProbability: Double, completing: Bool, firstWord: Bool) -> Bool {
             let minimum = firstWord ? (completing ? completion : nextWord) : 0.22
             return meanLogProbability >= log(minimum)
+        }
+    }
+
+    /// Telemetry-safe description of the resolved confidence profile (contains zero user text).
+    struct ActiveConfidenceProfile: Equatable, Hashable, Sendable {
+        let profileID: String
+        let modelID: String?
+        let policyKind: PolicyKind
+        let task: TaskKind
+        let language: LanguageKind
+        let confidence: Confidence
+        let activeThreshold: Double
+        let isCalibrated: Bool
+        let isConservativeFallback: Bool
+    }
+
+    /// Single unified confidence profile resolver shared across all live prediction paths.
+    enum ConfidenceProfileResolver {
+        static func resolve(
+            modelID: String?,
+            policyKind: PolicyKind,
+            task: TaskKind,
+            language: LanguageKind = .other
+        ) -> ActiveConfidenceProfile {
+            if policyKind == .legacy {
+                let conf = Confidence.forModel(modelID)
+                let id = modelID == "qwen3-0.6b-base" ? "legacy-qwen3-0.6b-base" : "legacy-baseline"
+                let threshold = task == .completion ? conf.completion : conf.nextWord
+                return ActiveConfidenceProfile(
+                    profileID: id,
+                    modelID: sanitizeModelID(modelID),
+                    policyKind: policyKind,
+                    task: task,
+                    language: language,
+                    confidence: conf,
+                    activeThreshold: threshold,
+                    isCalibrated: false,
+                    isConservativeFallback: false
+                )
+            }
+
+            let conf: Confidence
+            let id: String
+            let fallback: Bool
+            switch modelID {
+            case "qwen3-0.6b-base":
+                conf = Confidence(completion: 0.44, nextWord: 0.65)
+                id = "calibrated-qwen3-0.6b-base"
+                fallback = false
+            case "qwen3-1.7b-base":
+                conf = Confidence(completion: 0.57, nextWord: 0.54)
+                id = "calibrated-qwen3-1.7b-base"
+                fallback = false
+            case "qwen3.5-0.8b-base":
+                conf = Confidence(completion: 0.35, nextWord: 0.55)
+                id = "calibrated-qwen3.5-0.8b-base"
+                fallback = false
+            case "gemma-4-e2b-it":
+                conf = Confidence(completion: 0.95, nextWord: 0.93)
+                id = "calibrated-gemma-4-e2b-it"
+                fallback = false
+            default:
+                conf = .conservativeFallback
+                id = "calibrated-conservative-fallback"
+                fallback = true
+            }
+            let threshold = task == .completion ? conf.completion : conf.nextWord
+            return ActiveConfidenceProfile(
+                profileID: id,
+                modelID: sanitizeModelID(modelID),
+                policyKind: policyKind,
+                task: task,
+                language: language,
+                confidence: conf,
+                activeThreshold: threshold,
+                isCalibrated: true,
+                isConservativeFallback: fallback
+            )
+        }
+
+        static func resolve(
+            modelID: String?,
+            policyRawValue: String,
+            task: TaskKind,
+            language: LanguageKind = .other
+        ) -> ActiveConfidenceProfile {
+            resolve(
+                modelID: modelID,
+                policyKind: PolicyKind(rawValue: policyRawValue) ?? .legacy,
+                task: task,
+                language: language
+            )
+        }
+
+        private static func sanitizeModelID(_ modelID: String?) -> String? {
+            guard let modelID, !modelID.isEmpty else { return nil }
+            switch modelID {
+            case "qwen3-0.6b-base", "qwen3-1.7b-base", "qwen3.5-0.8b-base",
+                 "gemma-4-e2b-it", "qwen2.5-1.5b-instruct", "qwen2.5-0.5b-instruct":
+                return modelID
+            default:
+                return "custom"
+            }
         }
     }
 
@@ -63,8 +202,22 @@ final class PredictiveLocalModel {
     func predict(before: String, contextWord: String, completing: Bool, endpoint: URL, apiKey: String?, cacheScope: UUID? = nil,
                  request: WordCompletionRequest, deadline: DispatchTime, confidence: Confidence = .baseline,
                  receive: @escaping (Event) -> Void) {
+        predictScored(before: before, contextWord: contextWord, completing: completing, endpoint: endpoint,
+                      apiKey: apiKey, cacheScope: cacheScope, request: request, deadline: deadline,
+                      confidence: confidence) { event in
+            switch event {
+            case let .partial(text, _): receive(.partial(text))
+            case let .finished(text, _): receive(.finished(text))
+            case let .failed(reason): receive(.failed(reason))
+            }
+        }
+    }
+
+    func predictScored(before: String, contextWord: String, completing: Bool, endpoint: URL, apiKey: String?, cacheScope: UUID? = nil,
+                       request: WordCompletionRequest, deadline: DispatchTime, confidence: Confidence = .baseline,
+                       receive: @escaping (ScoredEvent) -> Void) {
         guard let input = Input(before: before, contextWord: contextWord, completing: completing) else {
-            receive(.finished(nil))
+            receive(.finished(nil, nil))
             return
         }
         stream(.completion(input), endpoint: endpoint, apiKey: apiKey, cacheScope: cacheScope,
@@ -72,9 +225,16 @@ final class PredictiveLocalModel {
     }
 
     func infill(_ context: PredictionPhrase.InfillContext, endpoint: URL, apiKey: String?, cacheScope: UUID? = nil,
-                request: WordCompletionRequest, deadline: DispatchTime, receive: @escaping (Event) -> Void) {
+                request: WordCompletionRequest, deadline: DispatchTime, confidence: Confidence = .baseline,
+                receive: @escaping (Event) -> Void) {
         stream(.infill(context), endpoint: endpoint, apiKey: apiKey, cacheScope: cacheScope,
-               request: request, deadline: deadline, confidence: .baseline, receive: receive)
+               request: request, deadline: deadline, confidence: confidence) { event in
+            switch event {
+            case let .partial(text, _): receive(.partial(text))
+            case let .finished(text, _): receive(.finished(text))
+            case let .failed(reason): receive(.failed(reason))
+            }
+        }
     }
 
     private enum Prompt {
@@ -101,8 +261,8 @@ final class PredictiveLocalModel {
 
     private func stream(_ prompt: Prompt, endpoint: URL, apiKey: String?, cacheScope: UUID?,
                         request: WordCompletionRequest, deadline: DispatchTime, confidence: Confidence,
-                        receive: @escaping (Event) -> Void) {
-        guard !request.isCancelled else { receive(.finished(nil)); return }
+                        receive: @escaping (ScoredEvent) -> Void) {
+        guard !request.isCancelled else { receive(.finished(nil, nil)); return }
         guard DispatchTime.now() < deadline else { receive(.failed("prediction.timeout")); return }
         guard endpoint.scheme == "http", ["127.0.0.1", "::1", "[::1]"].contains(endpoint.host ?? ""),
               endpoint.user == nil, endpoint.password == nil, endpoint.query == nil, endpoint.fragment == nil else {
@@ -122,7 +282,7 @@ final class PredictiveLocalModel {
         var body = prompt.parameters
         body["stream"] = true
         body["temperature"] = 0
-        body["n_probs"] = 1
+        body["n_probs"] = 2
         body["post_sampling_probs"] = false
         body["cache_prompt"] = cache.reuse
         if key != nil { body["id_slot"] = 0 }
@@ -204,11 +364,21 @@ final class PredictiveLocalModel {
     /// All mutation after registration runs on the serial session delegate queue.
     private final class Stream {
         struct Chunk: Decodable {
-            struct Probability: Decodable { let logprob: Double }
+            struct Probability: Decodable {
+                struct TopLogProb: Decodable { let logprob: Double }
+                let logprob: Double
+                let top_logprobs: [TopLogProb]?
+            }
             let content: String
             let stop: Bool
             let stop_type: String?
             let completion_probabilities: [Probability]?
+        }
+
+        struct TokenScore {
+            let bytes: Range<Int>
+            let logprob: Double
+            let marginOverSecond: Double?
         }
 
         let prompt: Prompt
@@ -216,16 +386,17 @@ final class PredictiveLocalModel {
         let deadline: DispatchTime
         let cache: CacheAccess
         let confidence: Confidence
-        let receive: (Event) -> Void
+        let receive: (ScoredEvent) -> Void
         var pending = Data()
         var generated = ""
-        var scores: [(bytes: Range<Int>, logprob: Double)] = []
+        var scores: [TokenScore] = []
         var visible: String?
+        var visibleMetrics: TokenMetrics?
         var terminal = false
         var confirmedPrompt = false
 
         init(prompt: Prompt, request: WordCompletionRequest, deadline: DispatchTime, cache: CacheAccess,
-             confidence: Confidence, receive: @escaping (Event) -> Void) {
+             confidence: Confidence, receive: @escaping (ScoredEvent) -> Void) {
             self.prompt = prompt
             self.request = request
             self.deadline = deadline
@@ -234,7 +405,7 @@ final class PredictiveLocalModel {
             self.receive = receive
         }
 
-        func finish(_ event: Event) {
+        func finish(_ event: ScoredEvent) {
             guard !terminal else { return }
             terminal = true
             receive(event)
@@ -244,10 +415,18 @@ final class PredictiveLocalModel {
             let start = generated.utf8.count
             if !chunk.content.isEmpty {
                 guard start + chunk.content.utf8.count <= 512,
-                      let score = chunk.completion_probabilities?.first?.logprob,
-                      score.isFinite, score <= 0 else { finish(.failed("prediction.invalidResponse")); return }
+                      let firstProb = chunk.completion_probabilities?.first,
+                      firstProb.logprob.isFinite, firstProb.logprob <= 0 else { finish(.failed("prediction.invalidResponse")); return }
+                let margin: Double?
+                if let top = firstProb.top_logprobs, top.count >= 2,
+                   top[0].logprob.isFinite, top[1].logprob.isFinite,
+                   top[0].logprob <= 0, top[1].logprob <= 0 {
+                    margin = max(0.0, top[0].logprob - top[1].logprob)
+                } else {
+                    margin = nil
+                }
                 generated += chunk.content
-                scores.append((start..<generated.utf8.count, score))
+                scores.append(TokenScore(bytes: start..<generated.utf8.count, logprob: firstProb.logprob, marginOverSecond: margin))
             }
             let complete = chunk.stop && ["eos", "word"].contains(chunk.stop_type)
             switch prompt {
@@ -258,20 +437,43 @@ final class PredictiveLocalModel {
             }
         }
 
+        private static func computeMetrics(from relevant: [TokenScore]) -> TokenMetrics? {
+            guard !relevant.isEmpty else { return nil }
+            var sumLogProb = 0.0
+            var minLogProb = Double.infinity
+            for item in relevant {
+                guard item.logprob.isFinite, item.logprob <= 0 else { return nil }
+                sumLogProb += item.logprob
+                if item.logprob < minLogProb { minLogProb = item.logprob }
+            }
+            let meanLP = sumLogProb / Double(relevant.count)
+            let lengthNormProb = exp(min(0.0, meanLP))
+            let firstProb = exp(min(0.0, relevant[0].logprob))
+            let minProb = exp(min(0.0, minLogProb))
+            return TokenMetrics(
+                meanLogProb: meanLP,
+                lengthNormalizedProb: lengthNormProb,
+                firstContentTokenProb: firstProb,
+                minTokenProb: minProb,
+                tokenCount: relevant.count,
+                marginOverSecond: relevant[0].marginOverSecond
+            )
+        }
+
         private func finishInfill(_ context: PredictionPhrase.InfillContext, complete: Bool) {
             let word = String(generated.drop(while: { $0 == " " }))
             let start = generated.utf8.count - word.utf8.count
-            let scores = scores.filter { $0.bytes.overlaps(start..<generated.utf8.count) }
-            guard complete, context.edit(for: word) != nil, !scores.isEmpty,
-                  confidence.accepts(scores.reduce(0) { $0 + $1.logprob } / Double(scores.count),
-                                     completing: false, firstWord: true) else { finish(.finished(nil)); return }
-            finish(.finished(word))
+            let relevant = scores.filter { $0.bytes.overlaps(start..<generated.utf8.count) }
+            guard complete, context.edit(for: word) != nil,
+                  let metrics = Self.computeMetrics(from: relevant),
+                  confidence.accepts(metrics.meanLogProb, completing: false, firstWord: true) else { finish(.finished(nil, nil)); return }
+            finish(.finished(word, metrics))
         }
 
         private func consumeCompletion(_ input: Input, complete: Bool, stopped: Bool) {
             guard generated.hasPrefix(input.replay) else {
                 if !input.replay.hasPrefix(generated) { finish(.failed("prediction.invalidResponse")) }
-                else if stopped { finish(.finished(nil)) }
+                else if stopped { finish(.finished(nil, nil)) }
                 return
             }
             let suffix = generated.dropFirst(input.replay.count)
@@ -279,6 +481,7 @@ final class PredictiveLocalModel {
             let completeWords = complete ? words[...] : words.dropLast()
             var parts: [String] = []
             var offset = input.replay.utf8.count
+            var acceptedEnd = offset
             for word in completeWords {
                 let key = WordCompletionIndex.key(String(word))
                 // A clean boundary immediately after the typed stem is an abstention.
@@ -299,15 +502,25 @@ final class PredictiveLocalModel {
                 guard confidence.accepts(meanLogProbability, completing: input.completing, firstWord: parts.isEmpty) else { break }
                 let uppercaseSuffix = parts.isEmpty && input.completing && input.contextWord == input.contextWord.uppercased()
                 parts.append(uppercaseSuffix ? key.uppercased() : String(word))
+                acceptedEnd = span.upperBound
                 offset = span.upperBound + 1
             }
             let phrase = parts.joined(separator: " ")
             if phrase.count >= 2, phrase != visible {
-                visible = phrase
-                if !stopped { receive(.partial(phrase)) }
+                let phraseSpan = input.replay.utf8.count..<acceptedEnd
+                let phraseScores = scores.filter { $0.bytes.overlaps(phraseSpan) }
+                if let metrics = Self.computeMetrics(from: phraseScores) {
+                    visible = phrase
+                    visibleMetrics = metrics
+                    if !stopped { receive(.partial(phrase, metrics)) }
+                }
             }
             if stopped || parts.count < completeWords.count {
-                finish(visible.map { .finished($0) } ?? .failed("prediction.lowConfidence"))
+                if let visible, let visibleMetrics {
+                    finish(.finished(visible, visibleMetrics))
+                } else {
+                    finish(.failed("prediction.lowConfidence"))
+                }
             }
         }
     }
@@ -383,8 +596,8 @@ final class PredictiveLocalModel {
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
             guard let stream = lock.withLock({ streams.removeValue(forKey: task.taskIdentifier) }),
                   !stream.terminal else { return }
-            if stream.request.isCancelled { stream.finish(.finished(nil)) }
-            else if let visible = stream.visible { stream.finish(.finished(visible)) }
+            if stream.request.isCancelled { stream.finish(.finished(nil, nil)) }
+            else if let visible = stream.visible, let metrics = stream.visibleMetrics { stream.finish(.finished(visible, metrics)) }
             else if DispatchTime.now() >= stream.deadline { stream.finish(.failed("prediction.timeout")) }
             else { stream.finish(.failed(error == nil ? "prediction.invalidResponse" : "prediction.unavailable")) }
         }

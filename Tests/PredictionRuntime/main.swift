@@ -723,4 +723,118 @@ do {
 
     assertDictationUntouched("final safety verification")
     print("Stage 3.1 safety checks: incomplete file, wrong SHA-256, incompatible format, wrong arch, start failure, resource failure and dictation isolation passed")
+
+    // MARK: - Stage 4.5 Section 2: Unified ConfidenceProfileResolver TDD Tests
+    do {
+        let legacyQwen06 = PredictiveLocalModel.ConfidenceProfileResolver.resolve(
+            modelID: "qwen3-0.6b-base", policyKind: .legacy, task: .completion, language: .ru
+        )
+        precondition(legacyQwen06.confidence == .qwen3 && !legacyQwen06.isCalibrated && legacyQwen06.profileID == "legacy-qwen3-0.6b-base")
+        let legacyQwen17 = PredictiveLocalModel.ConfidenceProfileResolver.resolve(
+            modelID: "qwen3-1.7b-base", policyKind: .legacy, task: .nextWord, language: .ru
+        )
+        precondition(legacyQwen17.confidence == .baseline && !legacyQwen17.isCalibrated && legacyQwen17.profileID == "legacy-baseline")
+
+        let expQwen06Comp = PredictiveLocalModel.ConfidenceProfileResolver.resolve(
+            modelID: "qwen3-0.6b-base", policyKind: .unifiedRanker, task: .completion, language: .ru
+        )
+        precondition(expQwen06Comp.confidence == PredictiveLocalModel.Confidence(completion: 0.44, nextWord: 0.65))
+        precondition(expQwen06Comp.activeThreshold == 0.44 && expQwen06Comp.isCalibrated && !expQwen06Comp.isConservativeFallback)
+        precondition(expQwen06Comp.profileID == "calibrated-qwen3-0.6b-base")
+
+        let expQwen06Next = PredictiveLocalModel.ConfidenceProfileResolver.resolve(
+            modelID: "qwen3-0.6b-base", policyKind: .weightedConfidence, task: .nextWord, language: .en
+        )
+        precondition(expQwen06Next.activeThreshold == 0.65 && expQwen06Next.isCalibrated)
+
+        let expQwen17Comp = PredictiveLocalModel.ConfidenceProfileResolver.resolve(
+            modelID: "qwen3-1.7b-base", policyKind: .unifiedRanker, task: .completion, language: .ru
+        )
+        precondition(expQwen17Comp.confidence == PredictiveLocalModel.Confidence(completion: 0.57, nextWord: 0.54))
+        precondition(expQwen17Comp.activeThreshold == 0.57 && expQwen17Comp.profileID == "calibrated-qwen3-1.7b-base")
+
+        let expUnknown = PredictiveLocalModel.ConfidenceProfileResolver.resolve(
+            modelID: "gguf-deadbeef", policyKind: .unifiedRanker, task: .nextWord, language: .ru
+        )
+        precondition(expUnknown.isCalibrated && expUnknown.isConservativeFallback)
+        precondition(expUnknown.confidence == .conservativeFallback)
+        precondition(expUnknown.confidence != .baseline && expUnknown.confidence != expQwen06Comp.confidence)
+        precondition(expUnknown.profileID == "calibrated-conservative-fallback")
+
+        // Verify resolved calibrated threshold is actually enforced on stream: p=0.30 passes legacy (.qwen3=0.16)
+        // but fails unifiedRanker calibrated qwen3-0.6b-base (0.44)!
+        let p30Body = Data("data: {\"content\":\" согласова\",\"stop\":false,\"completion_probabilities\":[{\"logprob\":-0.05}]}\n\ndata: {\"content\":\"ния\",\"stop\":true,\"stop_type\":\"eos\",\"completion_probabilities\":[{\"logprob\":\(log(0.30))}]}\n\n".utf8)
+        let p30Endpoint = mockEndpoint(18210, .status(200, body: p30Body))
+        let legacyRes = await runPredict(endpoint: p30Endpoint, before: "после согласова", contextWord: "согласова",
+                                         completing: true, confidence: legacyQwen06.confidence, deadline: .now() + .seconds(2))
+        precondition(legacyRes == [.finished("ния")], "Legacy qwen3 should accept p=0.30, got \(legacyRes)")
+        let calibratedRes = await runPredict(endpoint: p30Endpoint, before: "после согласова", contextWord: "согласова",
+                                             completing: true, confidence: expQwen06Comp.confidence, deadline: .now() + .seconds(2))
+        precondition(calibratedRes == [.failed("prediction.lowConfidence")], "Calibrated qwen3 should reject p=0.30, got \(calibratedRes)")
+        print("Stage 4.5 Section 2: ConfidenceProfileResolver checks passed")
+    }
+
+    // MARK: - Stage 4.5 Section 3: Real TokenMetrics streaming from PredictiveLocalModel
+    do {
+        let lp1 = log(0.80)
+        let lp2 = log(0.50)
+        let twoTokenBody = Data("data: {\"content\":\" согласова\",\"stop\":false,\"completion_probabilities\":[{\"logprob\":-0.02}]}\n\ndata: {\"content\":\"ни\",\"stop\":false,\"completion_probabilities\":[{\"logprob\":\(lp1),\"top_logprobs\":[{\"logprob\":\(lp1)},{\"logprob\":\(log(0.15))}]}]}\n\ndata: {\"content\":\"я\",\"stop\":true,\"stop_type\":\"eos\",\"completion_probabilities\":[{\"logprob\":\(lp2)}]}\n\n".utf8)
+        let ep = mockEndpoint(18211, .status(200, body: twoTokenBody))
+        let scoredEvents: [PredictiveLocalModel.ScoredEvent] = await withCheckedContinuation { continuation in
+            let req = WordCompletionRequest()
+            var collected: [PredictiveLocalModel.ScoredEvent] = []
+            let lock = NSLock()
+            client.predictScored(before: "после согласова", contextWord: "согласова", completing: true,
+                                 endpoint: ep, apiKey: nil, request: req, deadline: .now() + .seconds(2),
+                                 confidence: .baseline) { ev in
+                lock.lock()
+                collected.append(ev)
+                let done: Bool
+                switch ev {
+                case .finished, .failed: done = true
+                case .partial: done = false
+                }
+                let snapshot = collected
+                lock.unlock()
+                if done { continuation.resume(returning: snapshot) }
+            }
+        }
+        guard case let .finished(text?, metrics?) = scoredEvents.last else {
+            preconditionFailure("Expected finished scored event, got \(scoredEvents)")
+        }
+        precondition(text == "ния")
+        let expectedMean = (lp1 + lp2) / 2.0
+        precondition(abs(metrics.meanLogProb - expectedMean) < 1e-6)
+        precondition(abs(metrics.lengthNormalizedProb - exp(expectedMean)) < 1e-6)
+        precondition(abs(metrics.firstContentTokenProb - 0.80) < 1e-6)
+        precondition(abs(metrics.minTokenProb - 0.50) < 1e-6)
+        precondition(metrics.tokenCount == 2)
+        precondition(metrics.marginOverSecond != nil && abs(metrics.marginOverSecond! - (lp1 - log(0.15))) < 1e-6)
+        print("Stage 4.5 Section 3: PredictiveLocalModel real TokenMetrics streaming passed")
+    }
+
+    // MARK: - Stage 4.5 Section 4: Managed vs External Server Identity & Generation Race Guard
+    do {
+        let privSuite = "KeyboopPrivTests." + UUID().uuidString
+        let privDefaults = UserDefaults(suiteName: privSuite)!
+        defer { privDefaults.removePersistentDomain(forName: privSuite) }
+        let rt = PredictionRuntime(defaults: privDefaults, directory: temp)
+        rt.setEnabled(true)
+        rt.usesExternalServer = true
+        guard let extConn = rt.connection() else {
+            preconditionFailure("Expected external server connection")
+        }
+        // Arbitrary localhost external server MUST NEVER be marked as managed built-in local server!
+        precondition(!extConn.isManagedBuiltInLocalServer, "External 127.0.0.1:18181 server must NEVER be treated as managed built-in")
+        precondition(rt.isConnectionCurrent(extConn), "Fresh snapshot should be current")
+        let snap1 = rt.routingSnapshot()
+        precondition(snap1.usesExternalServer && !snap1.isManagedBuiltInLocalServer)
+        // Switching server mode bumps generation and invalidates prior connection snapshot!
+        rt.usesExternalServer = false
+        precondition(!rt.isConnectionCurrent(extConn), "Connection snapshot must become stale after switching server mode")
+        let snap2 = rt.routingSnapshot()
+        precondition(snap2.generation != snap1.generation && !snap2.usesExternalServer)
+        rt.shutdown()
+        print("Stage 4.5 Section 4: Managed vs external server identity and generation guard passed")
+    }
 }
