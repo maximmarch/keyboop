@@ -493,10 +493,103 @@ def build_closed_class_parses() -> dict[str, set[tuple[str, int]]]:
             ("чем", CASE_ABLT, NUM_SING, GEN_NEUT, PERSON_3),
             ("чём", CASE_LOCT, NUM_SING, GEN_NEUT, PERSON_3),
         ]),
+        ("себя", [
+            ("себя", CASE_GENT | CASE_ACCS, NUM_BOTH, 0, PERSON_NONE),
+            ("себе", CASE_DATV | CASE_LOCT, NUM_BOTH, 0, PERSON_NONE),
+            ("собой", CASE_ABLT, NUM_BOTH, 0, PERSON_NONE),
+            ("собою", CASE_ABLT, NUM_BOTH, 0, PERSON_NONE),
+        ]),
+        ("никто", [
+            ("никто", CASE_NOMN, NUM_SING, GEN_MASC, PERSON_3),
+            ("никого", CASE_GENT | CASE_ACCS, NUM_SING, GEN_MASC, PERSON_3),
+            ("никому", CASE_DATV, NUM_SING, GEN_MASC, PERSON_3),
+            ("никем", CASE_ABLT, NUM_SING, GEN_MASC, PERSON_3),
+            ("ником", CASE_LOCT, NUM_SING, GEN_MASC, PERSON_3),
+        ]),
+        ("ничто", [
+            ("ничто", CASE_NOMN | CASE_ACCS, NUM_SING, GEN_NEUT, PERSON_3),
+            ("ничего", CASE_GENT, NUM_SING, GEN_NEUT, PERSON_3),
+            ("ничему", CASE_DATV, NUM_SING, GEN_NEUT, PERSON_3),
+            ("ничем", CASE_ABLT, NUM_SING, GEN_NEUT, PERSON_3),
+            ("ничём", CASE_LOCT, NUM_SING, GEN_NEUT, PERSON_3),
+        ]),
     ]
     for lemma, entries in npro_defs:
         for word, cases, num, gen, per in entries:
             out[word].add((lemma, pack_tag(POS_NPRO, cases, num, gen, person=per)))
+
+    # 3b. Cardinal numerals (NUMR) so they are never misparsed as feminine nouns
+    numr_defs = [
+        ("два", [
+            ("два", CASE_NOMN | CASE_ACCS, NUM_PLUR, GEN_MASC | GEN_NEUT),
+            ("две", CASE_NOMN | CASE_ACCS, NUM_PLUR, GEN_FEMN),
+            ("двух", CASE_GENT | CASE_LOCT | CASE_ACCS, NUM_PLUR, 0),
+            ("двум", CASE_DATV, NUM_PLUR, 0),
+            ("двумя", CASE_ABLT, NUM_PLUR, 0),
+        ]),
+        ("оба", [
+            ("оба", CASE_NOMN | CASE_ACCS, NUM_PLUR, GEN_MASC | GEN_NEUT),
+            ("обе", CASE_NOMN | CASE_ACCS, NUM_PLUR, GEN_FEMN),
+            ("обоих", CASE_GENT | CASE_LOCT | CASE_ACCS, NUM_PLUR, GEN_MASC | GEN_NEUT),
+            ("обеих", CASE_GENT | CASE_LOCT | CASE_ACCS, NUM_PLUR, GEN_FEMN),
+            ("обоим", CASE_DATV, NUM_PLUR, GEN_MASC | GEN_NEUT),
+            ("обеим", CASE_DATV, NUM_PLUR, GEN_FEMN),
+            ("обоими", CASE_ABLT, NUM_PLUR, GEN_MASC | GEN_NEUT),
+            ("обеими", CASE_ABLT, NUM_PLUR, GEN_FEMN),
+        ]),
+        ("три", [
+            ("три", CASE_NOMN | CASE_ACCS, NUM_PLUR, 0),
+            ("трёх", CASE_GENT | CASE_LOCT | CASE_ACCS, NUM_PLUR, 0),
+            ("трём", CASE_DATV, NUM_PLUR, 0),
+            ("тремя", CASE_ABLT, NUM_PLUR, 0),
+        ]),
+        ("четыре", [
+            ("четыре", CASE_NOMN | CASE_ACCS, NUM_PLUR, 0),
+            ("четырёх", CASE_GENT | CASE_LOCT | CASE_ACCS, NUM_PLUR, 0),
+            ("четырём", CASE_DATV, NUM_PLUR, 0),
+            ("четырьмя", CASE_ABLT, NUM_PLUR, 0),
+        ]),
+    ]
+    for lemma, entries in numr_defs:
+        for word, cases, num, gen in entries:
+            out[word].add((lemma, pack_tag(POS_NUMR, cases, num, gen)))
+    for lemma, stem in [
+        ("пять", "пят"), ("шесть", "шест"), ("семь", "сем"), ("восемь", "восьм"),
+        ("девять", "девят"), ("десять", "десят"), ("одиннадцать", "одиннадцат"),
+        ("двенадцать", "двенадцат"), ("тринадцать", "тринадцат"), ("четырнадцать", "четырнадцат"),
+        ("пятнадцать", "пятнадцат"), ("шестнадцать", "шестнадцат"), ("семнадцать", "семнадцат"),
+        ("восемнадцать", "восемнадцат"), ("девятнадцать", "девятнадцат"),
+        ("двадцать", "двадцат"), ("тридцать", "тридцат"),
+    ]:
+        add_forms(out, lemma, [
+            (lemma, pack_tag(POS_NUMR, CASE_NOMN | CASE_ACCS, NUM_PLUR)),
+            (stem + "и", pack_tag(POS_NUMR, CASE_GENT | CASE_DATV | CASE_LOCT, NUM_PLUR)),
+            (stem + "ью", pack_tag(POS_NUMR, CASE_ABLT, NUM_PLUR)),
+        ])
+    for lemma, obl in [("сорок", "сорока"), ("девяносто", "девяноста"), ("сто", "ста")]:
+        add_forms(out, lemma, [
+            (lemma, pack_tag(POS_NUMR, CASE_NOMN | CASE_ACCS, NUM_PLUR)),
+            (obl, pack_tag(POS_NUMR, CASE_GENT | CASE_DATV | CASE_ABLT | CASE_LOCT, NUM_PLUR)),
+        ])
+
+    # 3c. High-frequency modal/predicative short adjectives (ADJS)
+    for lemma, m, f, n, p in [
+        ("должный", "должен", "должна", "должно", "должны"),
+        ("готовый", "готов", "готова", "готово", "готовы"),
+        ("нужный", "нужен", "нужна", "нужно", "нужны"),
+        ("радый", "рад", "рада", "радо", "рады"),
+        ("обязанный", "обязан", "обязана", "обязано", "обязаны"),
+        ("способный", "способен", "способна", "способно", "способны"),
+        ("согласный", "согласен", "согласна", "согласно", "согласны"),
+        ("уверенный", "уверен", "уверена", "уверено", "уверены"),
+        ("видный", "виден", "видна", "видно", "видны"),
+    ]:
+        add_forms(out, lemma, [
+            (m, pack_tag(POS_ADJS, number=NUM_SING, gender=GEN_MASC)),
+            (f, pack_tag(POS_ADJS, number=NUM_SING, gender=GEN_FEMN)),
+            (n, pack_tag(POS_ADJS, number=NUM_SING, gender=GEN_NEUT)),
+            (p, pack_tag(POS_ADJS, number=NUM_PLUR)),
+        ])
 
     # 4. Pronominal adjectives (Apro: ваш, наш, мой, твой, свой, этот, тот, весь, сам, один, такой, какой, который, каждый, любой, другой, некоторый, самый, иной, всякий, никакой, чей)
     def add_apro(lemma: str, m_nom: str, f_nom: str, n_nom: str, p_nom: str,
@@ -561,6 +654,15 @@ def build_closed_class_parses() -> dict[str, set[tuple[str, int]]]:
         "давно", "очень", "просто", "почти", "совсем", "вместе", "снова", "опять",
         "тут", "там", "здесь", "хорошо", "плохо", "верно", "точно", "правильно",
         "более", "менее", "слишком", "сразу", "потом", "затем", "обычно", "иногда",
+        "где", "куда", "откуда", "почему", "зачем", "тогда", "назад", "вперёд",
+        "вниз", "внизу", "вверх", "вверху", "снаружи", "вообще", "конечно", "например",
+        "наконец", "впервые", "раньше", "позже", "рано", "поздно", "больше", "меньше",
+        "лучше", "хуже", "быстрее", "проще", "чаще", "ближе", "дальше", "выше", "ниже",
+        "пожалуйста", "спасибо", "ладно", "возможно", "действительно", "обязательно",
+        "случайно", "спокойно", "кратко", "наверняка", "вероятно", "особенно",
+        "примерно", "приблизительно", "вдвоём", "втроём", "поровну", "никак", "нигде",
+        "никуда", "отсюда", "оттуда", "сюда", "туда", "везде", "всюду", "домой", "дома",
+        "вряд",
     ]:
         out[w].add((w, pack_tag(POS_ADVB)))
 
@@ -664,6 +766,10 @@ def build_closed_class_parses() -> dict[str, set[tuple[str, int]]]:
              ("хотел", "хотела", "хотело", "хотели"))
     add_verb("дать", TENSE_FUTR, ("дам", "дашь", "даст", "дадим", "дадите", "дадут"),
              ("дал", "дала", "дало", "дали"), ["дай", "дайте"])
+    add_verb("давать", TENSE_PRES, ("даю", "даёшь", "даёт", "даём", "даёте", "дают"),
+             ("давал", "давала", "давало", "давали"), ["давай", "давайте"])
+    add_verb("казаться", TENSE_PRES, ("кажусь", "кажешься", "кажется", "кажемся", "кажетесь", "кажутся"),
+             ("казался", "казалась", "казалось", "казались"))
     add_verb("создать", TENSE_FUTR, ("создам", "создашь", "создаст", "создадим", "создадите", "создадут"),
              ("создал", "создала", "создало", "создали"), ["создай", "создайте"])
     add_verb("передать", TENSE_FUTR, ("передам", "передашь", "передаст", "передадим", "передадите", "передадут"),
@@ -778,6 +884,42 @@ def build_closed_class_parses() -> dict[str, set[tuple[str, int]]]:
         ("детьми", pack_tag(POS_NOUN, CASE_ABLT, NUM_PLUR, GEN_MASC, ANIM_ANIM)),
         ("детях", pack_tag(POS_NOUN, CASE_LOCT, NUM_PLUR, GEN_MASC, ANIM_ANIM)),
     ])
+    add_forms(out, "деньги", [
+        ("деньги", pack_tag(POS_NOUN, CASE_NOMN | CASE_ACCS, NUM_PLUR, 0, ANIM_INAN)),
+        ("денег", pack_tag(POS_NOUN, CASE_GENT, NUM_PLUR, 0, ANIM_INAN)),
+        ("деньгам", pack_tag(POS_NOUN, CASE_DATV, NUM_PLUR, 0, ANIM_INAN)),
+        ("деньгами", pack_tag(POS_NOUN, CASE_ABLT, NUM_PLUR, 0, ANIM_INAN)),
+        ("деньгах", pack_tag(POS_NOUN, CASE_LOCT, NUM_PLUR, 0, ANIM_INAN)),
+    ])
+    add_forms(out, "мать", [
+        ("мать", pack_tag(POS_NOUN, CASE_NOMN | CASE_ACCS, NUM_SING, GEN_FEMN, ANIM_ANIM)),
+        ("матери", pack_tag(POS_NOUN, CASE_GENT | CASE_DATV | CASE_LOCT, NUM_SING, GEN_FEMN, ANIM_ANIM)),
+        ("матери", pack_tag(POS_NOUN, CASE_NOMN, NUM_PLUR, GEN_FEMN, ANIM_ANIM)),
+        ("матерью", pack_tag(POS_NOUN, CASE_ABLT, NUM_SING, GEN_FEMN, ANIM_ANIM)),
+        ("матерей", pack_tag(POS_NOUN, CASE_GENT | CASE_ACCS, NUM_PLUR, GEN_FEMN, ANIM_ANIM)),
+        ("матерям", pack_tag(POS_NOUN, CASE_DATV, NUM_PLUR, GEN_FEMN, ANIM_ANIM)),
+        ("матерями", pack_tag(POS_NOUN, CASE_ABLT, NUM_PLUR, GEN_FEMN, ANIM_ANIM)),
+        ("матерях", pack_tag(POS_NOUN, CASE_LOCT, NUM_PLUR, GEN_FEMN, ANIM_ANIM)),
+    ])
+    # High-frequency substantivized adjectives (retain NOUN parses alongside ADJF)
+    add_forms(out, "данные", [
+        ("данные", pack_tag(POS_NOUN, CASE_NOMN | CASE_ACCS, NUM_PLUR, 0, ANIM_INAN)),
+        ("данных", pack_tag(POS_NOUN, CASE_GENT | CASE_LOCT, NUM_PLUR, 0, ANIM_INAN)),
+        ("данным", pack_tag(POS_NOUN, CASE_DATV, NUM_PLUR, 0, ANIM_INAN)),
+        ("данными", pack_tag(POS_NOUN, CASE_ABLT, NUM_PLUR, 0, ANIM_INAN)),
+    ])
+    for lemma, gen, dat, abl, loc in [
+        ("будущее", "будущего", "будущему", "будущим", "будущем"),
+        ("прошлое", "прошлого", "прошлому", "прошлым", "прошлом"),
+        ("настоящее", "настоящего", "настоящему", "настоящим", "настоящем"),
+    ]:
+        add_forms(out, lemma, [
+            (lemma, pack_tag(POS_NOUN, CASE_NOMN | CASE_ACCS, NUM_SING, GEN_NEUT, ANIM_INAN)),
+            (gen, pack_tag(POS_NOUN, CASE_GENT, NUM_SING, GEN_NEUT, ANIM_INAN)),
+            (dat, pack_tag(POS_NOUN, CASE_DATV, NUM_SING, GEN_NEUT, ANIM_INAN)),
+            (abl, pack_tag(POS_NOUN, CASE_ABLT, NUM_SING, GEN_NEUT, ANIM_INAN)),
+            (loc, pack_tag(POS_NOUN, CASE_LOCT, NUM_SING, GEN_NEUT, ANIM_INAN)),
+        ])
 
     return out
 
@@ -882,9 +1024,11 @@ def build_from_local_lexicon(
         if w in closed_lemmas or should_skip_redundant_e(w):
             continue
         stem = w[:-2]
-        if len(stem) < 2 or stem in adj_stems_seen:
+        if len(stem) < 2:
             continue
-        if w.endswith("ой") and (is_attested(stem + "ый") or is_attested(stem + "ий")):
+        if w.endswith("ой") and (is_attested(stem + "ый") or (is_attested(stem + "ий") and not is_attested(stem + "ое"))):
+            continue
+        if stem in adj_stems_seen and not (w.endswith("ой") and is_attested(stem + "ое") and not is_attested(stem + "ый")):
             continue
 
         last = stem[-1]
@@ -921,7 +1065,7 @@ def build_from_local_lexicon(
             p_gen, p_dat, p_abl = stem + "их", stem + "им", stem + "ими"
 
         diag = [f_nom, n_nom, p_nom, mn_gen, mn_dat, mn_abl, mn_loc, f_acc, f_obl, p_gen, p_abl]
-        if sum(1 for f in diag if is_attested(f)) < 3:
+        if sum(1 for f in diag if is_attested(f)) < 2:
             continue
 
         adj_stems_seen.add(stem)
@@ -954,19 +1098,32 @@ def build_from_local_lexicon(
                 (stem + "им", pack_tag(pos, CASE_DATV, NUM_PLUR, 0)),
                 (stem + "ими", pack_tag(pos, CASE_ABLT, NUM_PLUR, 0)),
             ])
-        emit_if_attested(w, pairs, min_forms=4)
+        if emit_if_attested(w, pairs, min_forms=3):
+            # Productive -о adverb derived from qualitative/relational adjective (e.g. случайно, обязательно, конструктивно)
+            adv_form = stem + "о"
+            if (
+                kind in ("hard", "velar_sib")
+                and not is_participle
+                and len(stem) >= 3
+                and is_attested(adv_form)
+                and not is_attested(stem + "ом")
+                and not should_skip_redundant_e(adv_form)
+                and adv_form not in closed_words
+            ):
+                out[adv_form].add((adv_form, pack_tag(POS_ADVB)))
 
     # ------------------------------------------------------------------
     # 2. NOUNS (All major Russian declension classes)
     # ------------------------------------------------------------------
     neuter_ie_stems: set[str] = set()
 
-    # 2a. Neuter -ие nouns (предложение, решение, изменение, задание, сообщение, ...)
+    # 2a. Neuter -ие nouns (предложение, решение, изменение, развитие, открытие, занятие, ...)
     for w in sorted(full_vocab):
         if len(w) < 4 or not w.endswith("ие") or w in closed_lemmas or should_skip_redundant_e(w):
             continue
         stem = w[:-2]
-        if stem in adj_stems_seen:
+        unique_nom_oblique = [stem + "ию", stem + "ием", stem + "иям", stem + "иями", stem + "иях"]
+        if stem in adj_stems_seen and not any(is_attested(f) for f in unique_nom_oblique):
             continue
         pairs = [
             (w, pack_tag(POS_NOUN, CASE_NOMN | CASE_ACCS, NUM_SING, GEN_NEUT, ANIM_INAN)),
@@ -984,6 +1141,30 @@ def build_from_local_lexicon(
         if any(is_attested(f) for f in oblique):
             if emit_if_attested(w, pairs, min_forms=3):
                 neuter_ie_stems.add(stem)
+
+    # 2a-bis. Neuter -ье nouns (воскресенье, здоровье, счастье, платье, печенье, побережье, ...)
+    for w in sorted(full_vocab):
+        if len(w) < 4 or not w.endswith("ье") or w in closed_lemmas or should_skip_redundant_e(w):
+            continue
+        stem = w[:-2]
+        if len(stem) < 2:
+            continue
+        if not (is_attested(stem + "ья") or is_attested(stem + "ьем") or is_attested(stem + "ью")):
+            continue
+        pairs = [
+            (w, pack_tag(POS_NOUN, CASE_NOMN | CASE_ACCS | CASE_LOCT, NUM_SING, GEN_NEUT, ANIM_INAN)),
+            (stem + "ья", pack_tag(POS_NOUN, CASE_GENT, NUM_SING, GEN_NEUT, ANIM_INAN)),
+            (stem + "ья", pack_tag(POS_NOUN, CASE_NOMN | CASE_ACCS, NUM_PLUR, GEN_NEUT, ANIM_INAN)),
+            (stem + "ью", pack_tag(POS_NOUN, CASE_DATV, NUM_SING, GEN_NEUT, ANIM_INAN)),
+            (stem + "ьем", pack_tag(POS_NOUN, CASE_ABLT, NUM_SING, GEN_NEUT, ANIM_INAN)),
+            (stem + "ьём", pack_tag(POS_NOUN, CASE_ABLT, NUM_SING, GEN_NEUT, ANIM_INAN)),
+            (stem + "ьев", pack_tag(POS_NOUN, CASE_GENT, NUM_PLUR, GEN_NEUT, ANIM_INAN)),
+            (stem + "ий", pack_tag(POS_NOUN, CASE_GENT, NUM_PLUR, GEN_NEUT, ANIM_INAN)),
+            (stem + "ьям", pack_tag(POS_NOUN, CASE_DATV, NUM_PLUR, GEN_NEUT, ANIM_INAN)),
+            (stem + "ьями", pack_tag(POS_NOUN, CASE_ABLT, NUM_PLUR, GEN_NEUT, ANIM_INAN)),
+            (stem + "ьях", pack_tag(POS_NOUN, CASE_LOCT, NUM_PLUR, GEN_NEUT, ANIM_INAN)),
+        ]
+        emit_if_attested(w, pairs, min_forms=2)
 
     # 2b. Feminine -ия nouns (история, версия, компания, функция, позиция, категория, ...)
     for w in sorted(full_vocab):
@@ -1021,15 +1202,18 @@ def build_from_local_lexicon(
         acc_sg = stem + "у"
 
         # Confirm feminine -а noun without colliding with masculine genitives (проекта, документа):
-        # Either uniquely feminine instrumental (-ой/-ей) + 2 other forms, OR (gen_sg + acc_sg) when stem is not a masc noun.
+        # Either uniquely feminine instrumental (-ой/-ей) + 2 other forms, OR >=2 of (gen_sg, dat_loc, acc_sg)
+        # when stem does not show masculine markers (-ом/-ем/-ов). Note: bare `stem` is the fem genitive plural
+        # (таблиц, дач, касс, задач), so it must NOT be treated as a masculine marker!
         has_fem_abl = is_attested(abl_sg_primary) or (last in SIBILANTS and is_attested(abl_sg_alt))
         confirm = sum(1 for f in (gen_sg, dat_loc, acc_sg) if is_attested(f))
-        is_masc_like = is_attested(stem) or is_attested(stem + "ом") or is_attested(stem + "ов")
+        masc_ablt = stem + ("ем" if last in (SIBILANTS | {"ц"}) else "ом")
+        is_masc_like = is_attested(masc_ablt) or is_attested(stem + "ов")
         if has_fem_abl:
             if confirm < 2:
                 continue
         else:
-            if is_masc_like or not (is_attested(gen_sg) and is_attested(acc_sg)):
+            if is_masc_like or confirm < 2:
                 continue
 
         anim = ANIM_ANIM if w in ANIMATE_NOUNS else ANIM_INAN
@@ -1085,12 +1269,26 @@ def build_from_local_lexicon(
             pairs.append((stem + "й", pack_tag(POS_NOUN, CASE_GENT, NUM_PLUR, GEN_FEMN, ANIM_INAN)))
         emit_if_attested(w, pairs, min_forms=3)
 
-    # 2e. Feminine 3rd-declension -ь nouns (связь, часть, область, возможность, модель, запись, цель, сеть, ...)
+    # 2e. Feminine 3rd-declension -ь nouns (связь, часть, область, корректность, деталь, модель, запись, ...)
+    # Exclude closed words (e.g. numerals пять..тридцать, мать, etc.) so numerals are never misparsed as nouns.
     for w in sorted(full_vocab):
-        if len(w) < 3 or not w.endswith("ь") or w in closed_lemmas or should_skip_redundant_e(w):
+        if len(w) < 3 or not w.endswith("ь") or w in closed_lemmas or w in closed_words or should_skip_redundant_e(w):
             continue
         stem = w[:-1]
-        if not (is_attested(stem + "ью") and is_attested(stem + "и")):
+        is_ost_noun = len(w) >= 5 and w.endswith("ость")
+        has_fem3_evidence = (
+            is_attested(stem + "и")
+            and (
+                is_attested(stem + "ью")
+                or (
+                    not is_attested(stem + "я")
+                    and not is_attested(stem + "ю")
+                    and not is_attested(stem + "ем")
+                    and any(is_attested(stem + suf) for suf in ("ей", "ям", "ями", "ях"))
+                )
+            )
+        )
+        if not is_ost_noun and not has_fem3_evidence:
             continue
         pairs = [
             (w, pack_tag(POS_NOUN, CASE_NOMN | CASE_ACCS, NUM_SING, GEN_FEMN, ANIM_INAN)),
@@ -1105,14 +1303,19 @@ def build_from_local_lexicon(
             (stem + "ами", pack_tag(POS_NOUN, CASE_ABLT, NUM_PLUR, GEN_FEMN, ANIM_INAN)),
             (stem + "ах", pack_tag(POS_NOUN, CASE_LOCT, NUM_PLUR, GEN_FEMN, ANIM_INAN)),
         ]
-        emit_if_attested(w, pairs, min_forms=3)
+        if is_ost_noun:
+            for form, tag in pairs:
+                if is_attested(form) and not should_skip_redundant_e(form):
+                    out[form].add((w, tag))
+        else:
+            emit_if_attested(w, pairs, min_forms=3)
 
-    # 2f. Neuter hard -о nouns (слово, дело, окно, письмо, место, право, правило, средство, качество, ...)
+    # 2f. Neuter hard -о nouns (слово, дело, начало, окно, письмо, место, право, правило, средство, качество, ...)
     for w in sorted(full_vocab):
         if len(w) < 4 or not w.endswith("о") or w in closed_lemmas or should_skip_redundant_e(w):
             continue
         stem = w[:-1]
-        if len(stem) < 2 or stem[-1] not in CONSONANTS or stem in closed_words:
+        if len(stem) < 2 or stem[-1] not in CONSONANTS:
             continue
         if not is_attested(stem + "ом"):
             continue
@@ -1168,15 +1371,25 @@ def build_from_local_lexicon(
 
         for stem in oblique_stems:
             slast = stem[-1]
-            ablt = stem + ("ем" if slast in (SIBILANTS | {"ц"}) else "ом")
+            ablt_list = [stem + "ем", stem + "ом"] if slast == "ц" else [stem + ("ем" if slast in SIBILANTS else "ом")]
             plur_nom = stem + ("и" if slast in (VELARS | SIBILANTS) else "ы")
-            plur_gen = stem + ("ей" if slast in SIBILANTS else ("ев" if slast == "ц" else "ов"))
-            # Require uniquely masculine instrumental (-ом/-ем) OR genitive plural (-ов/-ев) so fem plural genitives (задач, встреч) never trigger!
-            has_masc_marker = is_attested(ablt) or (slast not in SIBILANTS and is_attested(plur_gen))
-            if not has_masc_marker:
+            plur_gen_list = [stem + "ев", stem + "ов"] if slast == "ц" else [stem + ("ей" if slast in SIBILANTS else "ов")]
+            # Require uniquely masculine instrumental (-ом/-ем) OR genitive plural (-ов/-ев) so fem plural genitives (задач, встреч) never trigger,
+            # OR attested masc gen+loc (stem+а, stem+е) when NOT a fem -а noun (no -ой/-ей).
+            has_masc_marker = any(is_attested(a) for a in ablt_list) or (
+                slast not in SIBILANTS and any(is_attested(g) for g in plur_gen_list)
+            )
+            has_clean_gen_loc = (
+                is_attested(stem + "а")
+                and is_attested(stem + "е")
+                and not is_attested(stem + "ой")
+                and not is_attested(stem + "ей")
+            )
+            if not has_masc_marker and not has_clean_gen_loc:
                 continue
-            diag = [stem + "а", stem + "у", ablt, stem + "е", plur_nom, plur_gen]
-            if sum(1 for f in diag if is_attested(f)) < 3:
+            diag = [stem + "а", stem + "у", stem + "е", plur_nom] + ablt_list + plur_gen_list
+            min_diag = 3 if has_masc_marker else 2
+            if sum(1 for f in set(diag) if is_attested(f)) < min_diag:
                 continue
 
             is_anim = w in ANIMATE_NOUNS or any(w.endswith(suf) for suf in ANIMATE_SUFFIXES)
@@ -1190,15 +1403,17 @@ def build_from_local_lexicon(
                 (w, pack_tag(POS_NOUN, sg_nom_case, NUM_SING, GEN_MASC, anim)),
                 (stem + "а", pack_tag(POS_NOUN, sg_gen_case, NUM_SING, GEN_MASC, anim)),
                 (stem + "у", pack_tag(POS_NOUN, CASE_DATV, NUM_SING, GEN_MASC, anim)),
-                (ablt, pack_tag(POS_NOUN, CASE_ABLT, NUM_SING, GEN_MASC, anim)),
                 (stem + "е", pack_tag(POS_NOUN, CASE_LOCT, NUM_SING, GEN_MASC, anim)),
                 (plur_nom, pack_tag(POS_NOUN, pl_nom_case, NUM_PLUR, GEN_MASC, anim)),
-                (plur_gen, pack_tag(POS_NOUN, pl_gen_case, NUM_PLUR, GEN_MASC, anim)),
                 (stem + "ам", pack_tag(POS_NOUN, CASE_DATV, NUM_PLUR, GEN_MASC, anim)),
                 (stem + "ами", pack_tag(POS_NOUN, CASE_ABLT, NUM_PLUR, GEN_MASC, anim)),
                 (stem + "ах", pack_tag(POS_NOUN, CASE_LOCT, NUM_PLUR, GEN_MASC, anim)),
             ]
-            if is_attested(stem + "а") and is_attested(stem + "ов") and not is_attested(plur_nom):
+            for ablt in ablt_list:
+                pairs.append((ablt, pack_tag(POS_NOUN, CASE_ABLT, NUM_SING, GEN_MASC, anim)))
+            for plur_gen in plur_gen_list:
+                pairs.append((plur_gen, pack_tag(POS_NOUN, pl_gen_case, NUM_PLUR, GEN_MASC, anim)))
+            if is_attested(stem + "а") and any(is_attested(g) for g in plur_gen_list) and not is_attested(plur_nom):
                 pairs.append((stem + "а", pack_tag(POS_NOUN, pl_nom_case, NUM_PLUR, GEN_MASC, anim)))
             emit_if_attested(w, pairs, min_forms=3)
             break
@@ -1273,7 +1488,7 @@ def build_from_local_lexicon(
     # 3. VERBS (Productive Class I -ать/-ять/-овать/-евать & Class II -ить/-еть, + reflexive -ся)
     # ------------------------------------------------------------------
     for w in sorted(full_vocab):
-        if len(w) < 4 or w in closed_lemmas or should_skip_redundant_e(w):
+        if len(w) < 4 or w in closed_lemmas or w in closed_words or should_skip_redundant_e(w):
             continue
         refl = False
         base = w
@@ -1319,6 +1534,8 @@ def build_from_local_lexicon(
                 (st + "ем" + suf_c, pack_tag(POS_VERB, number=NUM_PLUR, tense=TENSE_PRES, person=PERSON_1, mood=MOOD_INDC, flags=fl)),
                 (st + "ете" + suf_v, pack_tag(POS_VERB, number=NUM_PLUR, tense=TENSE_PRES, person=PERSON_2, mood=MOOD_INDC, flags=fl)),
                 (st + "ют" + suf_c, pack_tag(POS_VERB, number=NUM_PLUR, tense=TENSE_PRES, person=PERSON_3, mood=MOOD_INDC, flags=fl)),
+                (st + "й" + suf_c, pack_tag(POS_VERB, number=NUM_SING, mood=MOOD_IMPR, flags=fl)),
+                (st + "йте" + suf_v, pack_tag(POS_VERB, number=NUM_PLUR, mood=MOOD_IMPR, flags=fl)),
             ]
         elif base.endswith("ить"):
             st = base[:-3]
@@ -1344,6 +1561,9 @@ def build_from_local_lexicon(
                     (st + "им" + suf_c, pack_tag(POS_VERB, number=NUM_PLUR, tense=TENSE_PRES, person=PERSON_1, mood=MOOD_INDC, flags=fl)),
                     (st + "ите" + suf_v, pack_tag(POS_VERB, number=NUM_PLUR, tense=TENSE_PRES, person=PERSON_2, mood=MOOD_INDC, flags=fl)),
                     (p3p, pack_tag(POS_VERB, number=NUM_PLUR, tense=TENSE_PRES, person=PERSON_3, mood=MOOD_INDC, flags=fl)),
+                    (st + "и" + suf_c, pack_tag(POS_VERB, number=NUM_SING, mood=MOOD_IMPR, flags=fl)),
+                    (st + "ь" + suf_c, pack_tag(POS_VERB, number=NUM_SING, mood=MOOD_IMPR, flags=fl)),
+                    (st + "ьте" + suf_v, pack_tag(POS_VERB, number=NUM_PLUR, mood=MOOD_IMPR, flags=fl)),
                 ])
         elif base.endswith("нуть") and len(base) >= 5:
             st = base[:-3]

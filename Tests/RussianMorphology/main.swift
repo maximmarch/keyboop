@@ -378,6 +378,83 @@ do {
            "Soft morphology adjustment must never override an explicit personal term's protected priority")
 }
 
+// MARK: - 8b. Stage 4.5 Audit TDD Tests (Paradigm Coverage, Precision & Contextual Discrimination)
+
+do {
+    // 1. Fixed paradigm induction gaps (previously dropped by over-strict heuristics)
+    expect(!morph.morphologicalAnalysis(for: "большой").isEmpty, "'большой' must be covered despite 'больший'")
+    expectPreferred(["большой"], preferred: "проект", over: ["проекта", "проекту", "проекте"], prefix: "про", label: "большой про…")
+
+    let razvitiya = morph.morphologicalAnalysis(for: "развития")
+    expect(razvitiya.contains { $0.pos == .noun && $0.gender == .neut }, "'развития' must be covered as neuter -ие noun despite adj stem 'развит-'")
+    expectPreferred(["для"], preferred: "развития", over: ["развитие", "развитию", "развитием"], prefix: "развит", label: "для развит…")
+
+    expectPreferred(["в", "конце"], preferred: "года", over: ["год", "году", "годом"], prefix: "год", label: "в конце год…")
+    expect(!morph.morphologicalAnalysis(for: "конце").isEmpty, "'конце' (-ец fleeting vowel + stressed -ом/-ов) must be covered")
+    expectPreferred(["новую"], preferred: "таблицу", over: ["таблица", "таблицы", "таблице"], prefix: "табл", label: "новую табл…")
+    expectPreferred(["перед"], preferred: "началом", over: ["начало", "начала", "начале"], prefix: "начал", label: "перед начал…")
+    expect(!morph.morphologicalAnalysis(for: "корректность").isEmpty, "'-ость' noun 'корректность' must be covered")
+    expect(!morph.morphologicalAnalysis(for: "подъезде").isEmpty, "'подъезде' (masc noun without attested -ом/-ов) must be covered")
+    expectPreferred(["в", "ближайшее"], preferred: "воскресенье", over: ["дня", "неделю"], prefix: "", label: "в ближайшее воскресенье")
+    expect(!morph.morphologicalAnalysis(for: "деталях").isEmpty, "3rd-decl femn noun 'деталях' must be covered")
+
+    // Missing adjectives recovered on dev/cal RLWE cases
+    expectPreferred(["при", "комнатной"], preferred: "температуре", over: ["температура", "температуры"], prefix: "темпе", label: "при комнатной темпе…")
+    expectPreferred(["плетёной"], preferred: "корзины", over: ["корзину", "корзина"], prefix: "корз", label: "плетёной корз…")
+    expectPreferred(["отсканированную"], preferred: "квитанцию", over: ["квитанции", "квитанция"], prefix: "квит", label: "отсканированную квит…")
+
+    // Substantivized adjectives as nouns in ADJF + NOUN context
+    expectPreferred(["более", "качественные"], preferred: "данные", over: ["данных", "данного"], prefix: "данн", label: "более качественные данн…")
+    expectPreferred(["в", "ближайшее"], preferred: "будущее", over: ["будущего", "будущем"], prefix: "будущ", label: "в ближайшее будущ…")
+
+    // 2. Precision & noise guards (numerals and false verb induction)
+    let pyatParses = morph.morphologicalAnalysis(for: "пять")
+    expect(pyatParses.contains { $0.pos == .numeral }, "'пять' must be tagged .numeral")
+    expect(!pyatParses.contains { $0.pos == .noun }, "'пять' must NOT be falsely tagged .noun")
+    expect(morph.morphologicalAnalysis(for: "два").contains { $0.pos == .numeral }, "'два' must be tagged .numeral")
+
+    let maloParses = morph.morphologicalAnalysis(for: "мало")
+    expect(!maloParses.contains { $0.pos == .verb && $0.lemma == "мать" },
+           "'мало' must NOT carry spurious VERB parse from noun 'мать'")
+
+    // 3. Adverb bridging in Subject + Adverb + Finite Verb
+    expectPreferred(["Мы", "обязательно"], preferred: "заглянем", over: ["заглянуть", "заглянет"], prefix: "загля", label: "Мы обязательно загля…")
+    expectPreferred(["я", "наконец"], preferred: "разобрался", over: ["разобраться", "разобрались"], prefix: "разоб", label: "я наконец разоб…")
+
+    // 4. Auxiliary & Modal + Infinitive vs Finite Verb
+    expectPreferred(["будешь"], preferred: "проходить", over: ["проходит", "проходил"], prefix: "проход", label: "будешь проход…")
+    expectPreferred(["можешь"], preferred: "посмотреть", over: ["посмотрит", "посмотрел"], prefix: "посмотр", label: "можешь посмотр…")
+    expectPreferred(["хотел", "бы"], preferred: "уточнить", over: ["уточнит", "уточнил"], prefix: "уточн", label: "хотел бы уточн…")
+    expectPreferred(["нужно"], preferred: "проверить", over: ["проверит", "проверил"], prefix: "провер", label: "нужно провер…")
+
+    // 5. Pronominal / Determiner + Adjective Agreement
+    expectPreferred(["какой"], preferred: "сильный", over: ["сильного", "сильным", "сильные"], prefix: "сильн", label: "какой сильн…")
+    expectPreferred(["этот"], preferred: "новый", over: ["нового", "новому", "новые"], prefix: "нов", label: "этот нов…")
+
+    // 6. Soft primary-case preference for 'о' (loct > rare accs) and 'по' (datv > rare accs), keeping all valid cases >= 0
+    let oVstreche = score(["мы", "договорились", "о"], "встрече", prefix: "встр")
+    let oVstrechu = score(["мы", "договорились", "о"], "встречу", prefix: "встр")
+    let oVstrecha = score(["мы", "договорились", "о"], "встреча", prefix: "встр")
+    expect(oVstreche.score > oVstrechu.score && oVstrechu.score >= 0.0 && oVstrecha.score < 0.0,
+           "'мы договорились о': 'встрече' (\(oVstreche.score)) > 'встречу' (\(oVstrechu.score)) >= 0 > 'встреча' (\(oVstrecha.score))")
+
+    let poDogovoru = score(["по"], "договору", prefix: "дого")
+    let poDogovor = score(["по"], "договор", prefix: "дого")
+    let poDogovorom = score(["по"], "договором", prefix: "дого")
+    expect(poDogovoru.score > poDogovor.score && poDogovor.score >= 0.0 && poDogovorom.score < 0.0,
+           "'по': 'договору' (\(poDogovoru.score)) > 'договор' (\(poDogovor.score)) >= 0 > 'договором' (\(poDogovorom.score))")
+
+    // 7. Noun + Noun genitive chain (soft preference for gent, never penalizing valid datv/ablt)
+    let korrRaboty = score(["нужно", "проверить", "корректность"], "работы", prefix: "раб")
+    let korrRabota = score(["нужно", "проверить", "корректность"], "работа", prefix: "раб")
+    expect(korrRaboty.score > korrRabota.score,
+           "'корректность работы' (\(korrRaboty.score)) must score above 'корректность работа' (\(korrRabota.score))")
+    let pismoKlientu = score(["отправил", "письмо"], "клиенту", prefix: "кли")
+    expect(pismoKlientu.score >= 0.0, "'письмо клиенту' (valid datv complement) must NOT be penalized, got \(pismoKlientu.score)")
+    let datvIndirectObj = score(["отправил", "клиенту"], "документа", prefix: "док")
+    expect(datvIndirectObj.score == 0.0, "Pure dative indirect object ('клиенту') must NOT trigger noun-genitive chain, got \(datvIndirectObj.score)")
+}
+
 // MARK: - 9. Performance Benchmark (Load Latency, Lookup p95, Agreement p95)
 
 do {

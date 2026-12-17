@@ -141,6 +141,10 @@ public enum MorphAgreementReason: String, Equatable, Hashable, Sendable {
     case genitiveGovernorMismatch
     case subjectVerbAgreement
     case subjectVerbMismatch
+    case auxInfinitiveAgreement
+    case auxInfinitiveMismatch
+    case nounGenitiveChain
+    case nounGenitiveMismatch
 }
 
 public struct MorphAgreementFeatures: OptionSet, Equatable, Hashable, Sendable {
@@ -157,6 +161,8 @@ public struct MorphAgreementFeatures: OptionSet, Equatable, Hashable, Sendable {
     public static let contextAmbiguous = MorphAgreementFeatures(rawValue: 1 << 7)
     public static let yoFallbackUsed = MorphAgreementFeatures(rawValue: 1 << 8)
     public static let prefixModificationBlocked = MorphAgreementFeatures(rawValue: 1 << 9)
+    public static let auxInfinitive = MorphAgreementFeatures(rawValue: 1 << 10)
+    public static let nounGenitiveChain = MorphAgreementFeatures(rawValue: 1 << 11)
 }
 
 public struct MorphAgreementResult: Equatable, Sendable {
@@ -202,7 +208,20 @@ public struct RussianMorphology: Sendable {
     private struct PrepositionSpec: Sendable {
         let cases: MorphCase
         let isMultiCase: Bool
+        let primaryCases: MorphCase
+
+        init(cases: MorphCase, isMultiCase: Bool, primaryCases: MorphCase = []) {
+            self.cases = cases
+            self.isMultiCase = isMultiCase
+            self.primaryCases = primaryCases
+        }
     }
+
+    /// Closed-class Russian auxiliaries & modals that take an infinitive (INFN) rather than a finite verb.
+    private static let infinitiveModalLemmas: Set<String> = [
+        "мочь", "хотеть", "нужно", "можно", "надо", "нельзя", "пора",
+        "должный", "готовый", "обязанный", "способный",
+    ]
 
     /// Russian preposition case government table. Multi-case prepositions are explicitly
     /// marked so bare prepositions are NEVER treated as single-case indicators.
@@ -269,15 +288,15 @@ public struct RussianMorphology: Sendable {
         "в": .init(cases: [.accs, .loct], isMultiCase: true),
         "во": .init(cases: [.accs, .loct], isMultiCase: true),
         "на": .init(cases: [.accs, .loct], isMultiCase: true),
-        "о": .init(cases: [.accs, .loct], isMultiCase: true),
-        "об": .init(cases: [.accs, .loct], isMultiCase: true),
-        "обо": .init(cases: [.accs, .loct], isMultiCase: true),
+        "о": .init(cases: [.accs, .loct], isMultiCase: true, primaryCases: .loct),
+        "об": .init(cases: [.accs, .loct], isMultiCase: true, primaryCases: .loct),
+        "обо": .init(cases: [.accs, .loct], isMultiCase: true, primaryCases: .loct),
         "с": .init(cases: [.gent, .accs, .ablt], isMultiCase: true),
         "со": .init(cases: [.gent, .accs, .ablt], isMultiCase: true),
         "за": .init(cases: [.accs, .ablt], isMultiCase: true),
         "под": .init(cases: [.accs, .ablt], isMultiCase: true),
         "подо": .init(cases: [.accs, .ablt], isMultiCase: true),
-        "по": .init(cases: [.datv, .accs, .loct], isMultiCase: true),
+        "по": .init(cases: [.datv, .accs, .loct], isMultiCase: true, primaryCases: .datv),
         "между": .init(cases: [.gent, .ablt], isMultiCase: true),
         "меж": .init(cases: [.gent, .ablt], isMultiCase: true),
     ]
@@ -606,6 +625,21 @@ public struct RussianMorphology: Sendable {
             )
         }
 
+        // 4b. Priority 1b: Immediate Pronominal Determiner (Apro: какой, этот, мой, ...) + Adjective Agreement.
+        let w1AproParses = w1AdjParses.filter(\.isPronominal)
+        let candAdjParses = candParses.filter { $0.pos == .adjFull || $0.pos == .participle }
+        if !w1AproParses.isEmpty && !candAdjParses.isEmpty && !w1.parses.contains(where: { $0.pos == .preposition }) {
+            return evaluateAdjNoun(
+                w1Key: w1.key,
+                w1AdjParses: w1AproParses,
+                w2: w2,
+                candNounParses: candAdjParses,
+                candIsHomonymous: candIsHomonymous,
+                w1IsHomonymous: w1IsHomonymous,
+                baseFeatures: features
+            )
+        }
+
         // 5. Priority 2: Immediate Preposition + Noun / Adjective / Pronoun.
         if let prepSpec = Self.prepositionTable[w1.key] {
             let candNominal = candParses.filter {
@@ -635,8 +669,47 @@ public struct RussianMorphology: Sendable {
             }
         }
 
-        // 7. Priority 3: Subject + Finite Verb Agreement in simple constructions.
+        // 6b. Priority 2c: Auxiliary / Modal + Infinitive vs Finite Verb (e.g. "будешь проходить", "хотел бы уточнить", "нужно проверить").
+        let candHasInfn = candParses.contains { $0.pos == .infinitive }
         let candFiniteVerbs = candParses.filter { $0.pos == .verb && $0.verbMood != .imperative }
+        if candHasInfn || !candFiniteVerbs.isEmpty {
+            let auxToken: ContextToken?
+            if Self.isInfinitiveGovernor(w1.parses) {
+                auxToken = w1
+            } else if let w2,
+                      w1.parses.allSatisfy({ $0.pos == .adverb || $0.pos == .particle }),
+                      Self.isInfinitiveGovernor(w2.parses) {
+                auxToken = w2
+            } else {
+                auxToken = nil
+            }
+            if auxToken != nil {
+                var auxFeatures = features
+                auxFeatures.insert(.auxInfinitive)
+                if candHasInfn {
+                    let damp = candIsHomonymous ? 0.85 : 1.0
+                    return MorphAgreementResult(
+                        score: clamp(0.20 * damp),
+                        confidence: candIsHomonymous ? 0.72 : 0.88,
+                        isAmbiguous: candIsHomonymous,
+                        reason: .auxInfinitiveAgreement,
+                        features: auxFeatures
+                    )
+                } else {
+                    // Finite verb directly after auxiliary/modal ("будешь проходит", "можешь посмотрит") is ungrammatical.
+                    let damp = candIsHomonymous ? 0.75 : 1.0
+                    return MorphAgreementResult(
+                        score: clamp(-0.18 * damp),
+                        confidence: candIsHomonymous ? 0.68 : 0.84,
+                        isAmbiguous: candIsHomonymous,
+                        reason: .auxInfinitiveMismatch,
+                        features: auxFeatures
+                    )
+                }
+            }
+        }
+
+        // 7. Priority 3: Subject + Finite Verb Agreement in simple constructions.
         if !candFiniteVerbs.isEmpty {
             // Allow subject directly at w1, or at w2 across an intervening adverb/particle (e.g. "мы уже работаем").
             let subjectToken: ContextToken?
@@ -659,6 +732,35 @@ public struct RussianMorphology: Sendable {
                     baseFeatures: features
                 )
             }
+        }
+
+        // 7b. Priority 4: Unambiguous Noun + Unambiguous Noun Genitive Chain (e.g. "корректность работы", "порядке оформления").
+        // Exclude pure dative indirect objects ("назначил коту ...", "отправил клиенту ...") which take accusative objects,
+        // and keep the boost mild (+0.08) so it breaks noun-ending ties without overriding higher-frequency verbs.
+        if w1.parses.allSatisfy({ $0.pos == .noun }),
+           !w1.parses.allSatisfy({ $0.cases == .datv }),
+           candParses.allSatisfy({ $0.pos == .noun }) {
+            var chainFeatures = features
+            chainFeatures.insert(.nounGenitiveChain)
+            if candParses.contains(where: { $0.cases.contains(.gent) }) {
+                return MorphAgreementResult(
+                    score: clamp(0.08),
+                    confidence: 0.60,
+                    isAmbiguous: true,
+                    reason: .nounGenitiveChain,
+                    features: chainFeatures
+                )
+            }
+            if candParses.contains(where: { $0.cases.contains(.datv) || $0.cases.contains(.ablt) }) {
+                return .neutral(.neutralAmbiguous, isAmbiguous: true, features: chainFeatures)
+            }
+            return MorphAgreementResult(
+                score: clamp(-0.06),
+                confidence: 0.55,
+                isAmbiguous: true,
+                reason: .nounGenitiveMismatch,
+                features: chainFeatures
+            )
         }
 
         // 8. Neutral fallback when no clear local grammatical constraint applies.
@@ -780,10 +882,18 @@ public struct RussianMorphology: Sendable {
         let matching = candNominal.filter { !$0.cases.intersection(prepSpec.cases).isEmpty }
         if !matching.isEmpty {
             if prepSpec.isMultiCase {
-                // Multi-case preposition: give equal mild compatibility to ALL governed cases
-                // so bare "в", "на", "о", "с", "за", "по" NEVER force a single case!
+                // Multi-case preposition: keep all governed cases non-negative & ambiguous.
+                // When a preposition has an overwhelming primary case (e.g. 'о' -> loct, 'по' -> datv),
+                // give a gentle preference to the primary case while keeping rare valid cases >= 0.
+                let scoreValue: Double
+                if !prepSpec.primaryCases.isEmpty {
+                    let matchesPrimary = matching.contains { !$0.cases.intersection(prepSpec.primaryCases).isEmpty }
+                    scoreValue = matchesPrimary ? 0.14 : 0.04
+                } else {
+                    scoreValue = 0.08
+                }
                 return MorphAgreementResult(
-                    score: clamp(0.08),
+                    score: clamp(scoreValue),
                     confidence: 0.45,
                     isAmbiguous: true,
                     reason: .prepNounAmbiguousCompatible,
@@ -960,6 +1070,19 @@ public struct RussianMorphology: Sendable {
         parses.contains { ($0.pos == .pronoun || $0.pos == .noun) && $0.cases.contains(.nomn) }
     }
 
+    private static func isInfinitiveGovernor(_ parses: [MorphParse]) -> Bool {
+        parses.contains { parse in
+            if parse.lemma == "быть" && parse.pos == .verb && parse.verbTense == .futr && parse.verbMood == .indicative {
+                return true
+            }
+            if Self.infinitiveModalLemmas.contains(parse.lemma) &&
+                (parse.pos == .verb || parse.pos == .predicative || parse.pos == .adjShort) {
+                return true
+            }
+            return false
+        }
+    }
+
     private static func isCrossPOSAmbiguous(_ parses: [MorphParse]) -> Bool {
         guard parses.count >= 2 else { return false }
         let firstPos = parses[0].pos
@@ -994,9 +1117,50 @@ public struct RussianMorphology: Sendable {
 
         let key = token.lowercased()
         guard Self.isRussianLowercaseWord(key) else { return nil }
-        let parses = morphologicalAnalysis(for: key)
-        guard !parses.isEmpty, !parses.allSatisfy(\.isProper) else { return nil }
-        return ContextToken(key: key, parses: parses, hadOpeningBoundary: hadOpening)
+        let dictParses = morphologicalAnalysis(for: key)
+        if !dictParses.isEmpty {
+            guard !dictParses.allSatisfy(\.isProper) else { return nil }
+            return ContextToken(key: key, parses: dictParses, hadOpeningBoundary: hadOpening)
+        }
+        // Conservative OOV fallback for unambiguous Russian derived adjective/participle forms in context
+        // (e.g. "отсканированную", "плетёной", "асинхронного") without ever matching arbitrary neologisms.
+        let inferred = Self.inferOOVContextAdjectiveParses(for: key)
+        guard !inferred.isEmpty else { return nil }
+        return ContextToken(key: key, parses: inferred, hadOpeningBoundary: hadOpening)
+    }
+
+    private static func inferOOVContextAdjectiveParses(for key: String) -> [MorphParse] {
+        guard key.count >= 7 else { return [] }
+        // Match only unambiguous productive Russian adjectival/participle stems + case endings.
+        // Avoid bare "-ой/-ую/-ые" on arbitrary stems so nouns/verbs/neologisms never false-trigger.
+        let hardEndings: [(String, UInt32)] = [
+            ("ую", (UInt32(MorphPOS.adjFull.rawValue)) | (UInt32(MorphCase.accs.rawValue) << 4) | (UInt32(MorphNumber.sing.rawValue) << 10) | (UInt32(MorphGender.femn.rawValue) << 12)),
+            ("ой", (UInt32(MorphPOS.adjFull.rawValue)) | (UInt32(MorphCase([.gent, .datv, .ablt, .loct]).rawValue) << 4) | (UInt32(MorphNumber.sing.rawValue) << 10) | (UInt32(MorphGender.femn.rawValue) << 12)),
+            ("ая", (UInt32(MorphPOS.adjFull.rawValue)) | (UInt32(MorphCase.nomn.rawValue) << 4) | (UInt32(MorphNumber.sing.rawValue) << 10) | (UInt32(MorphGender.femn.rawValue) << 12)),
+            ("ое", (UInt32(MorphPOS.adjFull.rawValue)) | (UInt32(MorphCase([.nomn, .accs]).rawValue) << 4) | (UInt32(MorphNumber.sing.rawValue) << 10) | (UInt32(MorphGender.neut.rawValue) << 12)),
+            ("ые", (UInt32(MorphPOS.adjFull.rawValue)) | (UInt32(MorphCase([.nomn, .accs]).rawValue) << 4) | (UInt32(MorphNumber.plur.rawValue) << 10)),
+            ("ие", (UInt32(MorphPOS.adjFull.rawValue)) | (UInt32(MorphCase([.nomn, .accs]).rawValue) << 4) | (UInt32(MorphNumber.plur.rawValue) << 10)),
+            ("ый", (UInt32(MorphPOS.adjFull.rawValue)) | (UInt32(MorphCase([.nomn, .accs]).rawValue) << 4) | (UInt32(MorphNumber.sing.rawValue) << 10) | (UInt32(MorphGender.masc.rawValue) << 12)),
+            ("ий", (UInt32(MorphPOS.adjFull.rawValue)) | (UInt32(MorphCase([.nomn, .accs]).rawValue) << 4) | (UInt32(MorphNumber.sing.rawValue) << 10) | (UInt32(MorphGender.masc.rawValue) << 12)),
+            ("ого", (UInt32(MorphPOS.adjFull.rawValue)) | (UInt32(MorphCase.gent.rawValue) << 4) | (UInt32(MorphNumber.sing.rawValue) << 10) | (UInt32(MorphGender([.masc, .neut]).rawValue) << 12)),
+            ("ому", (UInt32(MorphPOS.adjFull.rawValue)) | (UInt32(MorphCase.datv.rawValue) << 4) | (UInt32(MorphNumber.sing.rawValue) << 10) | (UInt32(MorphGender([.masc, .neut]).rawValue) << 12)),
+            ("ом", (UInt32(MorphPOS.adjFull.rawValue)) | (UInt32(MorphCase.loct.rawValue) << 4) | (UInt32(MorphNumber.sing.rawValue) << 10) | (UInt32(MorphGender([.masc, .neut]).rawValue) << 12)),
+            ("ым", (UInt32(MorphPOS.adjFull.rawValue)) | (UInt32(MorphCase.ablt.rawValue) << 4) | (UInt32(MorphNumber.sing.rawValue) << 10) | (UInt32(MorphGender([.masc, .neut]).rawValue) << 12)),
+            ("ых", (UInt32(MorphPOS.adjFull.rawValue)) | (UInt32(MorphCase([.gent, .loct]).rawValue) << 4) | (UInt32(MorphNumber.plur.rawValue) << 10)),
+            ("их", (UInt32(MorphPOS.adjFull.rawValue)) | (UInt32(MorphCase([.gent, .loct]).rawValue) << 4) | (UInt32(MorphNumber.plur.rawValue) << 10)),
+            ("ыми", (UInt32(MorphPOS.adjFull.rawValue)) | (UInt32(MorphCase.ablt.rawValue) << 4) | (UInt32(MorphNumber.plur.rawValue) << 10)),
+            ("ими", (UInt32(MorphPOS.adjFull.rawValue)) | (UInt32(MorphCase.ablt.rawValue) << 4) | (UInt32(MorphNumber.plur.rawValue) << 10)),
+        ]
+        let adjStemSuffixes = ["анн", "енн", "ённ", "ск", "чн", "тн", "ён"]
+        for (ending, packed) in hardEndings {
+            if key.hasSuffix(ending) {
+                let stem = key.dropLast(ending.count)
+                if stem.count >= 4 && adjStemSuffixes.contains(where: { stem.hasSuffix($0) }) {
+                    return [MorphParse(lemma: key, lemmaId: 0, packedTag: packed, matchedViaYoFallback: false)]
+                }
+            }
+        }
+        return []
     }
 
     private func classifyContextRejection(_ raw: String, isSentenceInitial: Bool) -> MorphAgreementResult {
