@@ -12,6 +12,127 @@ do {
     enum Mode: String { case pipeline = "--pipeline", compare = "--compare-completion", confidence = "--tune-confidence" }
     var args = Array(CommandLine.arguments.dropFirst())
     let resources = URL(fileURLWithPath: "Sources/Keyboop/Resources")
+    if args.first == "--v2-eval" {
+        var remaining = Array(args.dropFirst())
+        guard let datasetPath = remaining.first, !datasetPath.hasPrefix("--") else {
+            throw NSError(domain: "KeyboopEvaluation", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Expected --v2-eval <dataset.json> [--speed 60|120|200|400|ideal] [--policy baseline] [--json-out <path>] [--positions-out <path>] [--allow-sealed-holdout]"])
+        }
+        remaining.removeFirst()
+        var speed: V2Speed = .ideal
+        var policy: V2Policy = .baseline
+        var jsonOut: URL?
+        var positionsOut: URL?
+        var allowSealedHoldout = false
+        var idx = 0
+        while idx < remaining.count {
+            let opt = remaining[idx]
+            idx += 1
+            switch opt {
+            case "--allow-sealed-holdout":
+                allowSealedHoldout = true
+            case "--speed":
+                guard idx < remaining.count, let parsed = V2Speed(rawValue: remaining[idx]) else {
+                    throw NSError(domain: "KeyboopEvaluation", code: 1,
+                                  userInfo: [NSLocalizedDescriptionKey: "Invalid --speed value; expected 60|120|200|400|ideal"])
+                }
+                speed = parsed
+                idx += 1
+            case "--policy":
+                guard idx < remaining.count, let parsed = V2Policy(rawValue: remaining[idx]) else {
+                    throw NSError(domain: "KeyboopEvaluation", code: 1,
+                                  userInfo: [NSLocalizedDescriptionKey: "Invalid --policy value; expected baseline"])
+                }
+                policy = parsed
+                idx += 1
+            case "--json-out":
+                guard idx < remaining.count, !remaining[idx].hasPrefix("--") else {
+                    throw NSError(domain: "KeyboopEvaluation", code: 1,
+                                  userInfo: [NSLocalizedDescriptionKey: "Expected path after --json-out"])
+                }
+                jsonOut = URL(fileURLWithPath: remaining[idx])
+                idx += 1
+            case "--positions-out":
+                guard idx < remaining.count, !remaining[idx].hasPrefix("--") else {
+                    throw NSError(domain: "KeyboopEvaluation", code: 1,
+                                  userInfo: [NSLocalizedDescriptionKey: "Expected path after --positions-out"])
+                }
+                positionsOut = URL(fileURLWithPath: remaining[idx])
+                idx += 1
+            default:
+                throw NSError(domain: "KeyboopEvaluation", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "Unknown --v2-eval option: \(opt)"])
+            }
+        }
+        let report = try PredictionV2Harness.run(
+            datasetURL: URL(fileURLWithPath: datasetPath),
+            resources: resources,
+            speed: speed,
+            policy: policy,
+            allowSealedHoldout: allowSealedHoldout
+        )
+        print("section\tgroup\tspeed\tpolicy\ttotal\tpositives\tcand_avail_%\ttop1_%\thit3_%\ttop1_acc_%\thit3_acc_%\tcoverage_%\tprec_shown_%\textra_pos_mismatch\textra_forbid\textra_low_utility\tforbid_model_queries\tpot_saved_per_pos\tstandalone_pot_saved_per_pos\tsim_cli_p50_ms\tsim_cli_p95_ms\tsim_cli_p99_ms\tlate_%")
+        for s in report.stratified {
+            let pot = s.potentialSavedPerPosition.map { String(format: "%.2f", $0) } ?? "-"
+            let sp = s.standalonePotentialSavedPerPosition.map { String(format: "%.2f", $0) } ?? "-"
+            let row = [
+                "positions", s.group, report.speed, report.policy,
+                String(s.totalPositions), String(s.positives),
+                number(s.candidateAvailabilityPercent), number(s.top1Percent), number(s.hit3Percent),
+                number(s.top1AcceptablePercent), number(s.hit3AcceptablePercent),
+                number(s.coveragePercent), number(s.precisionAmongShownPercent),
+                String(s.extraShowsPositiveMismatch), String(s.extraShowsForbid),
+                String(s.extraShowsLowUtility), String(s.forbidModelQueries),
+                pot, sp,
+                milliseconds(s.simLookupP50MS), milliseconds(s.simLookupP95MS), milliseconds(s.simLookupP99MS),
+                number(s.lateRatePercent)
+            ]
+            print(row.joined(separator: "\t"))
+        }
+        print("")
+        print("section\tgroup\tspeed\tpolicy\tpassages\ttarget_chars\tshown\taccepted\tskipped_spans\tnet_savings\tnet_per_100_shows\tsim_net_per_1000_chars\tideal_net_per_1000_chars\tsim_cli_p50_ms\tsim_cli_p95_ms\tsim_cli_p99_ms\teditor_measured_p95_ms\tlate_%\tcancel_%\tready_ms\tpeak_rss_mb")
+        for p in report.passageSummaries {
+            let row = [
+                "passages", p.group, p.speed, report.policy,
+                String(p.passages), String(p.targetChars), String(p.shown),
+                String(p.accepted), String(p.skippedSpans), String(p.netSavings),
+                number(p.netSavingsPer100Shows),
+                number(p.simNetSavingsPer1000Chars), number(p.idealNetSavingsPer1000Chars),
+                milliseconds(p.simCliP50MS), milliseconds(p.simCliP95MS), milliseconds(p.simCliP99MS),
+                milliseconds(p.editorMeasuredP95MS),
+                number(p.lateRatePercent), number(p.cancelRatePercent),
+                number(report.readyTimeMS), number(report.peakRSSMB)
+            ]
+            print(row.joined(separator: "\t"))
+        }
+        if let jsonOut {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(report)
+            try data.write(to: jsonOut, options: .atomic)
+        }
+        if let positionsOut {
+            var lines = ["id\tlanguage\tdomain\ttask\tabstain_kind\tis_standalone\tprefix\texpected\tauto_shown\ttop3\tsource\twould_query_model\tcand_avail\ttop1_exact\thit3_exact\ttop1_acc\thit3_acc\tpot_saved\tsim_cli_lookup_ms\tlate\tphenomena"]
+            func esc(_ s: String) -> String {
+                s.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ")
+            }
+            for pos in report.positions {
+                let row = [
+                    pos.id, pos.language, pos.domain, pos.task.rawValue, pos.abstainKind?.rawValue ?? "-",
+                    pos.isStandalone ? "1" : "0", esc(pos.prefix), esc(pos.expected ?? "-"),
+                    esc(pos.autoShown ?? "-"), esc(pos.top3Candidates.joined(separator: "|")),
+                    pos.source, pos.wouldQueryModel ? "1" : "0",
+                    pos.candidateAvailable ? "1" : "0", pos.top1Exact ? "1" : "0", pos.hit3Exact ? "1" : "0",
+                    pos.top1Acceptable ? "1" : "0", pos.hit3Acceptable ? "1" : "0",
+                    String(pos.potentialSavedKeys), milliseconds(pos.simLookupMS),
+                    pos.lateForSpeed ? "1" : "0", pos.phenomena.joined(separator: ",")
+                ]
+                lines.append(row.joined(separator: "\t"))
+            }
+            try (lines.joined(separator: "\n") + "\n").write(to: positionsOut, atomically: true, encoding: .utf8)
+        }
+        exit(0)
+    }
     if args.first == "--compare-gaps" {
         guard args.count == 1 || (args.count == 2 && !args[1].hasPrefix("--")) else {
             throw NSError(domain: "KeyboopEvaluation", code: 1,

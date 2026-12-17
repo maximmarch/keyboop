@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 private struct Trace: Decodable {
@@ -631,5 +632,1291 @@ final class PredictionComparison {
                            modelShows: rows.filter { $0.source == .model }.count,
                            historyShows: rows.filter { $0.source == .history }.count)
         }
+    }
+}
+
+
+// MARK: - Task 1.4: v2 Benchmark Harness, Metrics Engine & Realistic Typing Simulator
+
+enum V2Task: String, Codable, CaseIterable, Hashable {
+    case completion
+    case nextWord = "next_word"
+    case abstain
+}
+
+enum V2AbstainKind: String, Codable, CaseIterable, Hashable {
+    case forbid
+    case lowUtility = "low_utility"
+}
+
+struct V2FieldContext: Codable, Equatable {
+    let secureField: Bool?
+    let windowSwitched: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case secureField = "secure_field"
+        case windowSwitched = "window_switched"
+    }
+
+    init(secureField: Bool? = nil, windowSwitched: Bool? = nil) {
+        self.secureField = secureField
+        self.windowSwitched = windowSwitched
+    }
+
+    var blocksPrediction: Bool {
+        secureField == true || windowSwitched == true
+    }
+}
+
+struct V2Turn: Codable, Equatable {
+    let turnIndex: Int
+    let text: String
+
+    enum CodingKeys: String, CodingKey {
+        case turnIndex = "turn_index"
+        case text
+    }
+}
+
+struct V2Passage: Codable, Equatable {
+    let sequenceID: String
+    let docID: String
+    let familyID: String
+    let split: String
+    let language: String
+    let domain: String
+    let fullTargetText: String
+    let positionIDs: [String]
+    let replayEligible: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case sequenceID = "sequence_id"
+        case docID = "doc_id"
+        case familyID = "family_id"
+        case split
+        case language
+        case domain
+        case fullTargetText = "full_target_text"
+        case positionIDs = "position_ids"
+        case replayEligible = "replay_eligible"
+    }
+}
+
+struct V2Position: Codable, Equatable {
+    let id: String
+    let familyID: String
+    let docID: String
+    let split: String
+    let language: String
+    let domain: String
+    let task: V2Task
+    let abstainKind: V2AbstainKind?
+    let leftContext: String
+    let prefix: String
+    let expected: String?
+    let acceptableAlternatives: [String]
+    let phenomena: [String]
+    let sequenceID: String?
+    let stepIndex: Int?
+    let caretOffset: Int?
+    let targetSpan: [Int]?
+    let rightText: String?
+    let fieldContext: V2FieldContext?
+    let turnIndex: Int?
+    let priorTurns: [V2Turn]?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case familyID = "family_id"
+        case docID = "doc_id"
+        case split
+        case language
+        case domain
+        case task
+        case abstainKind = "abstain_kind"
+        case leftContext = "left_context"
+        case prefix
+        case expected
+        case acceptableAlternatives = "acceptable_alternatives"
+        case phenomena
+        case sequenceID = "sequence_id"
+        case stepIndex = "step_index"
+        case caretOffset = "caret_offset"
+        case targetSpan = "target_span"
+        case rightText = "right_text"
+        case fieldContext = "field_context"
+        case turnIndex = "turn_index"
+        case priorTurns = "prior_turns"
+    }
+
+    init(id: String, familyID: String, docID: String, split: String, language: String, domain: String,
+         task: V2Task, abstainKind: V2AbstainKind?, leftContext: String, prefix: String, expected: String?,
+         acceptableAlternatives: [String], phenomena: [String], sequenceID: String?, stepIndex: Int?,
+         caretOffset: Int?, targetSpan: [Int]?, rightText: String?, fieldContext: V2FieldContext?,
+         turnIndex: Int? = nil, priorTurns: [V2Turn]? = nil) {
+        self.id = id
+        self.familyID = familyID
+        self.docID = docID
+        self.split = split
+        self.language = language
+        self.domain = domain
+        self.task = task
+        self.abstainKind = abstainKind
+        self.leftContext = leftContext
+        self.prefix = prefix
+        self.expected = expected
+        self.acceptableAlternatives = acceptableAlternatives
+        self.phenomena = phenomena
+        self.sequenceID = sequenceID
+        self.stepIndex = stepIndex
+        self.caretOffset = caretOffset
+        self.targetSpan = targetSpan
+        self.rightText = rightText
+        self.fieldContext = fieldContext
+        self.turnIndex = turnIndex
+        self.priorTurns = priorTurns
+    }
+
+    var isPositive: Bool { task != .abstain }
+    var isStandalone: Bool { sequenceID == nil }
+    var allAcceptableReferences: [String] {
+        guard isPositive, let expected, !expected.isEmpty else { return [] }
+        return [expected] + acceptableAlternatives.filter { !$0.isEmpty }
+    }
+}
+
+struct V2Dataset: Codable {
+    let schemaVersion: String
+    let datasetVersion: String
+    let split: String
+    let sealed: Bool
+    let passages: [V2Passage]
+    let positions: [V2Position]
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case datasetVersion = "dataset_version"
+        case split
+        case sealed
+        case passages
+        case positions
+    }
+}
+
+enum V2Speed: String, CaseIterable, Codable {
+    case ms60 = "60"
+    case ms120 = "120"
+    case ms200 = "200"
+    case ms400 = "400"
+    case ideal = "ideal"
+
+    var intervalMS: Double? {
+        switch self {
+        case .ms60: return 60
+        case .ms120: return 120
+        case .ms200: return 200
+        case .ms400: return 400
+        case .ideal: return nil
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .ideal: return "ideal"
+        default: return rawValue + "ms"
+        }
+    }
+}
+
+enum V2Policy: String, CaseIterable, Codable {
+    case baseline
+}
+
+/// Exact net-savings accounting per Task 1.4 specification:
+/// net_savings = sum(max(0, confirmed_insertion_len - 1)) - rapid_undo_losses - manual_triggers - candidate_switches.
+struct V2NetSavingsLedger: Codable, Equatable {
+    var shown = 0
+    var confirmedInsertions = 0
+    var confirmedInsertedChars = 0
+    var grossSavedActions = 0
+    var rapidUndos = 0
+    var rapidUndoLoss = 0
+    var manualTriggers = 0
+    var candidateSwitches = 0
+
+    var netSavings: Int {
+        grossSavedActions - rapidUndoLoss - manualTriggers - candidateSwitches
+    }
+
+    var netSavingsPer100Shows: Double? {
+        guard shown > 0 else { return nil }
+        return 100.0 * Double(netSavings) / Double(shown)
+    }
+
+    func netSavingsPer1000Chars(targetChars: Int) -> Double? {
+        guard targetChars > 0 else { return nil }
+        return 1000.0 * Double(netSavings) / Double(targetChars)
+    }
+
+    mutating func recordShow() {
+        shown += 1
+    }
+
+    @discardableResult
+    mutating func recordConfirmedInsertion(length: Int) -> Int {
+        let clamped = max(0, length)
+        let saved = max(0, clamped - 1)
+        confirmedInsertions += 1
+        confirmedInsertedChars += clamped
+        grossSavedActions += saved
+        return saved
+    }
+
+    mutating func recordRapidUndo(savedToReverse: Int) {
+        rapidUndos += 1
+        rapidUndoLoss += max(0, savedToReverse)
+    }
+
+    mutating func recordManualTrigger() {
+        manualTriggers += 1
+    }
+
+    mutating func recordCandidateSwitch() {
+        candidateSwitches += 1
+    }
+
+    mutating func merge(_ other: V2NetSavingsLedger) {
+        shown += other.shown
+        confirmedInsertions += other.confirmedInsertions
+        confirmedInsertedChars += other.confirmedInsertedChars
+        grossSavedActions += other.grossSavedActions
+        rapidUndos += other.rapidUndos
+        rapidUndoLoss += other.rapidUndoLoss
+        manualTriggers += other.manualTriggers
+        candidateSwitches += other.candidateSwitches
+    }
+}
+
+enum V2AcceptanceMatcher {
+    struct MatchResult: Equatable {
+        let insertion: String
+        let savedActions: Int
+        let advanceChars: Int
+        let remainder: String
+    }
+
+    /// Word-boundary match for single/multi-word candidate against an expected reference.
+    static func matchesCandidate(_ candidate: String, expected: String) -> Bool {
+        guard !expected.isEmpty, let first = candidate.split(separator: " ").first, !first.isEmpty else { return false }
+        return expected.hasPrefix(first) && expected.dropFirst(first.count).first?.isLetter != true
+    }
+
+    /// Checks whether accepting `suggestion` in `mode` matches `target` at character offset `offset`.
+    /// Never matches a partial word prefix. Includes trailing space only if `target` actually has a space next.
+    static func match(suggestion: String, in target: String, at offset: Int,
+                      mode: PredictionPhrase.Acceptance) -> MatchResult? {
+        let targetChars = Array(target)
+        guard offset >= 0, offset < targetChars.count else { return nil }
+        return match(suggestion: suggestion, in: targetChars, at: offset, mode: mode)
+    }
+
+    static func match(suggestion: String, in targetChars: [Character], at offset: Int,
+                      mode: PredictionPhrase.Acceptance) -> MatchResult? {
+        guard offset >= 0, offset < targetChars.count, !suggestion.isEmpty else { return nil }
+        let chunk: String
+        let remainder: String
+        switch mode {
+        case .word:
+            let first = PredictionPhrase.firstChunk(suggestion)
+            guard !first.isEmpty, first.last?.isWhitespace == false else { return nil }
+            chunk = first
+            remainder = String(suggestion.dropFirst(first.count).drop(while: \.isWhitespace))
+        case .visiblePhrase:
+            let trimmed = String(suggestion.reversed().drop(while: \.isWhitespace).reversed())
+            guard !trimmed.isEmpty else { return nil }
+            chunk = trimmed
+            remainder = ""
+        }
+        let chunkChars = Array(chunk)
+        guard offset + chunkChars.count <= targetChars.count else { return nil }
+        for i in 0..<chunkChars.count where targetChars[offset + i] != chunkChars[i] {
+            return nil
+        }
+        let afterIndex = offset + chunkChars.count
+        if afterIndex < targetChars.count, targetChars[afterIndex].isLetter {
+            return nil
+        }
+        let hasFollowingSpace = afterIndex < targetChars.count && targetChars[afterIndex] == " "
+        let insertion = hasFollowingSpace ? (chunk + " ") : chunk
+        let advance = chunkChars.count + (hasFollowingSpace ? 1 : 0)
+        return MatchResult(insertion: insertion, savedActions: max(0, insertion.count - 1),
+                           advanceChars: advance, remainder: remainder)
+    }
+}
+
+/// Deterministic event-driven typing simulator modeling Keyboop's real WordCompletion behavior:
+/// - 120ms debounce preserved during bursts (`WordCompletionRequest.appendTyped`, max 16 UTF-16 units)
+/// - Matching typing continuation (`PredictionPhrase.remaining`) without aborting or double-showing
+/// - Post-accept remainder display and immediate (`delayMS = 0`) next-word lookup
+/// - Rapid undo within `PredictionUsage.undoWindow` (2.0s), backspace cancellation, field switch, secure field
+struct TypingSessionSimulator {
+    private struct PendingLookup {
+        var debounceDeadlineMS: Double
+        var typedAheadUTF16: Int
+        var trigger: PredictionDecision.Trigger
+        var computeStartedAtMS: Double?
+        var readyAtMS: Double?
+        var computedSuffix: String?
+        var computedModelQuery: Bool = false
+    }
+
+    private struct AcceptedRecord {
+        let atMS: Double
+        let saved: Int
+        let previousBuffer: String
+    }
+
+    let index: WordCompletionIndex
+    let next: NextWordIndex
+    let policy: V2Policy
+    let fixedLookupMS: Double?
+
+    private(set) var buffer = ""
+    private(set) var rightText = ""
+    private(set) var secureField = false
+    private(set) var visibleSuggestion: String?
+    private(set) var visibleSinceMS: Double?
+    private(set) var ledger = V2NetSavingsLedger()
+    private(set) var lookupLatenciesMS: [Double] = []
+    private(set) var totalOpportunities = 0
+    private(set) var lateCount = 0
+    private(set) var totalRequests = 0
+    private(set) var cancelledCount = 0
+    private(set) var modelQueryCount = 0
+
+    private var pending: PendingLookup?
+    private var lastAccepted: AcceptedRecord?
+
+    init(index: WordCompletionIndex, next: NextWordIndex, policy: V2Policy = .baseline, fixedLookupMS: Double? = nil) {
+        self.index = index
+        self.next = next
+        self.policy = policy
+        self.fixedLookupMS = fixedLookupMS
+    }
+
+    mutating func seedBuffer(_ text: String, rightText: String = "") {
+        buffer = text
+        self.rightText = rightText
+        visibleSuggestion = nil
+        visibleSinceMS = nil
+        pending = nil
+    }
+
+    mutating func setSecureField(_ secure: Bool) {
+        secureField = secure
+        if secure {
+            if pending != nil { cancelledCount += 1 }
+            pending = nil
+            visibleSuggestion = nil
+            visibleSinceMS = nil
+        }
+    }
+
+    mutating func advanceClock(toMS nowMS: Double) {
+        advanceClock(toMS: nowMS, strictlyBefore: false)
+    }
+
+    mutating func advanceClockStrictlyBefore(toMS nowMS: Double) {
+        advanceClock(toMS: nowMS, strictlyBefore: true)
+    }
+
+    private mutating func advanceClock(toMS nowMS: Double, strictlyBefore: Bool) {
+        guard var current = pending else { return }
+        if current.computeStartedAtMS == nil {
+            let canStart = strictlyBefore ? (current.debounceDeadlineMS < nowMS) : (current.debounceDeadlineMS <= nowMS)
+            guard canStart else { return }
+            let eval = resolveCurrent(trigger: current.trigger)
+            let lookupMS = eval.lookupMS
+            current.computeStartedAtMS = current.debounceDeadlineMS
+            current.readyAtMS = current.debounceDeadlineMS + lookupMS
+            current.computedSuffix = eval.suffix
+            current.computedModelQuery = eval.wouldQueryModel
+            pending = current
+        }
+        guard let readyAt = current.readyAtMS else { return }
+        let ready = strictlyBefore ? (readyAt < nowMS) : (readyAt <= nowMS)
+        guard ready else { return }
+        pending = nil
+        if current.computedModelQuery {
+            modelQueryCount += 1
+        }
+        if let suffix = current.computedSuffix, !suffix.isEmpty {
+            visibleSuggestion = suffix
+            visibleSinceMS = readyAt
+            ledger.recordShow()
+        }
+    }
+
+    mutating func typeCharacter(_ ch: Character, atMS nowMS: Double) {
+        // Any lookup that finished strictly before this keystroke becomes visible first.
+        advanceClockStrictlyBefore(toMS: nowMS)
+
+        // 1. Continue matching visible suggestion without aborting or creating a second impression.
+        if let visible = visibleSuggestion {
+            buffer.append(ch)
+            if !secureField, let remainder = PredictionPhrase.remaining(visible, afterTyping: String(ch)) {
+                visibleSuggestion = remainder
+                return
+            }
+            visibleSuggestion = nil
+            visibleSinceMS = nil
+        } else if var active = pending {
+            // 2. Keystroke arrived before the pending lookup completed -> pre-key opportunity was late.
+            totalOpportunities += 1
+            lateCount += 1
+            buffer.append(ch)
+            let text = String(ch)
+            let absorbable = (text == " " || ch.isLetter) && !secureField
+                && (active.typedAheadUTF16 + text.utf16.count <= 16)
+            if absorbable {
+                active.typedAheadUTF16 += text.utf16.count
+                active.trigger = (ch == " " || ch == "\u{00A0}") ? .nextWord : .completion(useContext: true)
+                if active.computeStartedAtMS != nil {
+                    // Key arrived while lookup was in-flight: matches WordCompletion's 15ms follow-up retry.
+                    active.debounceDeadlineMS = nowMS + 15.0
+                    active.computeStartedAtMS = nil
+                    active.readyAtMS = nil
+                    active.computedSuffix = nil
+                    active.computedModelQuery = false
+                    pending = active
+                } else if nowMS >= active.debounceDeadlineMS {
+                    // Exact boundary (nowMS == debounceDeadlineMS): debounce fires now on updated buffer.
+                    let eval = resolveCurrent(trigger: active.trigger)
+                    active.computeStartedAtMS = nowMS
+                    active.readyAtMS = nowMS + eval.lookupMS
+                    active.computedSuffix = eval.suffix
+                    active.computedModelQuery = eval.wouldQueryModel
+                    pending = active
+                    // Note: at exact nowMS with lookupMS > 0, readyAtMS > nowMS so it is NOT yet visible at nowMS.
+                } else {
+                    // Before debounce deadline (< 120ms): keep original debounce deadline!
+                    pending = active
+                }
+                return
+            } else {
+                // Punctuation or burst overflow cancels the in-flight/pending burst.
+                cancelledCount += 1
+                pending = nil
+            }
+        } else {
+            buffer.append(ch)
+        }
+
+        // 3. Schedule a new automatic lookup if eligible.
+        guard !secureField else { return }
+        if ch == " " || ch == "\u{00A0}" {
+            scheduleLookup(trigger: .nextWord, delayMS: Double(PredictionDecision.debounceMS), atMS: nowMS)
+        } else if ch.isLetter {
+            scheduleLookup(trigger: .completion(useContext: true), delayMS: Double(PredictionDecision.debounceMS), atMS: nowMS)
+        }
+    }
+
+    mutating func backspace(atMS nowMS: Double) {
+        advanceClockStrictlyBefore(toMS: nowMS)
+        if pending != nil {
+            cancelledCount += 1
+            pending = nil
+        }
+        visibleSuggestion = nil
+        visibleSinceMS = nil
+        if !buffer.isEmpty {
+            buffer.removeLast()
+        }
+    }
+
+    mutating func rapidUndo(atMS nowMS: Double) {
+        if pending != nil {
+            cancelledCount += 1
+            pending = nil
+        }
+        visibleSuggestion = nil
+        visibleSinceMS = nil
+        guard let accepted = lastAccepted else { return }
+        let elapsed = nowMS - accepted.atMS
+        if elapsed >= 0 && elapsed <= PredictionUsage.undoWindow * 1000.0 {
+            ledger.recordRapidUndo(savedToReverse: accepted.saved)
+            buffer = accepted.previousBuffer
+            lastAccepted = nil
+        }
+    }
+
+    mutating func switchField(atMS nowMS: Double) {
+        if pending != nil {
+            cancelledCount += 1
+            pending = nil
+        }
+        visibleSuggestion = nil
+        visibleSinceMS = nil
+        lastAccepted = nil
+    }
+
+    @discardableResult
+    mutating func accept(mode: PredictionPhrase.Acceptance, targetText: String? = nil,
+                         atOffset: Int? = nil, atMS nowMS: Double) -> String? {
+        advanceClock(toMS: nowMS)
+        guard let visible = visibleSuggestion else { return nil }
+        let insertion: String
+        let remainder: String
+        if let targetText, let atOffset {
+            guard let matched = V2AcceptanceMatcher.match(suggestion: visible, in: targetText, at: atOffset, mode: mode) else {
+                return nil
+            }
+            insertion = matched.insertion
+            remainder = matched.remainder
+        } else {
+            guard let accepted = PredictionPhrase.accept(mode, suffix: visible, visible: visible) else {
+                return nil
+            }
+            insertion = accepted.insertion
+            remainder = accepted.remainder
+        }
+        let previousBuffer = buffer
+        let saved = ledger.recordConfirmedInsertion(length: insertion.count)
+        buffer += insertion
+        lastAccepted = AcceptedRecord(atMS: nowMS, saved: saved, previousBuffer: previousBuffer)
+        visibleSuggestion = nil
+        visibleSinceMS = nil
+        pending = nil
+
+        if !remainder.isEmpty {
+            // Remainder after accepting first word becomes the next impression.
+            visibleSuggestion = remainder
+            visibleSinceMS = nowMS
+            ledger.recordShow()
+        } else if !secureField && (buffer.last == " " || buffer.last == "\u{00A0}") {
+            // Matches WordCompletion.swift: immediate next-word lookup (delayMS = 0) after accepted word.
+            scheduleLookup(trigger: .nextWord, delayMS: 0, atMS: nowMS)
+        }
+        return insertion
+    }
+
+    private mutating func scheduleLookup(trigger: PredictionDecision.Trigger, delayMS: Double, atMS nowMS: Double) {
+        totalRequests += 1
+        totalOpportunities += 1
+        pending = PendingLookup(debounceDeadlineMS: nowMS + delayMS, typedAheadUTF16: 0, trigger: trigger)
+    }
+
+    private mutating func resolveCurrent(trigger: PredictionDecision.Trigger) -> (suffix: String?, wouldQueryModel: Bool, lookupMS: Double) {
+        if secureField {
+            return (nil, false, fixedLookupMS ?? 0)
+        }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let choice = PredictionV2Harness.resolveChoice(before: buffer, after: rightText, trigger: trigger,
+                                                       index: index, next: next, policy: policy)
+        let measured = elapsedMS(start)
+        let lookupMS = fixedLookupMS ?? measured
+        lookupLatenciesMS.append(lookupMS)
+        switch choice {
+        case .skip:
+            return (nil, false, lookupMS)
+        case let .dictionary(_, suffix), let .reference(_, suffix, _), let .personal(_, suffix):
+            return (suffix, false, lookupMS)
+        case .model:
+            return (nil, true, lookupMS)
+        }
+    }
+}
+
+struct V2PassageReplayResult: Codable {
+    let sequenceID: String
+    let language: String
+    let domain: String
+    let targetChars: Int
+    let accepted: Int
+    let skippedSpans: Int
+    let ledger: V2NetSavingsLedger
+    let lookupLatenciesMS: [Double]
+    let totalOpportunities: Int
+    let lateCount: Int
+    let totalRequests: Int
+    let cancelledCount: Int
+}
+
+enum V2SequentialReplay {
+    static func replayPassage(_ passage: V2Passage, positions: [V2Position],
+                              index: WordCompletionIndex, next: NextWordIndex,
+                              speed: V2Speed, policy: V2Policy = .baseline) -> V2PassageReplayResult {
+        let chars = Array(passage.fullTargetText)
+        var acceptedRanges: [(start: Int, end: Int)] = []
+        var accepted = 0
+
+        if speed == .ideal {
+            var ledger = V2NetSavingsLedger()
+            var latencies: [Double] = []
+            var totalOpportunities = 0
+            var totalRequests = 0
+            var caret = 0
+            var buffer = ""
+            var visible: String? = nil
+            while caret < chars.count {
+                let ch = chars[caret]
+                buffer.append(ch)
+                caret += 1
+                // Typing continuation parity: if previous suggestion matched the typed char, keep same impression.
+                if let current = visible {
+                    if let rem = PredictionPhrase.remaining(current, afterTyping: String(ch)) {
+                        visible = rem
+                    } else {
+                        visible = nil
+                    }
+                }
+                while caret < chars.count {
+                    if let active = visible {
+                        if let match = V2AcceptanceMatcher.match(suggestion: active, in: chars, at: caret, mode: .word),
+                           match.savedActions > 0 {
+                            _ = ledger.recordConfirmedInsertion(length: match.insertion.count)
+                            accepted += 1
+                            let spanStart = caret
+                            let spanEnd = caret + match.advanceChars
+                            acceptedRanges.append((spanStart, spanEnd))
+                            buffer += match.insertion
+                            caret = spanEnd
+                            visible = nil
+                            // Post-accept immediate next-word lookup (matches WordCompletion.swift line 1138).
+                            if caret < chars.count, buffer.last == " " || buffer.last == "\u{00A0}" {
+                                totalOpportunities += 1
+                                totalRequests += 1
+                                let start = DispatchTime.now().uptimeNanoseconds
+                                let nextChoice = PredictionV2Harness.resolveChoice(before: buffer, after: "", trigger: .nextWord,
+                                                                                   index: index, next: next, policy: policy)
+                                latencies.append(elapsedMS(start))
+                                switch nextChoice {
+                                case let .dictionary(_, s), let .reference(_, s, _), let .personal(_, s):
+                                    if !s.isEmpty { visible = s; ledger.recordShow() }
+                                case .skip, .model: break
+                                }
+                                continue
+                            }
+                            break
+                        }
+                        break
+                    }
+                    let last = buffer.last
+                    guard last == " " || last == "\u{00A0}" || last?.isLetter == true else { break }
+                    let trigger: PredictionDecision.Trigger = (last == " " || last == "\u{00A0}") ? .nextWord : .completion(useContext: true)
+                    totalOpportunities += 1
+                    totalRequests += 1
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    let choice = PredictionV2Harness.resolveChoice(before: buffer, after: "", trigger: trigger,
+                                                                   index: index, next: next, policy: policy)
+                    latencies.append(elapsedMS(start))
+                    switch choice {
+                    case let .dictionary(_, s), let .reference(_, s, _), let .personal(_, s):
+                        if !s.isEmpty { visible = s; ledger.recordShow() }
+                    case .skip, .model:
+                        break
+                    }
+                    if visible == nil { break }
+                }
+            }
+            let skipped = countSkippedPositions(positions, acceptedRanges: acceptedRanges)
+            return V2PassageReplayResult(sequenceID: passage.sequenceID, language: passage.language, domain: passage.domain,
+                                         targetChars: chars.count, accepted: accepted, skippedSpans: skipped,
+                                         ledger: ledger, lookupLatenciesMS: latencies,
+                                         totalOpportunities: totalOpportunities, lateCount: 0,
+                                         totalRequests: totalRequests, cancelledCount: 0)
+        }
+
+        let stepMS = speed.intervalMS!
+        var sim = TypingSessionSimulator(index: index, next: next, policy: policy)
+        var caret = 0
+        var clockMS = 0.0
+        while caret < chars.count {
+            if caret > 0 {
+                sim.advanceClockStrictlyBefore(toMS: clockMS)
+                if let visible = sim.visibleSuggestion,
+                   let match = V2AcceptanceMatcher.match(suggestion: visible, in: chars, at: caret, mode: .word),
+                   match.savedActions > 0 {
+                    let spanStart = caret
+                    let spanEnd = caret + match.advanceChars
+                    _ = sim.accept(mode: .word, targetText: passage.fullTargetText, atOffset: caret, atMS: clockMS)
+                    acceptedRanges.append((spanStart, spanEnd))
+                    accepted += 1
+                    caret = spanEnd
+                    clockMS += stepMS
+                    continue
+                }
+            }
+            sim.typeCharacter(chars[caret], atMS: clockMS)
+            caret += 1
+            clockMS += stepMS
+        }
+        // Flush any trailing pending lookup after final character.
+        sim.advanceClock(toMS: clockMS + Double(PredictionDecision.debounceMS) + 10.0)
+        let skipped = countSkippedPositions(positions, acceptedRanges: acceptedRanges)
+        return V2PassageReplayResult(sequenceID: passage.sequenceID, language: passage.language, domain: passage.domain,
+                                     targetChars: chars.count, accepted: accepted, skippedSpans: skipped,
+                                     ledger: sim.ledger, lookupLatenciesMS: sim.lookupLatenciesMS,
+                                     totalOpportunities: sim.totalOpportunities, lateCount: sim.lateCount,
+                                     totalRequests: sim.totalRequests, cancelledCount: sim.cancelledCount)
+    }
+
+    private static func countSkippedPositions(_ positions: [V2Position], acceptedRanges: [(start: Int, end: Int)]) -> Int {
+        var skipped = 0
+        for pos in positions {
+            guard let offset = pos.caretOffset else { continue }
+            let covered = acceptedRanges.contains { range in
+                if offset > range.start && offset < range.end { return true }
+                if let span = pos.targetSpan, span.count == 2, span[1] > span[0],
+                   span[0] > range.start && span[0] < range.end {
+                    return true
+                }
+                return false
+            }
+            if covered { skipped += 1 }
+        }
+        return skipped
+    }
+}
+
+struct V2PositionEvaluation: Codable {
+    let id: String
+    let language: String
+    let domain: String
+    let task: V2Task
+    let abstainKind: V2AbstainKind?
+    let isStandalone: Bool
+    let prefix: String
+    let expected: String?
+    let autoShown: String?
+    let top3Candidates: [String]
+    let source: String
+    let wouldQueryModel: Bool
+    let candidateAvailable: Bool
+    let top1Exact: Bool
+    let hit3Exact: Bool
+    let top1Acceptable: Bool
+    let hit3Acceptable: Bool
+    let potentialSavedKeys: Int
+    let simLookupMS: Double
+    let lateForSpeed: Bool
+    let phenomena: [String]
+}
+
+struct V2StratifiedMetrics: Codable {
+    let group: String
+    var totalPositions = 0
+    var positives = 0
+    var negatives = 0
+    var negativesForbid = 0
+    var negativesLowUtility = 0
+    var candidateAvailable = 0
+    var top1Exact = 0
+    var hit3Exact = 0
+    var top1Acceptable = 0
+    var hit3Acceptable = 0
+    var shownTotal = 0
+    var shownPositive = 0
+    var extraShowsPositiveMismatch = 0
+    var extraShowsForbid = 0
+    var extraShowsLowUtility = 0
+    var forbidModelQueries = 0
+    var potentialSavedKeys = 0
+    var standalonePositives = 0
+    var standalonePotentialSavedKeys = 0
+    var simLookupLatenciesMS: [Double] = []
+    var totalOpportunities = 0
+    var lateCount = 0
+    var totalRequests = 0
+    var cancelledCount = 0
+
+    var candidateAvailabilityPercent: Double? {
+        positives > 0 ? 100.0 * Double(candidateAvailable) / Double(positives) : nil
+    }
+    var top1Percent: Double? {
+        positives > 0 ? 100.0 * Double(top1Exact) / Double(positives) : nil
+    }
+    var hit3Percent: Double? {
+        positives > 0 ? 100.0 * Double(hit3Exact) / Double(positives) : nil
+    }
+    var top1AcceptablePercent: Double? {
+        positives > 0 ? 100.0 * Double(top1Acceptable) / Double(positives) : nil
+    }
+    var hit3AcceptablePercent: Double? {
+        positives > 0 ? 100.0 * Double(hit3Acceptable) / Double(positives) : nil
+    }
+    var coveragePercent: Double? {
+        positives > 0 ? 100.0 * Double(shownPositive) / Double(positives) : nil
+    }
+    var precisionAmongShownPercent: Double? {
+        shownTotal > 0 ? 100.0 * Double(top1Exact) / Double(shownTotal) : nil
+    }
+    var precisionPositiveShownPercent: Double? {
+        shownPositive > 0 ? 100.0 * Double(top1Exact) / Double(shownPositive) : nil
+    }
+    var potentialSavedPerPosition: Double? {
+        positives > 0 ? Double(potentialSavedKeys) / Double(positives) : nil
+    }
+    var standalonePotentialSavedPerPosition: Double? {
+        standalonePositives > 0 ? Double(standalonePotentialSavedKeys) / Double(standalonePositives) : nil
+    }
+    var simLookupP50MS: Double? { PredictionV2Harness.percentile(0.50, in: simLookupLatenciesMS) }
+    var simLookupP95MS: Double? { PredictionV2Harness.percentile(0.95, in: simLookupLatenciesMS) }
+    var simLookupP99MS: Double? { PredictionV2Harness.percentile(0.99, in: simLookupLatenciesMS) }
+    var lateRatePercent: Double? {
+        totalOpportunities > 0 ? 100.0 * Double(lateCount) / Double(totalOpportunities) : nil
+    }
+    var cancelRatePercent: Double? {
+        totalRequests > 0 ? 100.0 * Double(cancelledCount) / Double(totalRequests) : nil
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case group, totalPositions, positives, negatives, negativesForbid, negativesLowUtility
+        case candidateAvailable, top1Exact, hit3Exact, top1Acceptable, hit3Acceptable
+        case shownTotal, shownPositive, extraShowsPositiveMismatch, extraShowsForbid, extraShowsLowUtility
+        case forbidModelQueries, potentialSavedKeys, standalonePositives, standalonePotentialSavedKeys
+        case candidateAvailabilityPercent, top1Percent, hit3Percent, top1AcceptablePercent, hit3AcceptablePercent
+        case coveragePercent, precisionAmongShownPercent, precisionPositiveShownPercent
+        case potentialSavedPerPosition, standalonePotentialSavedPerPosition
+        case simLookupP50MS, simLookupP95MS, simLookupP99MS, lateRatePercent, cancelRatePercent
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(group, forKey: .group)
+        try c.encode(totalPositions, forKey: .totalPositions)
+        try c.encode(positives, forKey: .positives)
+        try c.encode(negatives, forKey: .negatives)
+        try c.encode(negativesForbid, forKey: .negativesForbid)
+        try c.encode(negativesLowUtility, forKey: .negativesLowUtility)
+        try c.encode(candidateAvailable, forKey: .candidateAvailable)
+        try c.encode(top1Exact, forKey: .top1Exact)
+        try c.encode(hit3Exact, forKey: .hit3Exact)
+        try c.encode(top1Acceptable, forKey: .top1Acceptable)
+        try c.encode(hit3Acceptable, forKey: .hit3Acceptable)
+        try c.encode(shownTotal, forKey: .shownTotal)
+        try c.encode(shownPositive, forKey: .shownPositive)
+        try c.encode(extraShowsPositiveMismatch, forKey: .extraShowsPositiveMismatch)
+        try c.encode(extraShowsForbid, forKey: .extraShowsForbid)
+        try c.encode(extraShowsLowUtility, forKey: .extraShowsLowUtility)
+        try c.encode(forbidModelQueries, forKey: .forbidModelQueries)
+        try c.encode(potentialSavedKeys, forKey: .potentialSavedKeys)
+        try c.encode(standalonePositives, forKey: .standalonePositives)
+        try c.encode(standalonePotentialSavedKeys, forKey: .standalonePotentialSavedKeys)
+        try c.encode(candidateAvailabilityPercent, forKey: .candidateAvailabilityPercent)
+        try c.encode(top1Percent, forKey: .top1Percent)
+        try c.encode(hit3Percent, forKey: .hit3Percent)
+        try c.encode(top1AcceptablePercent, forKey: .top1AcceptablePercent)
+        try c.encode(hit3AcceptablePercent, forKey: .hit3AcceptablePercent)
+        try c.encode(coveragePercent, forKey: .coveragePercent)
+        try c.encode(precisionAmongShownPercent, forKey: .precisionAmongShownPercent)
+        try c.encode(precisionPositiveShownPercent, forKey: .precisionPositiveShownPercent)
+        try c.encode(potentialSavedPerPosition, forKey: .potentialSavedPerPosition)
+        try c.encode(standalonePotentialSavedPerPosition, forKey: .standalonePotentialSavedPerPosition)
+        try c.encode(simLookupP50MS, forKey: .simLookupP50MS)
+        try c.encode(simLookupP95MS, forKey: .simLookupP95MS)
+        try c.encode(simLookupP99MS, forKey: .simLookupP99MS)
+        try c.encode(lateRatePercent, forKey: .lateRatePercent)
+        try c.encode(cancelRatePercent, forKey: .cancelRatePercent)
+    }
+
+    init(group: String) {
+        self.group = group
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        group = try c.decode(String.self, forKey: .group)
+        totalPositions = try c.decode(Int.self, forKey: .totalPositions)
+        positives = try c.decode(Int.self, forKey: .positives)
+        negatives = try c.decode(Int.self, forKey: .negatives)
+        negativesForbid = try c.decode(Int.self, forKey: .negativesForbid)
+        negativesLowUtility = try c.decode(Int.self, forKey: .negativesLowUtility)
+        candidateAvailable = try c.decode(Int.self, forKey: .candidateAvailable)
+        top1Exact = try c.decode(Int.self, forKey: .top1Exact)
+        hit3Exact = try c.decode(Int.self, forKey: .hit3Exact)
+        top1Acceptable = try c.decode(Int.self, forKey: .top1Acceptable)
+        hit3Acceptable = try c.decode(Int.self, forKey: .hit3Acceptable)
+        shownTotal = try c.decode(Int.self, forKey: .shownTotal)
+        shownPositive = try c.decode(Int.self, forKey: .shownPositive)
+        extraShowsPositiveMismatch = try c.decode(Int.self, forKey: .extraShowsPositiveMismatch)
+        extraShowsForbid = try c.decode(Int.self, forKey: .extraShowsForbid)
+        extraShowsLowUtility = try c.decode(Int.self, forKey: .extraShowsLowUtility)
+        forbidModelQueries = try c.decode(Int.self, forKey: .forbidModelQueries)
+        potentialSavedKeys = try c.decode(Int.self, forKey: .potentialSavedKeys)
+        standalonePositives = try c.decode(Int.self, forKey: .standalonePositives)
+        standalonePotentialSavedKeys = try c.decode(Int.self, forKey: .standalonePotentialSavedKeys)
+    }
+}
+
+struct V2PassageSummary: Codable {
+    let group: String
+    let speed: String
+    let passages: Int
+    let targetChars: Int
+    let shown: Int
+    let accepted: Int
+    let skippedSpans: Int
+    let netSavings: Int
+    let netSavingsPer100Shows: Double?
+    let simNetSavingsPer1000Chars: Double?
+    let idealNetSavingsPer1000Chars: Double?
+    let simCliP50MS: Double?
+    let simCliP95MS: Double?
+    let simCliP99MS: Double?
+    let editorMeasuredP95MS: Double?
+    let lateRatePercent: Double?
+    let cancelRatePercent: Double?
+}
+
+struct V2BenchmarkReport: Codable {
+    let datasetVersion: String
+    let datasetSplit: String
+    let speed: String
+    let policy: String
+    let latencyMeasurementSource: String
+    let readyTimeMS: Double
+    let peakRSSMB: Double
+    let stratified: [V2StratifiedMetrics]
+    let passageSummaries: [V2PassageSummary]
+    let positions: [V2PositionEvaluation]
+}
+
+enum PredictionV2Harness {
+    static func peakRSSMB() -> Double {
+        var usage = rusage()
+        guard getrusage(RUSAGE_SELF, &usage) == 0 else { return 0 }
+        #if os(macOS)
+        return Double(usage.ru_maxrss) / (1024.0 * 1024.0)
+        #else
+        return Double(usage.ru_maxrss) / 1024.0
+        #endif
+    }
+
+    static func percentile(_ fraction: Double, in values: [Double]) -> Double? {
+        guard !values.isEmpty else { return nil }
+        let sorted = values.sorted()
+        let index = max(0, min(sorted.count - 1, Int(ceil(Double(sorted.count) * fraction)) - 1))
+        return sorted[index]
+    }
+
+    static func loadDataset(at url: URL, allowSealedHoldout: Bool = false) throws -> V2Dataset {
+        let filename = url.lastPathComponent.lowercased()
+        if !allowSealedHoldout && filename.contains("holdout") {
+            throw EvalError("Refused to load sealed/holdout dataset '\(url.lastPathComponent)'. Pass --allow-sealed-holdout explicitly only for final evaluation.")
+        }
+        let data = try Data(contentsOf: url)
+        let dataset = try JSONDecoder().decode(V2Dataset.self, from: data)
+        if !allowSealedHoldout && dataset.sealed {
+            throw EvalError("Refused to load dataset '\(url.lastPathComponent)' marked sealed=true. Pass --allow-sealed-holdout explicitly only for final evaluation.")
+        }
+        return dataset
+    }
+
+    static func resolveChoice(before: String, after: String, trigger: PredictionDecision.Trigger,
+                              index: WordCompletionIndex, next: NextWordIndex,
+                              policy: V2Policy = .baseline) -> PredictionDecision.Choice {
+        switch policy {
+        case .baseline:
+            return PredictionDecision.resolve(before: before, after: after, startsAtFieldStart: true,
+                                              trigger: trigger, index: index, next: next)
+        }
+    }
+
+    /// Pre-ranking recall check separating dictionary poverty from ranking/selection errors.
+    static func isCandidateAvailable(position: V2Position, index: WordCompletionIndex, next: NextWordIndex,
+                                     top3: [String], autoShown: String?) -> Bool {
+        guard position.isPositive, let expected = position.expected, !expected.isEmpty else { return false }
+        if let autoShown, V2AcceptanceMatcher.matchesCandidate(autoShown, expected: expected) { return true }
+        if top3.contains(where: { V2AcceptanceMatcher.matchesCandidate($0, expected: expected) }) { return true }
+
+        let before = position.leftContext.replacingOccurrences(of: "\u{00A0}", with: " ")
+        let after = position.rightText ?? ""
+        switch position.task {
+        case .completion:
+            guard let prefix = WordCompletionIndex.prefix(before: before, after: after, startsAtFieldStart: true),
+                  prefix.count >= 3 else { return false }
+            let normalized = prefix.precomposedStringWithCanonicalMapping
+            let key = WordCompletionIndex.key(normalized)
+            let uppercase = normalized == normalized.uppercased()
+            guard uppercase || normalized == key || normalized.dropFirst() == key.dropFirst() else { return false }
+            let token = String(expected.prefix(while: \.isLetter))
+            guard token.count >= 2 else { return false }
+            if index.contains(prefix + token) { return true }
+            let preceding = String(before.dropLast(prefix.count))
+            if let preferred = next.predict(before: preceding, startsAtFieldStart: true),
+               WordCompletionIndex.key(preferred) == WordCompletionIndex.key(prefix + token) {
+                return true
+            }
+            return false
+        case .nextWord:
+            let alts = next.alternatives(before: before, startsAtFieldStart: true)
+            return alts.contains { V2AcceptanceMatcher.matchesCandidate($0, expected: expected) }
+        case .abstain:
+            return false
+        }
+    }
+
+    static func evaluatePosition(_ position: V2Position, index: WordCompletionIndex, next: NextWordIndex,
+                                 policy: V2Policy = .baseline, speed: V2Speed = .ideal) -> V2PositionEvaluation {
+        if position.fieldContext?.blocksPrediction == true {
+            return V2PositionEvaluation(
+                id: position.id, language: position.language, domain: position.domain, task: position.task,
+                abstainKind: position.abstainKind, isStandalone: position.isStandalone, prefix: position.prefix,
+                expected: position.expected, autoShown: nil, top3Candidates: [], source: "blocked",
+                wouldQueryModel: false, candidateAvailable: false, top1Exact: false, hit3Exact: false,
+                top1Acceptable: false, hit3Acceptable: false, potentialSavedKeys: 0,
+                simLookupMS: 0, lateForSpeed: false, phenomena: position.phenomena
+            )
+        }
+
+        let before = position.leftContext
+        let after = position.rightText ?? ""
+        // Derive trigger solely from left context (same as live app) to avoid any label leakage.
+        let completing = before.last != " " && before.last != "\u{00A0}"
+        let trigger: PredictionDecision.Trigger = completing ? .completion(useContext: true) : .nextWord
+
+        let start = DispatchTime.now().uptimeNanoseconds
+        let choice = resolveChoice(before: before, after: after, trigger: trigger, index: index, next: next, policy: policy)
+        let lookupMS = elapsedMS(start)
+        let top3 = PredictionAlternatives.suffixes(for: choice, before: before, startsAtFieldStart: true,
+                                                   index: index, next: next)
+
+        let rawShown: String?
+        let source: String
+        let wouldQueryModel: Bool
+        switch choice {
+        case .skip:
+            rawShown = nil
+            source = "skip"
+            wouldQueryModel = false
+        case let .dictionary(_, suffix):
+            rawShown = suffix
+            source = completing ? "frequencyDict" : "nextWordPhrases"
+            wouldQueryModel = false
+        case let .reference(_, suffix, refSource):
+            rawShown = suffix
+            source = "reference:\(refSource)"
+            wouldQueryModel = false
+        case let .personal(_, suffix):
+            rawShown = suffix
+            source = "learnedHistory"
+            wouldQueryModel = false
+        case .model:
+            rawShown = nil
+            source = "model"
+            wouldQueryModel = true
+        }
+
+        // Single-position speed check: compares debounce + lookup against next-key interval.
+        let lateForSpeed: Bool
+        if let interval = speed.intervalMS {
+            lateForSpeed = (Double(PredictionDecision.debounceMS) + lookupMS) >= interval
+        } else {
+            lateForSpeed = false
+        }
+        let autoShown = lateForSpeed ? nil : rawShown
+
+        let expected = position.expected ?? ""
+        let acceptable = position.allAcceptableReferences
+        let available = isCandidateAvailable(position: position, index: index, next: next, top3: top3, autoShown: rawShown)
+        let top1Exact = position.isPositive && autoShown.map { V2AcceptanceMatcher.matchesCandidate($0, expected: expected) } == true
+        let top1Acceptable = position.isPositive && autoShown.map { shown in
+            acceptable.contains { V2AcceptanceMatcher.matchesCandidate(shown, expected: $0) }
+        } == true
+        let hit3Exact = position.isPositive && top3.contains { V2AcceptanceMatcher.matchesCandidate($0, expected: expected) }
+        let hit3Acceptable = position.isPositive && top3.contains { cand in
+            acceptable.contains { V2AcceptanceMatcher.matchesCandidate(cand, expected: $0) }
+        }
+
+        let potentialSaved: Int
+        if top1Exact, let autoShown, let first = autoShown.split(separator: " ").first {
+            // Standalone position potential savings (word chars minus 1 accept action).
+            potentialSaved = max(0, first.count - 1)
+        } else {
+            potentialSaved = 0
+        }
+
+        return V2PositionEvaluation(
+            id: position.id, language: position.language, domain: position.domain, task: position.task,
+            abstainKind: position.abstainKind, isStandalone: position.isStandalone, prefix: position.prefix,
+            expected: position.expected, autoShown: autoShown, top3Candidates: top3, source: source,
+            wouldQueryModel: wouldQueryModel, candidateAvailable: available,
+            top1Exact: top1Exact, hit3Exact: hit3Exact, top1Acceptable: top1Acceptable, hit3Acceptable: hit3Acceptable,
+            potentialSavedKeys: potentialSaved, simLookupMS: lookupMS, lateForSpeed: lateForSpeed,
+            phenomena: position.phenomena
+        )
+    }
+
+    static func evaluateDataset(_ dataset: V2Dataset, index: WordCompletionIndex, next: NextWordIndex,
+                                speed: V2Speed, policy: V2Policy = .baseline,
+                                readyTimeMS: Double) -> V2BenchmarkReport {
+        // 1. Evaluate every position (stratified synthetic diagnostics).
+        let posEvals = dataset.positions.map {
+            evaluatePosition($0, index: index, next: next, policy: policy, speed: speed)
+        }
+
+        // Build ordered stratification groups:
+        // all, lang:ru, lang:ru_en, lang:en, task:completion, task:next_word, task:abstain,
+        // abstain_kind:forbid, abstain_kind:low_utility, and lang x task combinations.
+        var groupNames = ["all"]
+        let languages = ["ru", "ru_en", "en"]
+        for lang in languages { groupNames.append("lang:\(lang)") }
+        for task in V2Task.allCases { groupNames.append("task:\(task.rawValue)") }
+        for kind in V2AbstainKind.allCases { groupNames.append("abstain_kind:\(kind.rawValue)") }
+        for lang in languages {
+            for task in V2Task.allCases {
+                groupNames.append("lang:\(lang)/task:\(task.rawValue)")
+            }
+        }
+
+        func matchesGroup(_ eval: V2PositionEvaluation, _ group: String) -> Bool {
+            if group == "all" { return true }
+            if group == "lang:\(eval.language)" { return true }
+            if group == "task:\(eval.task.rawValue)" { return true }
+            if let kind = eval.abstainKind, group == "abstain_kind:\(kind.rawValue)" { return true }
+            if group == "lang:\(eval.language)/task:\(eval.task.rawValue)" { return true }
+            return false
+        }
+
+        let stratified: [V2StratifiedMetrics] = groupNames.compactMap { group in
+            let rows = posEvals.filter { matchesGroup($0, group) }
+            if rows.isEmpty && group != "all" { return nil }
+            var m = V2StratifiedMetrics(group: group)
+            for row in rows {
+                m.totalPositions += 1
+                m.totalOpportunities += 1
+                m.totalRequests += 1
+                if row.lateForSpeed { m.lateCount += 1 }
+                m.simLookupLatenciesMS.append(row.simLookupMS)
+                let shown = row.autoShown != nil
+                if shown { m.shownTotal += 1 }
+                if row.task != .abstain {
+                    m.positives += 1
+                    if row.candidateAvailable { m.candidateAvailable += 1 }
+                    if row.top1Exact { m.top1Exact += 1 }
+                    if row.hit3Exact { m.hit3Exact += 1 }
+                    if row.top1Acceptable { m.top1Acceptable += 1 }
+                    if row.hit3Acceptable { m.hit3Acceptable += 1 }
+                    if shown {
+                        m.shownPositive += 1
+                        if !row.top1Exact { m.extraShowsPositiveMismatch += 1 }
+                    }
+                    m.potentialSavedKeys += row.potentialSavedKeys
+                    if row.isStandalone {
+                        m.standalonePositives += 1
+                        m.standalonePotentialSavedKeys += row.potentialSavedKeys
+                    }
+                } else {
+                    m.negatives += 1
+                    switch row.abstainKind {
+                    case .forbid:
+                        m.negativesForbid += 1
+                        if shown { m.extraShowsForbid += 1 }
+                        if row.wouldQueryModel { m.forbidModelQueries += 1 }
+                    case .lowUtility, .none:
+                        m.negativesLowUtility += 1
+                        if shown { m.extraShowsLowUtility += 1 }
+                    }
+                }
+            }
+            return m
+        }
+
+        // 2. Sequential passage replay (both at requested speed AND ideal offline reference).
+        let eligiblePassages = dataset.passages.filter(\.replayEligible)
+        let positionsBySeq = Dictionary(grouping: dataset.positions.filter { $0.sequenceID != nil }, by: { $0.sequenceID! })
+        let simReplays = eligiblePassages.map { passage in
+            V2SequentialReplay.replayPassage(passage, positions: positionsBySeq[passage.sequenceID] ?? [],
+                                             index: index, next: next, speed: speed, policy: policy)
+        }
+        let idealReplays: [V2PassageReplayResult]
+        if speed == .ideal {
+            idealReplays = simReplays
+        } else {
+            idealReplays = eligiblePassages.map { passage in
+                V2SequentialReplay.replayPassage(passage, positions: positionsBySeq[passage.sequenceID] ?? [],
+                                                 index: index, next: next, speed: .ideal, policy: policy)
+            }
+        }
+
+        let passageGroups = ["all", "lang:ru", "lang:ru_en", "lang:en"]
+        let passageSummaries: [V2PassageSummary] = passageGroups.compactMap { group in
+            func matches(_ r: V2PassageReplayResult) -> Bool {
+                group == "all" || group == "lang:\(r.language)"
+            }
+            let simRows = simReplays.filter(matches)
+            let idealRows = idealReplays.filter(matches)
+            if simRows.isEmpty && group != "all" { return nil }
+            var mergedLedger = V2NetSavingsLedger()
+            var idealLedger = V2NetSavingsLedger()
+            var targetChars = 0
+            var accepted = 0
+            var skipped = 0
+            var latencies: [Double] = []
+            var opps = 0
+            var lates = 0
+            var reqs = 0
+            var cancels = 0
+            for r in simRows {
+                mergedLedger.merge(r.ledger)
+                targetChars += r.targetChars
+                accepted += r.accepted
+                skipped += r.skippedSpans
+                latencies.append(contentsOf: r.lookupLatenciesMS)
+                opps += r.totalOpportunities
+                lates += r.lateCount
+                reqs += r.totalRequests
+                cancels += r.cancelledCount
+            }
+            for r in idealRows {
+                idealLedger.merge(r.ledger)
+            }
+            return V2PassageSummary(
+                group: group,
+                speed: speed.label,
+                passages: simRows.count,
+                targetChars: targetChars,
+                shown: mergedLedger.shown,
+                accepted: accepted,
+                skippedSpans: skipped,
+                netSavings: mergedLedger.netSavings,
+                netSavingsPer100Shows: mergedLedger.netSavingsPer100Shows,
+                simNetSavingsPer1000Chars: mergedLedger.netSavingsPer1000Chars(targetChars: targetChars),
+                idealNetSavingsPer1000Chars: idealLedger.netSavingsPer1000Chars(targetChars: targetChars),
+                simCliP50MS: percentile(0.50, in: latencies),
+                simCliP95MS: percentile(0.95, in: latencies),
+                simCliP99MS: percentile(0.99, in: latencies),
+                editorMeasuredP95MS: nil,
+                lateRatePercent: opps > 0 ? 100.0 * Double(lates) / Double(opps) : nil,
+                cancelRatePercent: reqs > 0 ? 100.0 * Double(cancels) / Double(reqs) : nil
+            )
+        }
+
+        return V2BenchmarkReport(
+            datasetVersion: dataset.datasetVersion,
+            datasetSplit: dataset.split,
+            speed: speed.label,
+            policy: policy.rawValue,
+            latencyMeasurementSource: "simulated_cli",
+            readyTimeMS: readyTimeMS,
+            peakRSSMB: peakRSSMB(),
+            stratified: stratified,
+            passageSummaries: passageSummaries,
+            positions: posEvals
+        )
+    }
+
+    static func run(datasetURL: URL, resources: URL, speed: V2Speed, policy: V2Policy = .baseline,
+                    allowSealedHoldout: Bool = false) throws -> V2BenchmarkReport {
+        // Enforce sealed/holdout guard BEFORE loading heavy resources.
+        let dataset = try loadDataset(at: datasetURL, allowSealedHoldout: allowSealedHoldout)
+        let readyStart = DispatchTime.now().uptimeNanoseconds
+        let data = LayoutData.shared
+        guard data.isLoaded else { throw EvalError("Missing layout dictionaries") }
+        let index = try CompletionVocabulary.index(words: data.wordsRu.union(data.wordsEn), resources: resources)
+        let next = try JSONDecoder().decode(NextWordIndex.self, from: Data(contentsOf: resources.appendingPathComponent("next_words.json")))
+        let readyMS = elapsedMS(readyStart)
+        return evaluateDataset(dataset, index: index, next: next, speed: speed, policy: policy, readyTimeMS: readyMS)
     }
 }

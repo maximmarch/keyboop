@@ -1,0 +1,462 @@
+import Foundation
+
+private func check(_ condition: @autoclosure () -> Bool, _ message: String, file: StaticString = #file, line: UInt = #line) {
+    if !condition() {
+        fputs("FAIL (\(file):\(line)): \(message)\n", stderr)
+        exit(1)
+    }
+}
+
+private func approx(_ a: Double?, _ b: Double, eps: Double = 1e-6) -> Bool {
+    guard let a else { return false }
+    return abs(a - b) <= eps
+}
+
+// MARK: - 1. Exact Reference Math (Task 1.4 Specification)
+
+func testReferenceNetSavingsMath() {
+    // 100-char target, two confirmed insertions (len 6 and len 4 incl. spaces),
+    // 2nd immediately undone, 1 manual trigger, 1 candidate switch:
+    // 5 + 3 - 3 - 1 - 1 = 3 saved actions = 30.0 per 1,000 chars.
+    var ledger = V2NetSavingsLedger()
+    ledger.recordShow()
+    let saved1 = ledger.recordConfirmedInsertion(length: 6)
+    check(saved1 == 5, "len 6 insertion should save 5 actions, got \(saved1)")
+
+    ledger.recordShow()
+    let saved2 = ledger.recordConfirmedInsertion(length: 4)
+    check(saved2 == 3, "len 4 insertion should save 3 actions, got \(saved2)")
+
+    ledger.recordRapidUndo(savedToReverse: saved2)
+    ledger.recordManualTrigger()
+    ledger.recordCandidateSwitch()
+
+    check(ledger.confirmedInsertions == 2, "expected 2 confirmed insertions")
+    check(ledger.rapidUndos == 1, "expected 1 rapid undo")
+    check(ledger.manualTriggers == 1, "expected 1 manual trigger")
+    check(ledger.candidateSwitches == 1, "expected 1 candidate switch")
+    check(ledger.netSavings == 3, "expected netSavings == 3, got \(ledger.netSavings)")
+    check(approx(ledger.netSavingsPer1000Chars(targetChars: 100), 30.0),
+          "expected 30.0 per 1,000 chars, got \(String(describing: ledger.netSavingsPer1000Chars(targetChars: 100)))")
+    check(approx(ledger.netSavingsPer100Shows, 150.0),
+          "expected 150.0 per 100 shows, got \(String(describing: ledger.netSavingsPer100Shows))")
+}
+
+// MARK: - 2. Zero Denominators & Negative Net Savings
+
+func testZeroDenominatorsAndNegativeNetSavings() {
+    let empty = V2NetSavingsLedger()
+    check(empty.netSavings == 0, "empty ledger netSavings should be 0")
+    check(empty.netSavingsPer100Shows == nil, "0 shows should yield nil per-100-shows (no NaN/Inf)")
+    check(empty.netSavingsPer1000Chars(targetChars: 0) == nil, "0 target chars should yield nil per-1000-chars")
+
+    var negative = V2NetSavingsLedger()
+    negative.recordShow()
+    negative.recordShow()
+    negative.recordManualTrigger()
+    negative.recordManualTrigger()
+    negative.recordCandidateSwitch()
+    check(negative.netSavings == -3, "expected negative netSavings == -3, got \(negative.netSavings)")
+    check(approx(negative.netSavingsPer1000Chars(targetChars: 100), -30.0),
+          "expected -30.0 per 1,000 chars")
+    check(approx(negative.netSavingsPer100Shows, -150.0),
+          "expected -150.0 per 100 shows")
+
+    let emptyStrat = V2StratifiedMetrics(group: "empty")
+    check(emptyStrat.candidateAvailabilityPercent == nil, "0 positives -> nil candidate availability")
+    check(emptyStrat.top1Percent == nil, "0 positives -> nil top1")
+    check(emptyStrat.hit3Percent == nil, "0 positives -> nil hit3")
+    check(emptyStrat.coveragePercent == nil, "0 positives -> nil coverage")
+    check(emptyStrat.precisionAmongShownPercent == nil, "0 shown -> nil precision")
+    check(emptyStrat.potentialSavedPerPosition == nil, "0 positives -> nil potentialSavedPerPosition")
+    check(emptyStrat.simLookupP50MS == nil && emptyStrat.simLookupP95MS == nil && emptyStrat.simLookupP99MS == nil,
+          "empty latencies -> nil percentiles")
+    check(emptyStrat.lateRatePercent == nil && emptyStrat.cancelRatePercent == nil,
+          "0 opportunities/requests -> nil late/cancel rates")
+}
+
+// MARK: - 3. Multi-Word Acceptance
+
+func testMultiWordAcceptance() {
+    // Full visible phrase acceptance: "обратную связь " -> len 15 -> 14 saved actions.
+    let target = "Спасибо за обратную связь завтра"
+    let startOffset = "Спасибо за ".count
+    let phraseMatch = V2AcceptanceMatcher.match(suggestion: "обратную связь", in: target, at: startOffset, mode: .visiblePhrase)
+    check(phraseMatch?.insertion == "обратную связь ", "expected full phrase + trailing space, got \(String(describing: phraseMatch))")
+    check(phraseMatch?.savedActions == 14, "expected 14 saved actions, got \(String(describing: phraseMatch?.savedActions))")
+    check(phraseMatch?.advanceChars == 15, "expected advance 15 chars")
+
+    // Word-by-word acceptance: first word "обратную " (len 9 -> 8 saved), remainder "связь" -> "связь " (len 6 -> 5 saved), total 13.
+    let word1 = V2AcceptanceMatcher.match(suggestion: "обратную связь", in: target, at: startOffset, mode: .word)
+    check(word1?.insertion == "обратную ", "expected first word + space")
+    check(word1?.savedActions == 8, "expected 8 saved for first word")
+    check(word1?.remainder == "связь", "expected remainder 'связь'")
+    let word2 = V2AcceptanceMatcher.match(suggestion: word1!.remainder, in: target, at: startOffset + word1!.advanceChars, mode: .word)
+    check(word2?.insertion == "связь ", "expected second word + space")
+    check(word2?.savedActions == 5, "expected 5 saved for second word")
+    check((word1!.savedActions + word2!.savedActions) == 13, "word-by-word total should be 13")
+
+    // Punctuation boundary: target ends with comma (no trailing space after word) -> only word chars saved minus 1.
+    let punctTarget = "Спасибо за связь, коллеги"
+    let punctMatch = V2AcceptanceMatcher.match(suggestion: "связь", in: punctTarget, at: "Спасибо за ".count, mode: .word)
+    check(punctMatch?.insertion == "связь", "should not claim trailing space before comma")
+    check(punctMatch?.savedActions == 4, "5 chars - 1 accept = 4 saved")
+    check(punctMatch?.advanceChars == 5, "advance only 5 chars before comma")
+
+    // Partial prefix must NEVER match a longer target word ("связ" vs "связь").
+    let partial = V2AcceptanceMatcher.match(suggestion: "связ", in: punctTarget, at: "Спасибо за ".count, mode: .word)
+    check(partial == nil, "partial prefix must never match a longer target word")
+}
+
+// MARK: - 4. Skipped-Span Non-Double-Counting
+
+func testSkippedSpanNonDoubleCounting() {
+    let target = "Приветствие всем коллегам."
+    // Overlapping prefix positions covering the same target word "Приветствие":
+    let positions: [V2Position] = [
+        V2Position(id: "ov-0", familyID: "fam-ov", docID: "doc-ov", split: "dev", language: "ru", domain: "work",
+                   task: .completion, abstainKind: nil, leftContext: "При", prefix: "При", expected: "ветствие",
+                   acceptableAlternatives: [], phenomena: [], sequenceID: "seq-ov", stepIndex: 0,
+                   caretOffset: 3, targetSpan: [3, 11], rightText: nil, fieldContext: nil),
+        V2Position(id: "ov-1", familyID: "fam-ov", docID: "doc-ov", split: "dev", language: "ru", domain: "work",
+                   task: .completion, abstainKind: nil, leftContext: "Прив", prefix: "Прив", expected: "етствие",
+                   acceptableAlternatives: [], phenomena: [], sequenceID: "seq-ov", stepIndex: 1,
+                   caretOffset: 4, targetSpan: [4, 11], rightText: nil, fieldContext: nil),
+        V2Position(id: "ov-2", familyID: "fam-ov", docID: "doc-ov", split: "dev", language: "ru", domain: "work",
+                   task: .completion, abstainKind: nil, leftContext: "Приве", prefix: "Приве", expected: "тствие",
+                   acceptableAlternatives: [], phenomena: [], sequenceID: "seq-ov", stepIndex: 2,
+                   caretOffset: 5, targetSpan: [5, 11], rightText: nil, fieldContext: nil),
+    ]
+    let passage = V2Passage(sequenceID: "seq-ov", docID: "doc-ov", familyID: "fam-ov", split: "dev",
+                            language: "ru", domain: "work", fullTargetText: target,
+                            positionIDs: ["ov-0", "ov-1", "ov-2"], replayEligible: true)
+
+    // Stubbed predictor that always knows "Приветствие" for any prefix of it.
+    let index = WordCompletionIndex(words: ["приветствие"], frequencies: ["приветствие": 1000])
+    let next = NextWordIndex(one: [:], two: [:])
+    let replay = V2SequentialReplay.replayPassage(passage, positions: positions, index: index, next: next, speed: .ideal)
+
+    // Accepting "ветствие " at offset 3 (len 9 -> 8 saved) advances caret to 12,
+    // so overlapping steps at caret 4 and caret 5 MUST be skipped (2 skipped spans, 1 accept, 8 saved).
+    check(replay.accepted == 1, "expected exactly 1 accept for overlapping prefixes, got \(replay.accepted)")
+    check(replay.skippedSpans == 2, "expected 2 skipped overlapping spans, got \(replay.skippedSpans)")
+    check(replay.ledger.netSavings == 8, "expected 8 saved actions (len 9 incl. space - 1), got \(replay.ledger.netSavings)")
+}
+
+// MARK: - 5. Boundary Timing (<120ms, ==120ms, >120ms) & Typing Continuation
+
+func testBoundaryTimingAndTypingContinuation() {
+    let index = WordCompletionIndex(words: ["предложение"], frequencies: ["предложение": 1000])
+    let next = NextWordIndex(one: [:], two: [:])
+
+    // Case A: 119ms (< 120ms wait threshold) -> debounce has NOT fired before key at 119ms.
+    do {
+        var sim = TypingSessionSimulator(index: index, next: next, fixedLookupMS: 0.5)
+        sim.seedBuffer("пре")
+        sim.typeCharacter("д", atMS: 0) // buffer "пред", debounce scheduled for 120ms
+        sim.advanceClock(toMS: 119)
+        check(sim.visibleSuggestion == nil, "at 119ms (< 120ms) suggestion must NOT be shown yet")
+        // Next key 'л' arrives at 119ms -> burst continues, original 120ms deadline preserved!
+        sim.typeCharacter("л", atMS: 119)
+        check(sim.lateCount == 1, "key at 119ms before 120ms threshold should count as late for pre-key state")
+        check(sim.lateCount <= sim.totalOpportunities, "lateCount must never exceed totalOpportunities")
+        sim.advanceClock(toMS: 120.5)
+        check(sim.visibleSuggestion == "ожение", "burst-preserved debounce should fire at 120ms on 'предл' -> 'ожение', got \(String(describing: sim.visibleSuggestion))")
+    }
+
+    // Case B: 120ms (== 120ms exact threshold) -> key at exact 120ms arrives before compute finishes (120 + 0.5 > 120).
+    do {
+        var sim = TypingSessionSimulator(index: index, next: next, fixedLookupMS: 0.5)
+        sim.seedBuffer("пре")
+        sim.typeCharacter("д", atMS: 0) // debounce at 120ms
+        sim.typeCharacter("л", atMS: 120) // exact boundary 120ms!
+        check(sim.visibleSuggestion == nil, "at exact 120ms with lookupMS=0.5, pre-key suggestion did not finish before keystroke")
+        check(sim.lateCount == 1, "exact 120ms boundary should count as late for pre-key state")
+        sim.advanceClock(toMS: 120.5)
+        check(sim.visibleSuggestion == "ожение", "updated lookup should finish at 120.5ms -> 'ожение'")
+    }
+
+    // Case C: 121ms (> 120ms threshold, 120 + 0.5 = 120.5 < 121) -> SHOWN in time, then typing continuation!
+    do {
+        var sim = TypingSessionSimulator(index: index, next: next, fixedLookupMS: 0.5)
+        sim.seedBuffer("пре")
+        sim.typeCharacter("д", atMS: 0)
+        sim.advanceClock(toMS: 121)
+        check(sim.visibleSuggestion == "ложение", "at 121ms (> 120.5ms) suggestion 'ложение' MUST be visible, got \(String(describing: sim.visibleSuggestion))")
+        check(sim.ledger.shown == 1, "expected 1 impression")
+
+        // Typing continuation: user types 'л' and 'о' matching "ложение" -> NOT aborted, same impression!
+        sim.typeCharacter("л", atMS: 121)
+        check(sim.visibleSuggestion == "ожение", "matching keystroke 'л' must continue suggestion to 'ожение', got \(String(describing: sim.visibleSuggestion))")
+        check(sim.ledger.shown == 1, "typing continuation must NOT create a second impression")
+
+        sim.typeCharacter("о", atMS: 181)
+        check(sim.visibleSuggestion == "жение", "matching keystroke 'о' must continue suggestion to 'жение'")
+        check(sim.ledger.shown == 1, "still 1 impression after 2nd matched char")
+
+        // Diverging keystroke clears suggestion and starts new 120ms debounce.
+        sim.typeCharacter("х", atMS: 241)
+        check(sim.visibleSuggestion == nil, "diverging keystroke 'х' must clear visible suggestion")
+    }
+}
+
+// MARK: - 6. Realistic Editor Scenarios (Mid-word pause, Backspace/Undo, Fast space, Field switch, Secure field)
+
+func testRealisticEditorScenarios() {
+    let index = WordCompletionIndex(words: ["предложение", "связь"], frequencies: ["предложение": 1000, "связь": 1000])
+    let next = NextWordIndex(one: ["обратную": "связь"], two: ["за обратную": "связь"])
+
+    // Mid-word pause: 60ms fast burst, then 250ms pause triggers suggestion.
+    do {
+        var sim = TypingSessionSimulator(index: index, next: next, fixedLookupMS: 0.2)
+        sim.typeCharacter("п", atMS: 0)
+        sim.typeCharacter("р", atMS: 60)
+        sim.typeCharacter("е", atMS: 120)
+        sim.typeCharacter("д", atMS: 180)
+        sim.advanceClock(toMS: 430) // 250ms mid-word pause
+        check(sim.visibleSuggestion == "ложение", "mid-word pause after fast typing should show 'ложение', got \(String(describing: sim.visibleSuggestion))")
+    }
+
+    // Backspace cancels pending lookup and invalidates visible suggestion; rapid undo within 2000ms reverses savings.
+    do {
+        var sim = TypingSessionSimulator(index: index, next: next, fixedLookupMS: 0.2)
+        sim.seedBuffer("пре")
+        sim.typeCharacter("д", atMS: 0)
+        sim.backspace(atMS: 50) // cancels pending request before 120ms
+        check(sim.cancelledCount == 1, "backspace during pending lookup must increment cancelledCount")
+        sim.advanceClock(toMS: 200)
+        check(sim.visibleSuggestion == nil, "cancelled lookup must not show after debounce")
+
+        // Accept then rapid undo within 2000ms:
+        sim.typeCharacter("д", atMS: 200)
+        sim.advanceClock(toMS: 350)
+        check(sim.visibleSuggestion == "ложение", "should show 'ложение'")
+        let accepted = sim.accept(mode: .word, atMS: 360)
+        check(accepted == "ложение ", "expected accepted 'ложение '")
+        check(sim.ledger.netSavings == 7, "expected 7 saved actions before undo")
+        sim.rapidUndo(atMS: 1500) // 1140ms <= 2000ms undo window
+        check(sim.ledger.rapidUndos == 1 && sim.ledger.netSavings == 0, "rapid undo within 2s must reverse saved actions")
+    }
+
+    // Undo AFTER 2000ms window must NOT reverse savings.
+    do {
+        var sim = TypingSessionSimulator(index: index, next: next, fixedLookupMS: 0.2)
+        sim.seedBuffer("пре")
+        sim.typeCharacter("д", atMS: 0)
+        sim.advanceClock(toMS: 150)
+        _ = sim.accept(mode: .word, atMS: 160)
+        check(sim.ledger.netSavings == 7, "expected 7 saved")
+        sim.rapidUndo(atMS: 2500) // 2340ms > 2000ms
+        check(sim.ledger.rapidUndos == 0 && sim.ledger.netSavings == 7, "undo after 2000ms must not count as rapid undo")
+    }
+
+    // Fast space triggers next-word prediction.
+    do {
+        var sim = TypingSessionSimulator(index: index, next: next, fixedLookupMS: 0.2)
+        sim.seedBuffer("за обратную")
+        sim.typeCharacter(" ", atMS: 0)
+        sim.advanceClock(toMS: 130)
+        check(sim.visibleSuggestion == "связь", "fast space after 'за обратную' should suggest 'связь', got \(String(describing: sim.visibleSuggestion))")
+    }
+
+    // Field switch immediately invalidates both pending requests and visible overlays.
+    do {
+        var sim = TypingSessionSimulator(index: index, next: next, fixedLookupMS: 0.2)
+        sim.seedBuffer("пре")
+        sim.typeCharacter("д", atMS: 0)
+        sim.advanceClock(toMS: 150)
+        check(sim.visibleSuggestion == "ложение", "visible before switch")
+        sim.switchField(atMS: 160)
+        check(sim.visibleSuggestion == nil, "field switch must clear visible suggestion immediately")
+    }
+
+    // Secure field blocks both shows and model routing.
+    do {
+        var sim = TypingSessionSimulator(index: index, next: next, fixedLookupMS: 0.2)
+        sim.setSecureField(true)
+        sim.seedBuffer("пре")
+        sim.typeCharacter("д", atMS: 0)
+        sim.advanceClock(toMS: 200)
+        check(sim.visibleSuggestion == nil, "secure field must never show a suggestion")
+    }
+}
+
+// MARK: - 7. App Decision & Filtering Parity Test
+
+func testAppParityOnSyntheticSequences() throws {
+    let resources = URL(fileURLWithPath: "Sources/Keyboop/Resources")
+    let data = LayoutData.shared
+    check(data.isLoaded, "LayoutData must load")
+    let index = try CompletionVocabulary.index(words: data.wordsRu.union(data.wordsEn), resources: resources)
+    let next = try JSONDecoder().decode(NextWordIndex.self, from: Data(contentsOf: resources.appendingPathComponent("next_words.json")))
+
+    let cases: [(before: String, after: String, task: V2Task, abstainKind: V2AbstainKind?, field: V2FieldContext?)] = [
+        ("Спасибо за обратную ", "", .nextWord, nil, nil),
+        ("Давайте обсудим предлож", "", .completion, nil, nil),
+        ("https://example.org/docs", "", .abstain, .forbid, nil),
+        ("Напиши пожалуста", "", .abstain, .forbid, nil),
+        ("Привет мир", " справа", .abstain, .forbid, nil),
+        ("Код доступа K9x", "", .abstain, .forbid, V2FieldContext(secureField: true, windowSwitched: nil)),
+        ("Я перекл", "", .abstain, .forbid, V2FieldContext(secureField: nil, windowSwitched: true)),
+        ("Please confirm the sched", "", .completion, nil, nil),
+        ("Looking forward to ", "", .nextWord, nil, nil),
+    ]
+
+    for (i, c) in cases.enumerated() {
+        let pos = V2Position(id: "par-\(i)", familyID: "fam-par", docID: "doc-par", split: "dev",
+                             language: "ru", domain: "work", task: c.task, abstainKind: c.abstainKind,
+                             leftContext: c.before, prefix: "", expected: c.task == .abstain ? nil : "dummy",
+                             acceptableAlternatives: [], phenomena: [], sequenceID: nil, stepIndex: nil,
+                             caretOffset: nil, targetSpan: nil, rightText: c.after.isEmpty ? nil : c.after,
+                             fieldContext: c.field)
+        let eval = PredictionV2Harness.evaluatePosition(pos, index: index, next: next, policy: .baseline)
+
+        if c.field?.secureField == true || c.field?.windowSwitched == true {
+            check(eval.autoShown == nil && !eval.wouldQueryModel,
+                  "case \(i): secure/switched field must suppress both auto show and model query")
+            continue
+        }
+        let completing = c.before.last != " " && c.before.last != "\u{00A0}"
+        let trigger: PredictionDecision.Trigger = completing ? .completion(useContext: true) : .nextWord
+        let appChoice = PredictionDecision.resolve(before: c.before, after: c.after, startsAtFieldStart: true,
+                                                   trigger: trigger, index: index, next: next)
+        let appAlts = PredictionAlternatives.suffixes(for: appChoice, before: c.before, startsAtFieldStart: true,
+                                                      index: index, next: next)
+        let appShown: String?
+        let appModel: Bool
+        switch appChoice {
+        case let .dictionary(_, suffix), let .reference(_, suffix, _), let .personal(_, suffix):
+            appShown = suffix
+            appModel = false
+        case .model:
+            appShown = nil
+            appModel = true
+        case .skip:
+            appShown = nil
+            appModel = false
+        }
+        check(eval.autoShown == appShown,
+              "case \(i) parity mismatch on autoShown: harness=\(String(describing: eval.autoShown)) app=\(String(describing: appShown))")
+        check(eval.top3Candidates == appAlts,
+              "case \(i) parity mismatch on top3: harness=\(eval.top3Candidates) app=\(appAlts)")
+        check(eval.wouldQueryModel == appModel,
+              "case \(i) parity mismatch on wouldQueryModel: harness=\(eval.wouldQueryModel) app=\(appModel)")
+    }
+}
+
+// MARK: - 8. Sealed Holdout Guard Test
+
+func testSealedHoldoutGuard() throws {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("keyboop-sealed-guard-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let minimalPayload: [String: Any] = [
+        "schema_version": "2.0",
+        "dataset_version": "2.0.0",
+        "split": "holdout",
+        "sealed": true,
+        "passages": [],
+        "positions": [],
+    ]
+    let unsealedPayload: [String: Any] = [
+        "schema_version": "2.0",
+        "dataset_version": "2.0.0",
+        "split": "dev",
+        "sealed": false,
+        "passages": [],
+        "positions": [],
+    ]
+
+    // 1. Named *holdout* with sealed: false -> MUST refuse unless allowSealedHoldout == true.
+    let namedHoldout = tmp.appendingPathComponent("synthetic_holdout_test.json")
+    try JSONSerialization.data(withJSONObject: unsealedPayload).write(to: namedHoldout)
+    do {
+        _ = try PredictionV2Harness.loadDataset(at: namedHoldout, allowSealedHoldout: false)
+        check(false, "must refuse filename matching *holdout* without --allow-sealed-holdout")
+    } catch {}
+
+    // 2. Renamed file without "holdout" in name, but sealed: true -> MUST refuse unless allowSealedHoldout == true.
+    let renamedSealed = tmp.appendingPathComponent("innocent_dev_copy.json")
+    try JSONSerialization.data(withJSONObject: minimalPayload).write(to: renamedSealed)
+    do {
+        _ = try PredictionV2Harness.loadDataset(at: renamedSealed, allowSealedHoldout: false)
+        check(false, "must refuse JSON with sealed: true without --allow-sealed-holdout")
+    } catch {}
+
+    // 3. Explicit override loads cleanly on synthetic temp file.
+    let loaded1 = try PredictionV2Harness.loadDataset(at: namedHoldout, allowSealedHoldout: true)
+    let loaded2 = try PredictionV2Harness.loadDataset(at: renamedSealed, allowSealedHoldout: true)
+    check(loaded1.split == "dev" && loaded2.sealed == true, "allowSealedHoldout: true should allow explicit load")
+}
+
+// MARK: - 9. Stratification, Candidate Availability & Extra Shows Separation
+
+func testStratificationAndCandidateAvailability() {
+    // Word "согласование" is in index, "согласовать" has higher weight so it ranks #1,
+    // making "согласование" available (candidateAvailable=true) and in Hit@3, while Top-1 misses!
+    let index = WordCompletionIndex(
+        words: ["согласовать", "согласование", "согласовано"],
+        frequencies: ["согласовать": 1000, "согласование": 300, "согласовано": 100]
+    )
+    let next = NextWordIndex(one: ["привет": "друг"], two: [:])
+
+    let positions: [V2Position] = [
+        // Positive completion: Top-1 is "ть" (wrong), Hit@3 has "ние" (hit), Candidate available = true.
+        V2Position(id: "st-1", familyID: "f1", docID: "d1", split: "dev", language: "ru", domain: "work",
+                   task: .completion, abstainKind: nil, leftContext: "Нужно согласова", prefix: "согласова",
+                   expected: "ние", acceptableAlternatives: [], phenomena: [], sequenceID: nil, stepIndex: nil,
+                   caretOffset: nil, targetSpan: nil, rightText: nil, fieldContext: nil),
+        // Positive completion OOV: Candidate available = false, Top-1 miss, Hit@3 miss.
+        V2Position(id: "st-2", familyID: "f2", docID: "d2", split: "dev", language: "ru", domain: "work",
+                   task: .completion, abstainKind: nil, leftContext: "Нужно квант", prefix: "квант",
+                   expected: "ование", acceptableAlternatives: [], phenomena: [], sequenceID: nil, stepIndex: nil,
+                   caretOffset: nil, targetSpan: nil, rightText: nil, fieldContext: nil),
+        // Negative forbid: URL -> 0 shows, 0 model queries.
+        V2Position(id: "st-3", familyID: "f3", docID: "d3", split: "dev", language: "ru", domain: "work",
+                   task: .abstain, abstainKind: .forbid, leftContext: "https://example.org/test", prefix: "https://example.org/test",
+                   expected: nil, acceptableAlternatives: [], phenomena: ["url"], sequenceID: nil, stepIndex: nil,
+                   caretOffset: nil, targetSpan: nil, rightText: nil, fieldContext: nil),
+        // Negative low_utility: open slot after "привет " -> next_word dict returns "друг" -> counts ONLY as low_utility extra show!
+        V2Position(id: "st-4", familyID: "f4", docID: "d4", split: "dev", language: "ru", domain: "work",
+                   task: .abstain, abstainKind: .lowUtility, leftContext: "привет ", prefix: "",
+                   expected: nil, acceptableAlternatives: [], phenomena: ["open_slot"], sequenceID: nil, stepIndex: nil,
+                   caretOffset: nil, targetSpan: nil, rightText: nil, fieldContext: nil),
+    ]
+    let dataset = V2Dataset(schemaVersion: "2.0", datasetVersion: "2.0.0", split: "dev", sealed: false,
+                            passages: [], positions: positions)
+    let report = PredictionV2Harness.evaluateDataset(dataset, index: index, next: next, speed: .ideal, policy: .baseline, readyTimeMS: 1.0)
+    guard let all = report.stratified.first(where: { $0.group == "all" }) else {
+        check(false, "missing 'all' summary")
+        return
+    }
+    check(all.positives == 2, "expected 2 positives, got \(all.positives)")
+    check(all.candidateAvailable == 1, "expected 1 candidate available (st-1), got \(all.candidateAvailable)")
+    check(all.top1Exact == 0, "expected 0 top1Exact, got \(all.top1Exact)")
+    check(all.hit3Exact == 1, "expected 1 hit3Exact, got \(all.hit3Exact)")
+    check(all.extraShowsPositiveMismatch == 1, "expected 1 positive mismatch show (st-1), got \(all.extraShowsPositiveMismatch)")
+    check(all.extraShowsForbid == 0, "expected 0 forbid extra shows, got \(all.extraShowsForbid)")
+    check(all.extraShowsLowUtility == 1, "expected 1 low_utility extra show (st-4), got \(all.extraShowsLowUtility)")
+    check(all.forbidModelQueries == 0, "expected 0 forbid model queries, got \(all.forbidModelQueries)")
+}
+
+@main
+enum HarnessTestsRunner {
+    static func main() {
+        do {
+            testReferenceNetSavingsMath()
+            testZeroDenominatorsAndNegativeNetSavings()
+            testMultiWordAcceptance()
+            testSkippedSpanNonDoubleCounting()
+            testBoundaryTimingAndTypingContinuation()
+            testRealisticEditorScenarios()
+            try testAppParityOnSyntheticSequences()
+            try testSealedHoldoutGuard()
+            testStratificationAndCandidateAvailability()
+            print("Task 1.4 harness TDD tests: all 9 suites passed")
+        } catch {
+            fputs("FAIL: \(error)\n", stderr)
+            exit(1)
+        }
+    }
+}
