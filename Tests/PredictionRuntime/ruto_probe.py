@@ -304,17 +304,18 @@ def prepare_ruto_trailing_delimiter(
         # unless tokenizer requires non-empty input; llama.cpp accepts "" with BOS).
         prompt = left
         grammar = (
-            f'root ::= "{required}" [А-Яа-яЁё]{{0,24}} (" " ruword){{0,2}}\n'
+            f'root ::= "{required}" [А-Яа-яЁё]{{0,24}} (" " ruword){{0,2}} " "?\n'
             'ruword ::= [А-Яа-яЁё]{1,32}'
         )
         return PreparedPrompt("ruto-trailing", prompt, required, grammar, context_word, completing)
     else:
         if not before.endswith(" "):
             return PreparedPrompt("ruto-trailing", "", "", "", context_word, completing, "missing_trailing_space")
-        # Keep the trailing space INSIDE prompt!
+        # Keep the trailing space INSIDE prompt! Allow optional trailing space at end of
+        # grammar so RUTO's suffix-space tokens (e.g. `дела▁`) remain valid on the final word.
         prompt = before
         required = ""
-        grammar = 'root ::= ruword (" " ruword){0,2}\nruword ::= [А-Яа-яЁё]{1,32}'
+        grammar = 'root ::= ruword (" " ruword){0,2} " "?\nruword ::= [А-Яа-яЁё]{1,32}'
         return PreparedPrompt("ruto-trailing", prompt, required, grammar, context_word, completing)
 
 
@@ -415,6 +416,10 @@ def extract_completion_from_stream(
         }
 
     suffix = generated[len(prepared.replay):]
+    # Suffix-space tokenizers (RUTO) may emit a single trailing space at the end of the final word.
+    # Strip at most one trailing space (never leading space or double space) so boundary checks stay strict.
+    if prepared.scheme == "ruto-trailing" and suffix.endswith(" ") and not suffix.endswith("  "):
+        suffix = suffix[:-1]
     double_space = "  " in suffix or (prepared.prompt.endswith(" ") and suffix.startswith(" "))
     repeated_prefix = (
         prepared.completing
@@ -725,6 +730,163 @@ def run_live_probe(args: argparse.Namespace) -> int:
             })
         report["roundtrip"] = roundtrip_results
 
+        # Average tokens per Russian word (both bare and trailing-space forms)
+        ru_sample_words = [
+            "привет", "твои", "дела", "после", "согласования", "предложения",
+            "качественные", "обратную", "связь", "сообщение", "встречи", "проверь",
+            "сборку", "результат", "сегодня", "завтра", "обсудим", "детали",
+            "документацию", "пользователей", "ёлка", "подъезжаю", "кофейня", "передохнуть",
+        ]
+        bare_tok_counts = [len(tokenize_live(w)) for w in ru_sample_words]
+        spaced_tok_counts = [len(tokenize_live(w + " ")) for w in ru_sample_words]
+        report["ru_tokens_per_word"] = {
+            "sample_count": len(ru_sample_words),
+            "avg_bare_word": round(sum(bare_tok_counts) / len(bare_tok_counts), 3),
+            "avg_word_with_trailing_space": round(sum(spaced_tok_counts) / len(spaced_tok_counts), 3),
+            "min_with_space": min(spaced_tok_counts),
+            "max_with_space": max(spaced_tok_counts),
+        }
+
+        # Live 128-token context window truncation verification (>140 tokens raw)
+        long_ru_prefix = (
+            "Вчера вечером мы долго обсуждали архитектуру нового сервиса и "
+            "согласовывали требования к производительности, надежности, безопасности, "
+            "мониторингу, логированию, резервному копированию и автоматическому "
+            "восстановлению после сбоев в распределенных кластерах на разных площадках, "
+            "а также отдельно проверили миграцию баз данных, очереди сообщений, "
+            "балансировку нагрузки, таймауты сетевых соединений, политику повторов "
+            "и оповещения дежурных инженеров в ночное время, "
+            "поэтому сегодня утром нужно срочно подготовить подробный отчет по итогам "
+            "встречи и отправить финальный вариант документа всем участникам рабочей группы "
+            "до конца рабочего дня после согласова"
+        )
+        raw_long_toks = len(tokenize_live(long_ru_prefix))
+        trimmed_long, trim_meta = truncate_context_safely(
+            long_ru_prefix, "согласова", True, tokenize_live, model_max_ctx=128
+        )
+        trim_prep = (
+            prepare_ruto_trailing_delimiter(trimmed_long, "согласова", True)
+            if trimmed_long is not None else None
+        )
+        trim_comp_ok = False
+        trim_comp_suggestion = None
+        trim_comp_ms = None
+        if trim_prep and not trim_prep.abstain_reason:
+            t0 = time.monotonic()
+            st_t, resp_t = _http_json(
+                f"{base_url}/completion",
+                api_key,
+                {
+                    "prompt": trim_prep.prompt,
+                    "grammar": trim_prep.grammar,
+                    "n_predict": 24,
+                    "temperature": 0,
+                    "n_probs": 1,
+                    "post_sampling_probs": False,
+                    "cache_prompt": False,
+                    "id_slot": 0,
+                },
+                timeout=2.0,
+            )
+            trim_comp_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            if st_t == 200:
+                c_t = resp_t.get("content", "")
+                p_t = resp_t.get("completion_probabilities", [])
+                sp_t: List[Tuple[int, int, float]] = []
+                cb = 0
+                for p in p_t:
+                    ts = p.get("token", "")
+                    bl = len(ts.encode("utf-8"))
+                    sp_t.append((cb, cb + bl, float(p.get("logprob", -99.0))))
+                    cb += bl
+                comp_t = resp_t.get("stop", False) and resp_t.get("stop_type") in ("eos", "word")
+                parsed_t = extract_completion_from_stream(trim_prep, c_t, sp_t, comp_t)
+                trim_comp_ok = bool(parsed_t["ok"])
+                trim_comp_suggestion = parsed_t["suggestion"]
+        # Also probe over-128 raw prompt directly on server to see how server behaves at ctx_size
+        over_st, over_resp = _http_json(
+            f"{base_url}/completion",
+            api_key,
+            {
+                "prompt": long_ru_prefix + " ",
+                "n_predict": 4,
+                "temperature": 0,
+                "cache_prompt": False,
+                "id_slot": 0,
+            },
+            timeout=2.0,
+        )
+        report["truncation_128_live"] = {
+            "raw_long_tokens": raw_long_toks,
+            "trim_meta": trim_meta,
+            "trimmed_preserves_prefix": bool(trimmed_long and trimmed_long.endswith(" согласова")),
+            "trimmed_completion_ok": trim_comp_ok,
+            "trimmed_completion_suggestion": trim_comp_suggestion,
+            "trimmed_completion_ms": trim_comp_ms,
+            "untruncated_server_status": over_st,
+            "untruncated_server_error": None if over_st == 200 else str(over_resp)[:180],
+        }
+
+        # Streaming SSE + cancellation + timeout verification
+        stream_req = urllib.request.Request(
+            f"{base_url}/completion",
+            data=json.dumps({
+                "prompt": "Привет, как твои ",
+                "grammar": 'root ::= ruword (" " ruword){0,2}\nruword ::= [А-Яа-яЁё]{1,32}',
+                "n_predict": 16,
+                "temperature": 0,
+                "n_probs": 1,
+                "post_sampling_probs": False,
+                "stream": True,
+                "cache_prompt": False,
+                "id_slot": 0,
+            }).encode("utf-8"),
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json", "Accept": "text/event-stream"},
+            method="POST",
+        )
+        t_stream = time.monotonic()
+        first_chunk_ms = None
+        sse_chunks = 0
+        sse_text = ""
+        sse_cancel_ok = False
+        with urllib.request.urlopen(stream_req, timeout=2.0) as sresp:
+            for raw_line in sresp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                obj = json.loads(line[5:].strip())
+                sse_chunks += 1
+                if first_chunk_ms is None:
+                    first_chunk_ms = round((time.monotonic() - t_stream) * 1000.0, 2)
+                sse_text += obj.get("content", "")
+                if obj.get("stop"):
+                    break
+        # Test mid-stream client disconnect (cancel) and confirm server stays healthy
+        cancel_req = urllib.request.Request(
+            f"{base_url}/completion",
+            data=json.dumps({
+                "prompt": "Сегодня утром мы ",
+                "n_predict": 64,
+                "temperature": 0,
+                "stream": True,
+                "cache_prompt": False,
+                "id_slot": 0,
+            }).encode("utf-8"),
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(cancel_req, timeout=2.0) as cresp:
+            cresp.readline()
+        # Verify server immediately serves next request cleanly after client cancel
+        st_after, _ = _http_json(f"{base_url}/v1/models", api_key, timeout=2.0)
+        sse_cancel_ok = (st_after == 200)
+        report["stream_and_cancel_check"] = {
+            "sse_chunks": sse_chunks,
+            "first_chunk_ms": first_chunk_ms,
+            "sse_text": sse_text,
+            "server_healthy_after_cancel": sse_cancel_ok,
+        }
+
         # Compare both schemes across mandatory edge cases
         scheme_results = []
         for case in MANDATORY_EDGE_CASES:
@@ -774,6 +936,37 @@ def run_live_probe(args: argparse.Namespace) -> int:
                 })
         report["edge_case_eval"] = scheme_results
 
+        # Aggregate summary per scheme (complete words vs fragments, leaks, p50/p95 ms)
+        def _pct(vals: List[float], q: float) -> Optional[float]:
+            if not vals:
+                return None
+            sv = sorted(vals)
+            idx = max(0, min(len(sv) - 1, int(math.ceil(len(sv) * q)) - 1))
+            return round(sv[idx], 2)
+
+        scheme_summary: Dict[str, Any] = {}
+        for sname in ("keyboop-current", "ruto-trailing"):
+            rows = [r for r in scheme_results if r.get("scheme") == sname]
+            evaluated = [r for r in rows if "abstained" not in r and "http_status" not in r]
+            latencies = [r["elapsed_ms"] for r in evaluated if "elapsed_ms" in r]
+            usable = [r for r in evaluated if r.get("suggestion")]
+            fragments = [r for r in evaluated if not r.get("suggestion") and r.get("raw_content")]
+            scheme_summary[sname] = {
+                "total_cases": len(rows),
+                "abstained": sum(1 for r in rows if "abstained" in r),
+                "http_errors": sum(1 for r in rows if "http_status" in r),
+                "evaluated": len(evaluated),
+                "complete_usable_suggestions": len(usable),
+                "fragments_or_empty": len(fragments),
+                "double_spaces": sum(1 for r in evaluated if r.get("double_space")),
+                "repeated_prefix": sum(1 for r in evaluated if r.get("repeated_prefix")),
+                "leaked_special": sum(1 for r in evaluated if r.get("leaked_special")),
+                "replay_mismatch": sum(1 for r in evaluated if r.get("error") == "replay_mismatch"),
+                "p50_ms": _pct(latencies, 0.50),
+                "p95_ms": _pct(latencies, 0.95),
+            }
+        report["scheme_summary"] = scheme_summary
+
         # Candidate rescoring capability check:
         # (a) /v1/completions with echo=True (expected unsupported in b11490)
         echo_st, echo_resp = _http_json(
@@ -781,22 +974,50 @@ def run_live_probe(args: argparse.Namespace) -> int:
             api_key,
             {"model": alias, "prompt": "Привет, как твои дела", "max_tokens": 0, "echo": True, "logprobs": 1},
         )
-        # (b) Grammar-forced candidate scoring check (compare unconstrained top-5 vs forced logprob)
+        # (b) Grammar-forced candidate scoring check:
+        # Compare unconstrained top-5 first-token logprobs vs forced-grammar logprobs for 3 candidates
+        # (one plausible, one moderate, one implausible) and time scoring 5 candidates sequentially with cache_prompt=True.
         unc_st, unc_resp = _http_json(
             f"{base_url}/completion",
             api_key,
             {"prompt": "Спасибо за обратную ", "n_predict": 1, "temperature": 0, "n_probs": 5, "post_sampling_probs": False, "cache_prompt": True, "id_slot": 0},
         )
-        forced_st, forced_resp = _http_json(
-            f"{base_url}/completion",
-            api_key,
-            {"prompt": "Спасибо за обратную ", "grammar": 'root ::= "связь"', "n_predict": 8, "temperature": 0, "n_probs": 1, "post_sampling_probs": False, "cache_prompt": True, "id_slot": 0},
-        )
+        candidates_to_score = ["связь", "дорогу", "помощь", "информацию", "табуретку"]
+        forced_candidates = []
+        t_rescore_all = time.monotonic()
+        for cand in candidates_to_score:
+            tc0 = time.monotonic()
+            fst, fresp = _http_json(
+                f"{base_url}/completion",
+                api_key,
+                {"prompt": "Спасибо за обратную ", "grammar": f'root ::= "{cand} "', "n_predict": 16, "temperature": 0, "n_probs": 1, "post_sampling_probs": False, "cache_prompt": True, "id_slot": 0},
+            )
+            c_ms = round((time.monotonic() - tc0) * 1000.0, 2)
+            probs = fresp.get("completion_probabilities", []) if fst == 200 else []
+            # Exclude trailing forced EOS token ("") when computing candidate logprob sum/mean
+            non_eos = [p for p in probs if p.get("token", "") != ""]
+            tok_lps = [float(p.get("logprob", -99.0)) for p in non_eos]
+            eos_lps = [float(p.get("logprob", -99.0)) for p in probs if p.get("token", "") == ""]
+            top_probs = [p.get("top_logprobs", []) for p in probs]
+            forced_candidates.append({
+                "candidate": cand,
+                "status": fst,
+                "content": fresp.get("content", "") if fst == 200 else None,
+                "elapsed_ms": c_ms,
+                "tokens": [p.get("token") for p in non_eos],
+                "token_logprobs": tok_lps,
+                "forced_eos_logprob": eos_lps[0] if eos_lps else None,
+                "sum_logprob_no_eos": round(sum(tok_lps), 4) if tok_lps else None,
+                "mean_logprob_no_eos": round(sum(tok_lps) / len(tok_lps), 4) if tok_lps else None,
+                "first_top_logprob": top_probs[0][0] if top_probs and top_probs[0] else None,
+            })
+        rescore_5_total_ms = round((time.monotonic() - t_rescore_all) * 1000.0, 2)
         report["rescoring_probe"] = {
             "v1_echo_status": echo_st,
             "v1_echo_response": str(echo_resp)[:240],
             "unconstrained_top5": unc_resp.get("completion_probabilities", []) if unc_st == 200 else unc_st,
-            "forced_candidate_probs": forced_resp.get("completion_probabilities", []) if forced_st == 200 else forced_st,
+            "forced_candidates": forced_candidates,
+            "five_candidate_total_ms": rescore_5_total_ms,
         }
         report["rss_peak_mib"] = _rss_mib(proc.pid)
     finally:
