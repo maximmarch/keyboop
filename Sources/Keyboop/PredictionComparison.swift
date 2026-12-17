@@ -349,6 +349,43 @@ private final class ModelComparison {
         return row
     }
 
+    func queryForV2(_ query: PredictionDecision.ModelQuery, completing: Bool, maxBudgetMS: Double,
+                    confidence: PredictiveLocalModel.Confidence) -> (suffix: String?, latencyMS: Double) {
+        let budget = min(modelBudgetMS, maxBudgetMS)
+        guard budget > 0 else { return (nil, 0) }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let request = WordCompletionRequest()
+        let deadline = DispatchTime(uptimeNanoseconds: start) + .nanoseconds(Int(budget * 1_000_000))
+        let sem = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var text: String?
+        var done = false
+        model.predict(
+            before: query.before, contextWord: query.contextWord, completing: completing,
+            endpoint: endpoint, apiKey: apiKey, request: request, deadline: deadline,
+            confidence: confidence
+        ) { event in
+            lock.withLock {
+                guard !done else { return }
+                switch event {
+                case let .partial(s):
+                    if !s.isEmpty { text = s }
+                case let .finished(s):
+                    if let s, !s.isEmpty { text = s }
+                    done = true
+                    sem.signal()
+                case .failed:
+                    done = true
+                    sem.signal()
+                }
+            }
+        }
+        _ = sem.wait(timeout: deadline)
+        request.cancel()
+        let elapsed = elapsedMS(start)
+        return (lock.withLock { text }, elapsed)
+    }
+
 }
 
 // Frozen single-word baseline from the previous prototype, including the old mixed-script restriction.
@@ -830,7 +867,117 @@ enum V2Speed: String, CaseIterable, Codable {
 
 enum V2Policy: String, CaseIterable, Codable {
     case baseline
+    case suppressWeak = "suppress-weak"
+    case weightedSilent = "weighted-silent"
+    case weightedWait = "weighted-wait"
+    case weightedModel = "weighted-model"
+
+    var usesWeightedResource: Bool {
+        switch self {
+        case .baseline, .suppressWeak:
+            return false
+        case .weightedSilent, .weightedWait, .weightedModel:
+            return true
+        }
+    }
+
+    var defaultDecisionPolicy: PredictionDecision.Policy {
+        switch self {
+        case .baseline:
+            return .legacy
+        case .suppressWeak, .weightedSilent:
+            return .weighted(uncertainty: .silent)
+        case .weightedWait:
+            return .weighted(uncertainty: .waitForLetters)
+        case .weightedModel:
+            return .weighted(uncertainty: .queryLocalModel)
+        }
+    }
+
+    var defaultAllowLocalModel: Bool {
+        switch self {
+        case .baseline, .weightedModel:
+            return true
+        case .suppressWeak, .weightedSilent, .weightedWait:
+            return false
+        }
+    }
 }
+
+struct V2PolicyOverrides: Equatable, Hashable, Codable {
+    var minNextWordLength: Int?
+    var minCompletionSuffixLength: Int?
+    var minNextWordPublishedShare: Double?
+    var minNextWordRelativeMargin: Double?
+    var minNextWordTotalFrequency: Int?
+    var allowUncorroboratedOneWordNextWord: Bool?
+    var allowLegacyTwoWordNextWord: Bool?
+    var trustManualPhrases: Bool?
+    var minCompletionLeadRatio: Double?
+
+    var isEmpty: Bool {
+        minNextWordLength == nil && minCompletionSuffixLength == nil &&
+        minNextWordPublishedShare == nil && minNextWordRelativeMargin == nil &&
+        minNextWordTotalFrequency == nil && allowUncorroboratedOneWordNextWord == nil &&
+        allowLegacyTwoWordNextWord == nil && trustManualPhrases == nil &&
+        minCompletionLeadRatio == nil
+    }
+
+    func apply(to base: PredictionDecision.Policy) -> PredictionDecision.Policy {
+        var policy = base
+        if let v = minNextWordLength { policy.minNextWordLength = v }
+        if let v = minCompletionSuffixLength { policy.minCompletionSuffixLength = v }
+        if let v = minNextWordPublishedShare { policy.minNextWordPublishedShare = v }
+        if let v = minNextWordRelativeMargin { policy.minNextWordRelativeMargin = v }
+        if let v = minNextWordTotalFrequency { policy.minNextWordTotalFrequency = v }
+        if let v = allowUncorroboratedOneWordNextWord { policy.allowUncorroboratedOneWordNextWord = v }
+        if let v = allowLegacyTwoWordNextWord { policy.allowLegacyTwoWordNextWord = v }
+        if let v = trustManualPhrases { policy.trustManualPhrases = v }
+        if let v = minCompletionLeadRatio { policy.minCompletionLeadRatio = v }
+        return policy
+    }
+}
+
+struct V2PolicyConfig: Equatable, Hashable, Codable {
+    var mode: V2Policy = .baseline
+    var global: V2PolicyOverrides = V2PolicyOverrides()
+    var ru: V2PolicyOverrides = V2PolicyOverrides()
+    var en: V2PolicyOverrides = V2PolicyOverrides()
+
+    init(mode: V2Policy = .baseline, global: V2PolicyOverrides = V2PolicyOverrides(),
+         ru: V2PolicyOverrides = V2PolicyOverrides(), en: V2PolicyOverrides = V2PolicyOverrides()) {
+        self.mode = mode
+        self.global = global
+        self.ru = ru
+        self.en = en
+    }
+
+    /// Detects active token/context script solely from left text (zero label leakage).
+    static func detectedScript(before rawBefore: String) -> String? {
+        let trimmed = rawBefore.replacingOccurrences(of: "\u{00A0}", with: " ")
+            .reversed().drop(while: \.isWhitespace)
+        guard let tokenEnd = trimmed.firstIndex(where: \.isLetter) else { return nil }
+        let token = trimmed[tokenEnd...].prefix(while: \.isLetter)
+        guard let scalar = token.first?.unicodeScalars.first else { return nil }
+        if scalar.isASCII { return "en" }
+        if (0x0400...0x04FF).contains(scalar.value) { return "ru" }
+        return nil
+    }
+
+    func decisionPolicy(for rawBefore: String) -> PredictionDecision.Policy {
+        let base = mode.defaultDecisionPolicy
+        guard mode != .baseline else { return base }
+        let withGlobal = global.apply(to: base)
+        guard !ru.isEmpty || !en.isEmpty else { return withGlobal }
+        switch Self.detectedScript(before: rawBefore) {
+        case "ru": return ru.apply(to: withGlobal)
+        case "en": return en.apply(to: withGlobal)
+        default: return withGlobal
+        }
+    }
+}
+
+typealias V2ModelQuerier = (_ query: PredictionDecision.ModelQuery, _ completing: Bool, _ maxBudgetMS: Double) -> (suffix: String?, latencyMS: Double)
 
 /// Exact net-savings accounting per Task 1.4 specification:
 /// net_savings = sum(max(0, confirmed_insertion_len - 1)) - rapid_undo_losses - manual_triggers - candidate_switches.
@@ -979,7 +1126,9 @@ struct TypingSessionSimulator {
     let index: WordCompletionIndex
     let next: NextWordIndex
     let policy: V2Policy
+    let config: V2PolicyConfig
     let fixedLookupMS: Double?
+    let modelQuerier: V2ModelQuerier?
 
     private(set) var buffer = ""
     private(set) var rightText = ""
@@ -998,10 +1147,17 @@ struct TypingSessionSimulator {
     private var lastAccepted: AcceptedRecord?
 
     init(index: WordCompletionIndex, next: NextWordIndex, policy: V2Policy = .baseline, fixedLookupMS: Double? = nil) {
+        self.init(index: index, next: next, config: V2PolicyConfig(mode: policy), fixedLookupMS: fixedLookupMS, modelQuerier: nil)
+    }
+
+    init(index: WordCompletionIndex, next: NextWordIndex, config: V2PolicyConfig,
+         fixedLookupMS: Double? = nil, modelQuerier: V2ModelQuerier? = nil) {
         self.index = index
         self.next = next
-        self.policy = policy
+        self.policy = config.mode
+        self.config = config
         self.fixedLookupMS = fixedLookupMS
+        self.modelQuerier = modelQuerier
     }
 
     mutating func seedBuffer(_ text: String, rightText: String = "") {
@@ -1211,18 +1367,32 @@ struct TypingSessionSimulator {
             return (nil, false, fixedLookupMS ?? 0)
         }
         let start = DispatchTime.now().uptimeNanoseconds
-        let choice = PredictionV2Harness.resolveChoice(before: buffer, after: rightText, trigger: trigger,
-                                                       index: index, next: next, policy: policy)
+        let decision = PredictionV2Harness.resolveDecision(before: buffer, after: rightText, trigger: trigger,
+                                                           index: index, next: next, config: config)
         let measured = elapsedMS(start)
-        let lookupMS = fixedLookupMS ?? measured
-        lookupLatenciesMS.append(lookupMS)
-        switch choice {
-        case .skip:
+        var lookupMS = fixedLookupMS ?? measured
+        switch decision {
+        case .forbid:
+            lookupLatenciesMS.append(lookupMS)
             return (nil, false, lookupMS)
-        case let .dictionary(_, suffix), let .reference(_, suffix, _), let .personal(_, suffix):
-            return (suffix, false, lookupMS)
-        case .model:
-            return (nil, true, lookupMS)
+        case let .protected(item):
+            lookupLatenciesMS.append(lookupMS)
+            return (item.suffix, false, lookupMS)
+        case let .confident(item):
+            lookupLatenciesMS.append(lookupMS)
+            return (item.suffix, false, lookupMS)
+        case let .uncertain(info):
+            let shouldQuery = decision.shouldQueryModel
+            if config.mode == .weightedModel, shouldQuery, let query = info.modelQuery, let querier = modelQuerier {
+                let completing: Bool
+                if case .completion = trigger { completing = true } else { completing = false }
+                let (modelSuffix, modelMS) = querier(query, completing, modelBudgetMS)
+                lookupMS += modelMS
+                lookupLatenciesMS.append(lookupMS)
+                return (modelSuffix?.isEmpty == false ? modelSuffix : nil, true, lookupMS)
+            }
+            lookupLatenciesMS.append(lookupMS)
+            return (nil, shouldQuery, lookupMS)
         }
     }
 }
@@ -1246,6 +1416,14 @@ enum V2SequentialReplay {
     static func replayPassage(_ passage: V2Passage, positions: [V2Position],
                               index: WordCompletionIndex, next: NextWordIndex,
                               speed: V2Speed, policy: V2Policy = .baseline) -> V2PassageReplayResult {
+        replayPassage(passage, positions: positions, index: index, next: next,
+                      speed: speed, config: V2PolicyConfig(mode: policy), modelQuerier: nil)
+    }
+
+    static func replayPassage(_ passage: V2Passage, positions: [V2Position],
+                              index: WordCompletionIndex, next: NextWordIndex,
+                              speed: V2Speed, config: V2PolicyConfig,
+                              modelQuerier: V2ModelQuerier? = nil) -> V2PassageReplayResult {
         let chars = Array(passage.fullTargetText)
         var acceptedRanges: [(start: Int, end: Int)] = []
         var accepted = 0
@@ -1258,6 +1436,37 @@ enum V2SequentialReplay {
             var caret = 0
             var buffer = ""
             var visible: String? = nil
+
+            func resolveVisible(before: String, trigger: PredictionDecision.Trigger) -> String? {
+                let start = DispatchTime.now().uptimeNanoseconds
+                let decision = PredictionV2Harness.resolveDecision(before: before, after: "", trigger: trigger,
+                                                                   index: index, next: next, config: config)
+                var ms = elapsedMS(start)
+                switch decision {
+                case .forbid:
+                    latencies.append(ms)
+                    return nil
+                case let .protected(item):
+                    latencies.append(ms)
+                    return item.suffix.isEmpty ? nil : item.suffix
+                case let .confident(item):
+                    latencies.append(ms)
+                    return item.suffix.isEmpty ? nil : item.suffix
+                case let .uncertain(info):
+                    if config.mode == .weightedModel, decision.shouldQueryModel,
+                       let query = info.modelQuery, let querier = modelQuerier {
+                        let completing: Bool
+                        if case .completion = trigger { completing = true } else { completing = false }
+                        let (modelSuffix, modelMS) = querier(query, completing, modelBudgetMS)
+                        ms += modelMS
+                        latencies.append(ms)
+                        return modelSuffix?.isEmpty == false ? modelSuffix : nil
+                    }
+                    latencies.append(ms)
+                    return nil
+                }
+            }
+
             while caret < chars.count {
                 let ch = chars[caret]
                 buffer.append(ch)
@@ -1286,14 +1495,9 @@ enum V2SequentialReplay {
                             if caret < chars.count, buffer.last == " " || buffer.last == "\u{00A0}" {
                                 totalOpportunities += 1
                                 totalRequests += 1
-                                let start = DispatchTime.now().uptimeNanoseconds
-                                let nextChoice = PredictionV2Harness.resolveChoice(before: buffer, after: "", trigger: .nextWord,
-                                                                                   index: index, next: next, policy: policy)
-                                latencies.append(elapsedMS(start))
-                                switch nextChoice {
-                                case let .dictionary(_, s), let .reference(_, s, _), let .personal(_, s):
-                                    if !s.isEmpty { visible = s; ledger.recordShow() }
-                                case .skip, .model: break
+                                if let s = resolveVisible(before: buffer, trigger: .nextWord) {
+                                    visible = s
+                                    ledger.recordShow()
                                 }
                                 continue
                             }
@@ -1306,15 +1510,9 @@ enum V2SequentialReplay {
                     let trigger: PredictionDecision.Trigger = (last == " " || last == "\u{00A0}") ? .nextWord : .completion(useContext: true)
                     totalOpportunities += 1
                     totalRequests += 1
-                    let start = DispatchTime.now().uptimeNanoseconds
-                    let choice = PredictionV2Harness.resolveChoice(before: buffer, after: "", trigger: trigger,
-                                                                   index: index, next: next, policy: policy)
-                    latencies.append(elapsedMS(start))
-                    switch choice {
-                    case let .dictionary(_, s), let .reference(_, s, _), let .personal(_, s):
-                        if !s.isEmpty { visible = s; ledger.recordShow() }
-                    case .skip, .model:
-                        break
+                    if let s = resolveVisible(before: buffer, trigger: trigger) {
+                        visible = s
+                        ledger.recordShow()
                     }
                     if visible == nil { break }
                 }
@@ -1328,7 +1526,7 @@ enum V2SequentialReplay {
         }
 
         let stepMS = speed.intervalMS!
-        var sim = TypingSessionSimulator(index: index, next: next, policy: policy)
+        var sim = TypingSessionSimulator(index: index, next: next, config: config, modelQuerier: modelQuerier)
         var caret = 0
         var clockMS = 0.0
         while caret < chars.count {
@@ -1574,6 +1772,8 @@ struct V2BenchmarkReport: Codable {
     let datasetSplit: String
     let speed: String
     let policy: String
+    let nextWordLoadSource: String
+    let policyConfig: V2PolicyConfig
     let latencyMeasurementSource: String
     let readyTimeMS: Double
     let peakRSSMB: Double
@@ -1613,14 +1813,23 @@ enum PredictionV2Harness {
         return dataset
     }
 
+    static func resolveDecision(before: String, after: String, trigger: PredictionDecision.Trigger,
+                                index: WordCompletionIndex, next: NextWordIndex,
+                                config: V2PolicyConfig = V2PolicyConfig()) -> PredictionDecision.Decision {
+        let decisionPolicy = config.decisionPolicy(for: before)
+        let guards = PredictionDecision.GuardContext(allowLocalModel: config.mode.defaultAllowLocalModel)
+        return PredictionDecision.evaluate(
+            before: before, after: after, startsAtFieldStart: true,
+            trigger: trigger, index: index, next: next,
+            policy: decisionPolicy, guards: guards
+        )
+    }
+
     static func resolveChoice(before: String, after: String, trigger: PredictionDecision.Trigger,
                               index: WordCompletionIndex, next: NextWordIndex,
                               policy: V2Policy = .baseline) -> PredictionDecision.Choice {
-        switch policy {
-        case .baseline:
-            return PredictionDecision.resolve(before: before, after: after, startsAtFieldStart: true,
-                                              trigger: trigger, index: index, next: next)
-        }
+        resolveDecision(before: before, after: after, trigger: trigger,
+                        index: index, next: next, config: V2PolicyConfig(mode: policy)).choice
     }
 
     /// Pre-ranking recall check separating dictionary poverty from ranking/selection errors.
@@ -1644,8 +1853,9 @@ enum PredictionV2Harness {
             guard token.count >= 2 else { return false }
             if index.contains(prefix + token) { return true }
             let preceding = String(before.dropLast(prefix.count))
-            if let preferred = next.predict(before: preceding, startsAtFieldStart: true),
-               WordCompletionIndex.key(preferred) == WordCompletionIndex.key(prefix + token) {
+            if next.alternatives(before: preceding, startsAtFieldStart: true).contains(where: {
+                WordCompletionIndex.key($0) == WordCompletionIndex.key(prefix + token)
+            }) {
                 return true
             }
             return false
@@ -1659,6 +1869,13 @@ enum PredictionV2Harness {
 
     static func evaluatePosition(_ position: V2Position, index: WordCompletionIndex, next: NextWordIndex,
                                  policy: V2Policy = .baseline, speed: V2Speed = .ideal) -> V2PositionEvaluation {
+        evaluatePosition(position, index: index, next: next,
+                         config: V2PolicyConfig(mode: policy), speed: speed, modelQuerier: nil)
+    }
+
+    static func evaluatePosition(_ position: V2Position, index: WordCompletionIndex, next: NextWordIndex,
+                                 config: V2PolicyConfig, speed: V2Speed = .ideal,
+                                 modelQuerier: V2ModelQuerier? = nil) -> V2PositionEvaluation {
         if position.fieldContext?.blocksPrediction == true {
             return V2PositionEvaluation(
                 id: position.id, language: position.language, domain: position.domain, task: position.task,
@@ -1677,35 +1894,84 @@ enum PredictionV2Harness {
         let trigger: PredictionDecision.Trigger = completing ? .completion(useContext: true) : .nextWord
 
         let start = DispatchTime.now().uptimeNanoseconds
-        let choice = resolveChoice(before: before, after: after, trigger: trigger, index: index, next: next, policy: policy)
-        let lookupMS = elapsedMS(start)
-        let top3 = PredictionAlternatives.suffixes(for: choice, before: before, startsAtFieldStart: true,
+        let decision = resolveDecision(before: before, after: after, trigger: trigger,
+                                       index: index, next: next, config: config)
+        var lookupMS = elapsedMS(start)
+        let top3: [String]
+        if config.mode == .baseline {
+            top3 = PredictionAlternatives.suffixes(for: decision.choice, before: before, startsAtFieldStart: true,
                                                    index: index, next: next)
+        } else {
+            top3 = PredictionAlternatives.suffixes(for: decision, before: before, startsAtFieldStart: true,
+                                                   index: index, next: next)
+        }
 
         let rawShown: String?
         let source: String
         let wouldQueryModel: Bool
-        switch choice {
-        case .skip:
-            rawShown = nil
-            source = "skip"
-            wouldQueryModel = false
-        case let .dictionary(_, suffix):
-            rawShown = suffix
-            source = completing ? "frequencyDict" : "nextWordPhrases"
-            wouldQueryModel = false
-        case let .reference(_, suffix, refSource):
-            rawShown = suffix
-            source = "reference:\(refSource)"
-            wouldQueryModel = false
-        case let .personal(_, suffix):
-            rawShown = suffix
-            source = "learnedHistory"
-            wouldQueryModel = false
-        case .model:
-            rawShown = nil
-            source = "model"
-            wouldQueryModel = true
+        if config.mode == .baseline {
+            switch decision.choice {
+            case .skip:
+                rawShown = nil
+                source = "skip"
+                wouldQueryModel = false
+            case let .dictionary(_, suffix):
+                rawShown = suffix
+                source = completing ? "frequencyDict" : "nextWordPhrases"
+                wouldQueryModel = false
+            case let .reference(_, suffix, refSource):
+                rawShown = suffix
+                source = "reference:\(refSource)"
+                wouldQueryModel = false
+            case let .personal(_, suffix):
+                rawShown = suffix
+                source = "learnedHistory"
+                wouldQueryModel = false
+            case .model:
+                rawShown = nil
+                source = "model"
+                wouldQueryModel = true
+            }
+        } else {
+            switch decision {
+            case let .forbid(reason):
+                rawShown = nil
+                source = "forbid:\(reason.rawValue)"
+                wouldQueryModel = false
+            case let .protected(item):
+                rawShown = item.suffix
+                source = "reference:\(item.source.rawValue)"
+                wouldQueryModel = false
+            case let .confident(item):
+                rawShown = item.suffix
+                source = item.source == .personal ? "learnedHistory" : (completing ? "frequencyDict" : "nextWordPhrases")
+                wouldQueryModel = false
+            case let .uncertain(info):
+                wouldQueryModel = decision.shouldQueryModel
+                if config.mode == .weightedModel, decision.shouldQueryModel,
+                   let query = info.modelQuery, let querier = modelQuerier {
+                    let remaining = (speed.intervalMS ?? .infinity) - Double(PredictionDecision.debounceMS) - lookupMS
+                    let budget = min(modelBudgetMS, remaining)
+                    if budget > 0 {
+                        let (modelSuffix, modelMS) = querier(query, completing, budget)
+                        lookupMS += modelMS
+                        if let modelSuffix, !modelSuffix.isEmpty {
+                            rawShown = modelSuffix
+                            source = "model"
+                        } else {
+                            // Never fall back to rejected weak candidate on timeout / low confidence.
+                            rawShown = nil
+                            source = "uncertain:modelNoAnswer:\(info.reason.rawValue)"
+                        }
+                    } else {
+                        rawShown = nil
+                        source = "uncertain:modelLate:\(info.reason.rawValue)"
+                    }
+                } else {
+                    rawShown = nil
+                    source = "uncertain:\(info.action.rawValue):\(info.reason.rawValue)"
+                }
+            }
         }
 
         // Single-position speed check: compares debounce + lookup against next-key interval.
@@ -1751,9 +2017,17 @@ enum PredictionV2Harness {
     static func evaluateDataset(_ dataset: V2Dataset, index: WordCompletionIndex, next: NextWordIndex,
                                 speed: V2Speed, policy: V2Policy = .baseline,
                                 readyTimeMS: Double) -> V2BenchmarkReport {
+        evaluateDataset(dataset, index: index, next: next, speed: speed,
+                        config: V2PolicyConfig(mode: policy), readyTimeMS: readyTimeMS, modelQuerier: nil)
+    }
+
+    static func evaluateDataset(_ dataset: V2Dataset, index: WordCompletionIndex, next: NextWordIndex,
+                                speed: V2Speed, config: V2PolicyConfig,
+                                readyTimeMS: Double,
+                                modelQuerier: V2ModelQuerier? = nil) -> V2BenchmarkReport {
         // 1. Evaluate every position (stratified synthetic diagnostics).
         let posEvals = dataset.positions.map {
-            evaluatePosition($0, index: index, next: next, policy: policy, speed: speed)
+            evaluatePosition($0, index: index, next: next, config: config, speed: speed, modelQuerier: modelQuerier)
         }
 
         // Build ordered stratification groups:
@@ -1828,7 +2102,8 @@ enum PredictionV2Harness {
         let positionsBySeq = Dictionary(grouping: dataset.positions.filter { $0.sequenceID != nil }, by: { $0.sequenceID! })
         let simReplays = eligiblePassages.map { passage in
             V2SequentialReplay.replayPassage(passage, positions: positionsBySeq[passage.sequenceID] ?? [],
-                                             index: index, next: next, speed: speed, policy: policy)
+                                             index: index, next: next, speed: speed, config: config,
+                                             modelQuerier: modelQuerier)
         }
         let idealReplays: [V2PassageReplayResult]
         if speed == .ideal {
@@ -1836,7 +2111,8 @@ enum PredictionV2Harness {
         } else {
             idealReplays = eligiblePassages.map { passage in
                 V2SequentialReplay.replayPassage(passage, positions: positionsBySeq[passage.sequenceID] ?? [],
-                                                 index: index, next: next, speed: .ideal, policy: policy)
+                                                 index: index, next: next, speed: .ideal, config: config,
+                                                 modelQuerier: modelQuerier)
             }
         }
 
@@ -1897,7 +2173,9 @@ enum PredictionV2Harness {
             datasetVersion: dataset.datasetVersion,
             datasetSplit: dataset.split,
             speed: speed.label,
-            policy: policy.rawValue,
+            policy: config.mode.rawValue,
+            nextWordLoadSource: next.loadSource == .weighted ? "weighted" : "legacyFallback",
+            policyConfig: config,
             latencyMeasurementSource: "simulated_cli",
             readyTimeMS: readyTimeMS,
             peakRSSMB: peakRSSMB(),
@@ -1909,14 +2187,46 @@ enum PredictionV2Harness {
 
     static func run(datasetURL: URL, resources: URL, speed: V2Speed, policy: V2Policy = .baseline,
                     allowSealedHoldout: Bool = false) throws -> V2BenchmarkReport {
+        try run(datasetURL: datasetURL, resources: resources, speed: speed,
+                config: V2PolicyConfig(mode: policy), allowSealedHoldout: allowSealedHoldout)
+    }
+
+    static func run(datasetURL: URL, resources: URL, speed: V2Speed, config: V2PolicyConfig,
+                    baseURL: URL? = nil, apiKey: String? = nil,
+                    confidence: PredictiveLocalModel.Confidence = .qwen3,
+                    allowSealedHoldout: Bool = false) throws -> V2BenchmarkReport {
         // Enforce sealed/holdout guard BEFORE loading heavy resources.
         let dataset = try loadDataset(at: datasetURL, allowSealedHoldout: allowSealedHoldout)
         let readyStart = DispatchTime.now().uptimeNanoseconds
         let data = LayoutData.shared
         guard data.isLoaded else { throw EvalError("Missing layout dictionaries") }
         let index = try CompletionVocabulary.index(words: data.wordsRu.union(data.wordsEn), resources: resources)
-        let next = try JSONDecoder().decode(NextWordIndex.self, from: Data(contentsOf: resources.appendingPathComponent("next_words.json")))
+        let next: NextWordIndex
+        if config.mode.usesWeightedResource {
+            next = try NextWordIndex.load(in: resources)
+        } else {
+            next = try JSONDecoder().decode(
+                NextWordIndex.self,
+                from: Data(contentsOf: resources.appendingPathComponent(NextWordIndex.legacyResourceName))
+            )
+        }
+        let modelComparison: ModelComparison?
+        let querier: V2ModelQuerier?
+        if config.mode == .weightedModel, let baseURL {
+            let cmp = try ModelComparison(endpoint: baseURL, apiKey: apiKey)
+            try cmp.requireReady()
+            modelComparison = cmp
+            querier = { query, completing, budget in
+                cmp.queryForV2(query, completing: completing, maxBudgetMS: budget, confidence: confidence)
+            }
+        } else {
+            modelComparison = nil
+            querier = nil
+        }
         let readyMS = elapsedMS(readyStart)
-        return evaluateDataset(dataset, index: index, next: next, speed: speed, policy: policy, readyTimeMS: readyMS)
+        return withExtendedLifetime(modelComparison) {
+            evaluateDataset(dataset, index: index, next: next, speed: speed,
+                            config: config, readyTimeMS: readyMS, modelQuerier: querier)
+        }
     }
 }
