@@ -72,4 +72,35 @@ precondition(index.suggest("программныи") == "программный"
 precondition(index.suggest("мак_et") == nil)
 let ambiguous = SymmetricDeleteIndex(knownWords: ["sleep", "sleet"], frequencies: ["sleep": 100, "sleet": 80])
 precondition(ambiguous.suggest("sleee") == nil)
+
+// Policy Decision spelling gate checks (checked BEFORE model call; protected/personal immune)
+let confidentDict = PredictionDecision.Decision.confident(.init(prefix: "макет", suffix: "ирование", source: .dictionary, corroborated: false))
+let uncertainCompletion = PredictionDecision.Decision.uncertain(.init(
+    reason: .noCandidate, action: .queryLocalModel, prefix: "макет",
+    modelQuery: .init(before: "макет", prefix: "макет", contextWord: "макет"),
+    manualAlternatives: ["ирование"], rejectedCandidate: nil
+))
+let uncertainNext = PredictionDecision.Decision.uncertain(.init(
+    reason: .weakOneWordAssociation, action: .queryLocalModel, prefix: "",
+    modelQuery: .init(before: "Пришлю makte ", prefix: "", contextWord: "makte"),
+    manualAlternatives: ["сегодня"], rejectedCandidate: "сегодня"
+))
+let protectedGlossary = PredictionDecision.Decision.protected(.init(prefix: "мак", suffix: "ет", source: .glossary))
+let confidentPersonal = PredictionDecision.Decision.confident(.init(prefix: "мак", suffix: "ет", source: .personal, corroborated: false))
+let alreadyForbidden = PredictionDecision.Decision.forbid(.completedWord)
+
+precondition(full.gate(confidentDict, finding: .complete) == .forbid(.spellcheck))
+precondition(full.gate(uncertainCompletion, finding: .complete) == .forbid(.spellcheck))
+precondition(!full.gate(uncertainCompletion, finding: .complete).shouldQueryModel)
+precondition(full.gate(uncertainCompletion, finding: .likelyTypo) == .forbid(.spellcheck))
+precondition(typo.gate(uncertainNext, finding: .likelyTypo) == .forbid(.spellcheck))
+precondition(!typo.gate(uncertainNext, finding: .likelyTypo).shouldQueryModel)
+precondition(full.gate(protectedGlossary, finding: .likelyTypo) == protectedGlossary)
+precondition(full.gate(confidentPersonal, finding: .likelyTypo) == confidentPersonal)
+precondition(full.gate(alreadyForbidden, finding: .prefix) == alreadyForbidden)
+precondition(protectedGlossary.systemQuery(before: "мак", startsAtFieldStart: true) == nil)
+precondition(confidentPersonal.systemQuery(before: "мак", startsAtFieldStart: true) == nil)
+precondition(alreadyForbidden.systemQuery(before: "макет", startsAtFieldStart: true) == nil)
+precondition(uncertainCompletion.systemQuery(before: "макет", startsAtFieldStart: true) == full)
+precondition(uncertainNext.systemQuery(before: "Пришлю makte ", startsAtFieldStart: true) == typo)
 print("System spelling, timeout/cache and symmetric delete tests passed")

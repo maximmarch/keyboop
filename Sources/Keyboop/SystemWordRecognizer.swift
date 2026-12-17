@@ -53,6 +53,24 @@ struct SystemWordQuery: Hashable {
             return choice
         }
     }
+
+    func gate(_ decision: PredictionDecision.Decision, finding: SystemWordFinding) -> PredictionDecision.Decision {
+        switch decision {
+        case .forbid, .protected:
+            return decision
+        case let .confident(item):
+            guard item.source == .dictionary else { return decision }
+            if finding == .likelyTypo || (mode == .completion && finding == .complete) {
+                return .forbid(.spellcheck)
+            }
+            return decision
+        case .uncertain:
+            if finding == .likelyTypo || (mode == .completion && finding == .complete) {
+                return .forbid(.spellcheck)
+            }
+            return decision
+        }
+    }
 }
 
 extension PredictionDecision.Choice {
@@ -68,6 +86,129 @@ extension PredictionDecision.Choice {
               let word = WordCompletionIndex.prefix(before: String(normalized.dropLast()), after: "",
                                                     startsAtFieldStart: startsAtFieldStart) else { return nil }
         return SystemWordQuery(word, mode: .previous)
+    }
+}
+
+extension PredictionDecision.Decision {
+    func systemQuery(before: String, startsAtFieldStart: Bool) -> SystemWordQuery? {
+        let prefix: String
+        switch self {
+        case .forbid, .protected:
+            return nil
+        case let .confident(item):
+            guard item.source == .dictionary else { return nil }
+            prefix = item.prefix
+        case let .uncertain(info):
+            prefix = info.prefix
+        }
+        if !prefix.isEmpty { return SystemWordQuery(prefix, mode: .completion) }
+        let normalized = before.replacingOccurrences(of: "\u{00A0}", with: " ")
+        guard normalized.last == " ",
+              let word = WordCompletionIndex.prefix(before: String(normalized.dropLast()), after: "",
+                                                    startsAtFieldStart: startsAtFieldStart) else { return nil }
+        return SystemWordQuery(word, mode: .previous)
+    }
+}
+
+extension PredictionDecision {
+    struct PipelineResult: Equatable {
+        let decision: Decision
+        let suffix: String?
+        let alternatives: [String]
+        let queriedModel: Bool
+    }
+
+    /// Synchronous end-to-end policy orchestrator enforcing exact stage ordering:
+    /// 1) Hard-forbid & protected/confident/uncertain evaluation
+    /// 2) System spelling gate BEFORE manual trigger and BEFORE any model call
+    /// 3) Manual trigger alternative promotion (never overriding hard forbid)
+    /// 4) Model query ONLY when uncertain + `.queryLocalModel` + enabled, with ZERO fallback to rejected weak candidates.
+    static func runPipeline(before rawBefore: String, after: String, startsAtFieldStart: Bool,
+                            endsAtFieldEnd: Bool = true, trigger: Trigger,
+                            index: @autoclosure () -> WordCompletionIndex,
+                            next: @autoclosure () -> NextWordIndex?,
+                            references: @autoclosure () -> PredictionReferenceIndex? = nil,
+                            useFieldReferences: Bool = false,
+                            replySuffix: ((_ before: String, _ prefix: String) -> String?)? = nil,
+                            personal: @autoclosure () -> PersonalPredictionHistory? = nil,
+                            preparedNextWord: String? = nil,
+                            dictionaryCompletion: ((String) -> String?)? = nil,
+                            policy: Policy = .legacy,
+                            guards: GuardContext = .automatic,
+                            spellCheck: ((SystemWordQuery) -> SystemWordFinding)? = nil,
+                            queryModel: ((ModelQuery) -> String?)? = nil) -> PipelineResult {
+        var decision = evaluate(
+            before: rawBefore, after: after, startsAtFieldStart: startsAtFieldStart,
+            endsAtFieldEnd: endsAtFieldEnd, trigger: trigger,
+            index: index(), next: next(), references: references(),
+            useFieldReferences: useFieldReferences, replySuffix: replySuffix,
+            personal: personal(), preparedNextWord: preparedNextWord,
+            dictionaryCompletion: dictionaryCompletion,
+            policy: policy, guards: guards
+        )
+        if decision.isForbidden {
+            return PipelineResult(decision: decision, suffix: nil, alternatives: [], queriedModel: false)
+        }
+
+        // System spelling gate runs BEFORE manual trigger promotion and BEFORE any model call.
+        let needsSpellingGate: Bool
+        switch decision {
+        case .confident(let item):
+            needsSpellingGate = item.source == .dictionary
+        case .uncertain:
+            needsSpellingGate = guards.requested || decision.shouldQueryModel
+        case .forbid, .protected:
+            needsSpellingGate = false
+        }
+        if needsSpellingGate, let spellCheck,
+           let query = decision.systemQuery(before: rawBefore, startsAtFieldStart: startsAtFieldStart),
+           query.mode != .previous || !index().contains(query.word) {
+            decision = query.gate(decision, finding: spellCheck(query))
+            if decision.isForbidden {
+                return PipelineResult(decision: decision, suffix: nil, alternatives: [], queriedModel: false)
+            }
+        }
+
+        var alternatives: [String] = []
+        if guards.requested {
+            let manual = applyManualTrigger(
+                to: decision, before: rawBefore, startsAtFieldStart: startsAtFieldStart,
+                index: index(), next: next()
+            )
+            decision = manual.decision
+            alternatives = manual.alternatives
+            if decision.isForbidden {
+                return PipelineResult(decision: decision, suffix: nil, alternatives: [], queriedModel: false)
+            }
+        }
+
+        switch decision {
+        case .forbid:
+            return PipelineResult(decision: decision, suffix: nil, alternatives: [], queriedModel: false)
+        case let .protected(item):
+            return PipelineResult(decision: decision, suffix: item.suffix, alternatives: [item.suffix], queriedModel: false)
+        case let .confident(item):
+            let alts = alternatives.isEmpty
+                ? (item.source == .personal ? [item.suffix] : rankedAlternatives(
+                    primarySuffix: item.suffix, prefix: item.prefix, before: rawBefore,
+                    startsAtFieldStart: startsAtFieldStart, index: index(), next: next()
+                ))
+                : alternatives
+            return PipelineResult(decision: decision, suffix: item.suffix, alternatives: alts, queriedModel: false)
+        case let .uncertain(info):
+            if info.action == .queryLocalModel, guards.allowLocalModel,
+               let modelQuery = info.modelQuery, let queryModel {
+                let modelText = queryModel(modelQuery)
+                // NEVER fall back to info.rejectedCandidate on timeout, unavailable, or nil answer.
+                return PipelineResult(
+                    decision: decision,
+                    suffix: modelText,
+                    alternatives: modelText.map { [$0] } ?? [],
+                    queriedModel: true
+                )
+            }
+            return PipelineResult(decision: decision, suffix: nil, alternatives: [], queriedModel: false)
+        }
     }
 }
 

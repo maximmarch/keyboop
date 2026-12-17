@@ -76,4 +76,5 @@ check(key(18, flags: .maskAlternate, request: .maskAlternate) == .request
 check(key(53, flags: [], request: [], visible: true) == .dismiss && key(53, flags: [], request: []) == nil
       && key(53, flags: .maskAlternate, request: [], visible: true) == nil,
       "Escape only dismisses a live preview, without modifiers")
+runPolicyTests(check: check)
 if failures > 0 { exit(1) }
