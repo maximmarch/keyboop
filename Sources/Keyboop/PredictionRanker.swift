@@ -7,8 +7,8 @@ import Foundation
 /// or network calls.
 enum PredictionRanker {
 
-    /// Locked Stage 4 ranker version identifier (calibrated on calibration.json in Task 4.3).
-    static let version = "stage4-ranker-v1-locked"
+    /// Locked Stage 4.5 ranker version identifier (calibrated on v2/calibration.json before Holdout v3).
+    static let version = "stage4.5-ranker-v2-locked"
 
     // MARK: - Core Data Types (Task 4.1)
 
@@ -1083,7 +1083,7 @@ enum PredictionRanker {
             minLeaderQualityScore: 0.25,
             minNextWordPredictiveEvidence: 0.40,
             minLeaderMargin: 0.10,
-            minCompletionLeaderMargin: 0.014,
+            minCompletionLeaderMargin: 0.05,
             minVisibleCharacters: 2,
             minTimelinessProbability: 0.15,
             abstainThreshold: 0.0,
