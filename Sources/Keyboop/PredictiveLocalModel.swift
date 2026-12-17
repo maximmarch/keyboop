@@ -8,7 +8,7 @@ final class PredictiveLocalModel {
         case failed(String)
     }
 
-    struct Confidence {
+    struct Confidence: Equatable {
         let completion: Double
         let nextWord: Double
 
@@ -16,6 +16,21 @@ final class PredictiveLocalModel {
         static let qwen3 = Self(completion: 0.16, nextWord: 0.15)
         static func forModel(_ modelID: String?) -> Self {
             modelID == "qwen3-0.6b-base" ? .qwen3 : .baseline
+        }
+        /// Opt-in Stage 3.4 task-calibrated profiles fitted on `calibration.json`
+        /// (never compares raw softmax probabilities across different tokenizers).
+        /// Existing `forModel(_:)` defaults remain unchanged for 0.6.2 compatibility.
+        static func calibrated(forModel modelID: String?) -> Self {
+            switch modelID {
+            case "qwen3-0.6b-base":
+                return Self(completion: 0.44, nextWord: 0.65)
+            case "qwen3.5-0.8b-base":
+                return Self(completion: 0.35, nextWord: 0.55)
+            case "gemma-4-e2b-it":
+                return Self(completion: 0.95, nextWord: 0.93)
+            default:
+                return .baseline
+            }
         }
         static let experiments = [
             ("low", Self(completion: 0.04, nextWord: 0.075)),

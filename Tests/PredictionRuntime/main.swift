@@ -463,17 +463,37 @@ do {
         enum Behavior {
             case connectError
             case status(Int, body: Data)
+            case chunks([Data], finish: Bool)
+            case delayedAfterCancel(delayMs: Int, body: Data)
             case stall
         }
         static let lock = NSLock()
         static var behaviors: [UInt16: Behavior] = [:]
+        static var observedBodies: [UInt16: [Data]] = [:]
         private var cancelled = false
+        private let stateLock = NSLock()
+
+        private static func readBody(of request: URLRequest) -> Data {
+            if let body = request.httpBody { return body }
+            guard let stream = request.httpBodyStream else { return Data() }
+            stream.open()
+            defer { stream.close() }
+            var data = Data()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let n = stream.read(&buf, maxLength: buf.count)
+                if n > 0 { data.append(buf, count: n) } else { break }
+            }
+            return data
+        }
 
         override class func canInit(with request: URLRequest) -> Bool { true }
         override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
         override func startLoading() {
             let port = UInt16(request.url?.port ?? 0)
+            let bodyData = Self.readBody(of: request)
+            Self.lock.withLock { Self.observedBodies[port, default: []].append(bodyData) }
             let behavior = Self.lock.withLock { Self.behaviors[port] ?? .connectError }
             switch behavior {
             case .connectError:
@@ -486,6 +506,28 @@ do {
                     client?.urlProtocol(self, didLoad: body)
                 }
                 client?.urlProtocolDidFinishLoading(self)
+            case let .chunks(parts, finish):
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+                                               headerFields: ["Content-Type": "text/event-stream"])!
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                for part in parts {
+                    if stateLock.withLock({ cancelled }) { return }
+                    client?.urlProtocol(self, didLoad: part)
+                }
+                if finish && !stateLock.withLock({ cancelled }) {
+                    client?.urlProtocolDidFinishLoading(self)
+                }
+            case let .delayedAfterCancel(delayMs, body):
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+                                               headerFields: ["Content-Type": "text/event-stream"])!
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+                    guard let self else { return }
+                    // Deliberately attempt to deliver delayed packets even after stopLoading/cancel
+                    // to verify PredictiveLocalModel drops late events and never publishes stale text.
+                    self.client?.urlProtocol(self, didLoad: body)
+                    self.client?.urlProtocolDidFinishLoading(self)
+                }
             case .stall:
                 let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
                                                headerFields: ["Content-Type": "text/event-stream"])!
@@ -494,7 +536,7 @@ do {
         }
 
         override func stopLoading() {
-            cancelled = true
+            stateLock.withLock { cancelled = true }
         }
     }
 
@@ -502,22 +544,33 @@ do {
     mockConfig.protocolClasses = [MockPredictionProtocol.self]
     let client = PredictiveLocalModel(configuration: mockConfig)
 
-    func runPredict(endpoint: URL, deadline: DispatchTime, cancelAfterMs: Int? = nil) async -> [PredictiveLocalModel.Event] {
+    func runPredict(endpoint: URL, before: String = "Спасибо за обратную ", contextWord: String = "обратную",
+                    completing: Bool = false, confidence: PredictiveLocalModel.Confidence = .baseline,
+                    cacheScope: UUID? = nil, deadline: DispatchTime, cancelAfterMs: Int? = nil) async -> [PredictiveLocalModel.Event] {
         await withCheckedContinuation { continuation in
+            let lock = NSLock()
             var events: [PredictiveLocalModel.Event] = []
+            var resumed = false
             let req = WordCompletionRequest()
             if let cancelAfterMs {
                 let work = DispatchWorkItem { req.cancel() }
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(cancelAfterMs), execute: work)
             }
-            client.predict(before: "Спасибо за обратную ", contextWord: "обратную", completing: false,
-                           endpoint: endpoint, apiKey: "test-key", request: req, deadline: deadline) { event in
-                events.append(event)
-                switch event {
-                case .finished, .failed:
-                    continuation.resume(returning: events)
-                case .partial:
-                    break
+            client.predict(before: before, contextWord: contextWord, completing: completing,
+                           endpoint: endpoint, apiKey: "test-key", cacheScope: cacheScope,
+                           request: req, deadline: deadline, confidence: confidence) { event in
+                let shouldResume = lock.withLock { () -> Bool in
+                    events.append(event)
+                    switch event {
+                    case .finished, .failed:
+                        if !resumed { resumed = true; return true }
+                        return false
+                    case .partial:
+                        return false
+                    }
+                }
+                if shouldResume {
+                    continuation.resume(returning: lock.withLock { events })
                 }
             }
         }
@@ -568,6 +621,105 @@ do {
     // (i) Mid-flight cancellation yields .finished(nil) without leaking errors or stale text.
     let cancelledEvents = await runPredict(endpoint: mockEndpoint(18197, .stall), deadline: .now() + .seconds(2), cancelAfterMs: 40)
     precondition(cancelledEvents == [.finished(nil)], "Cancelled stream returned \(cancelledEvents)")
+
+    // Stage 3.3 protocol error handling & confidence profile selection tests:
+    // (j) Empty completion_probabilities array is rejected as prediction.invalidResponse.
+    let emptyProbsBody = Data("data: {\"content\":\" связь\",\"stop\":true,\"stop_type\":\"eos\",\"completion_probabilities\":[]}\n\n".utf8)
+    let emptyProbsEvents = await runPredict(endpoint: mockEndpoint(18198, .status(200, body: emptyProbsBody)), deadline: .now() + .seconds(2))
+    precondition(emptyProbsEvents == [.failed("prediction.invalidResponse")], "Empty probs array was not rejected: \(emptyProbsEvents)")
+
+    // (k) Non-numeric / null confidence field is rejected as prediction.invalidResponse.
+    let nullLogprobBody = Data("data: {\"content\":\" связь\",\"stop\":true,\"stop_type\":\"eos\",\"completion_probabilities\":[{\"logprob\":null}]}\n\n".utf8)
+    let nullLogprobEvents = await runPredict(endpoint: mockEndpoint(18199, .status(200, body: nullLogprobBody)), deadline: .now() + .seconds(2))
+    precondition(nullLogprobEvents == [.failed("prediction.invalidResponse")], "Null logprob was not rejected: \(nullLogprobEvents)")
+
+    // (l) Broken UTF-8 bytes in SSE stream chunk are rejected as prediction.invalidResponse without publishing text.
+    var brokenUTF8 = Data("data: {\"content\":\" ".utf8)
+    brokenUTF8.append(contentsOf: [0xD0, 0xFF, 0xFE]) // truncated Cyrillic lead byte + invalid UTF-8 bytes
+    brokenUTF8.append(Data("\",\"stop\":true,\"stop_type\":\"eos\",\"completion_probabilities\":[{\"logprob\":-0.1}]}\n\n".utf8))
+    let brokenUTF8Events = await runPredict(endpoint: mockEndpoint(18200, .chunks([brokenUTF8], finish: true)), deadline: .now() + .seconds(2))
+    precondition(brokenUTF8Events == [.failed("prediction.invalidResponse")], "Broken UTF-8 chunk was not rejected: \(brokenUTF8Events)")
+
+    // (m) Delayed valid response arriving AFTER cancellation must NEVER publish partial/finished text
+    // and must NOT warm the prompt cache for a subsequent request in a different scope.
+    let delayedValidBody = Data("data: {\"content\":\" связь\",\"stop\":true,\"stop_type\":\"eos\",\"completion_probabilities\":[{\"logprob\":-0.05}]}\n\n".utf8)
+    let cancelledScope = UUID()
+    let delayedCancelEndpoint = mockEndpoint(18201, .delayedAfterCancel(delayMs: 80, body: delayedValidBody))
+    let delayedCancelEvents = await runPredict(endpoint: delayedCancelEndpoint, cacheScope: cancelledScope,
+                                               deadline: .now() + .seconds(2), cancelAfterMs: 20)
+    precondition(delayedCancelEvents == [.finished(nil)], "Delayed response after cancel leaked events: \(delayedCancelEvents)")
+    try await Task.sleep(for: .milliseconds(120))
+    let freshScope = UUID()
+    let followUpEndpoint = mockEndpoint(18202, .status(200, body: delayedValidBody))
+    let followUpEvents = await runPredict(endpoint: followUpEndpoint, cacheScope: freshScope, deadline: .now() + .seconds(2))
+    precondition(followUpEvents == [.finished("связь")], "Follow-up request after cancelled delayed response failed: \(followUpEvents)")
+    let followUpBody = MockPredictionProtocol.lock.withLock { MockPredictionProtocol.observedBodies[18202]?.last }
+    let followUpJSON = followUpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    precondition((followUpJSON?["cache_prompt"] as? Bool) == false, "Delayed cancelled packet poisoned prompt cache for new scope: \(String(describing: followUpJSON))")
+
+    // (n) False-success finishes must never publish unverified or truncated text:
+    // (n1) HTTP 200 EOF with empty body (no stop chunk) -> .failed("prediction.invalidResponse")
+    let emptyEOF = await runPredict(endpoint: mockEndpoint(18203, .status(200, body: Data())), deadline: .now() + .seconds(2))
+    precondition(emptyEOF == [.failed("prediction.invalidResponse")], "Empty HTTP 200 EOF was not flagged: \(emptyEOF)")
+
+    // (n2) HTTP 200 EOF after non-stopped partial word (stop=false, then clean EOF) -> .failed("prediction.invalidResponse")
+    let partialNoStop = Data("data: {\"content\":\" свя\",\"stop\":false,\"completion_probabilities\":[{\"logprob\":-0.05}]}\n\n".utf8)
+    let partialEOF = await runPredict(endpoint: mockEndpoint(18204, .chunks([partialNoStop], finish: true)), deadline: .now() + .seconds(2))
+    precondition(partialEOF == [.failed("prediction.invalidResponse")], "Unstopped partial EOF published text or hid failure: \(partialEOF)")
+
+    // (n3) stop=true with stop_type="limit" on an unfinished single word -> does NOT publish truncated word!
+    let limitStopBody = Data("data: {\"content\":\" связ\",\"stop\":true,\"stop_type\":\"limit\",\"completion_probabilities\":[{\"logprob\":-0.05}]}\n\n".utf8)
+    let limitStopEvents = await runPredict(endpoint: mockEndpoint(18205, .status(200, body: limitStopBody)), deadline: .now() + .seconds(2))
+    precondition(limitStopEvents == [.failed("prediction.lowConfidence")], "Limit-truncated single word was published: \(limitStopEvents)")
+
+    // (n4) stop=true with replay mismatch (server ignored required replay prefix) -> .failed("prediction.invalidResponse")
+    let wrongReplayBody = Data("data: {\"content\":\"другое\",\"stop\":true,\"stop_type\":\"eos\",\"completion_probabilities\":[{\"logprob\":-0.05}]}\n\n".utf8)
+    let wrongReplayEvents = await runPredict(endpoint: mockEndpoint(18206, .status(200, body: wrongReplayBody)), deadline: .now() + .seconds(2))
+    precondition(wrongReplayEvents == [.failed("prediction.invalidResponse")], "Replay mismatch was not rejected: \(wrongReplayEvents)")
+
+    // (o) Confidence profile selection (.qwen3 vs .baseline) and threshold enforcement:
+    let qwen3Profile = PredictiveLocalModel.Confidence.forModel("qwen3-0.6b-base")
+    let qwen35Profile = PredictiveLocalModel.Confidence.forModel("qwen3.5-0.8b-base")
+    let gemmaProfile = PredictiveLocalModel.Confidence.forModel("gemma-4-e2b-it")
+    let customProfile = PredictiveLocalModel.Confidence.forModel("gguf-deadbeef")
+    let nilProfile = PredictiveLocalModel.Confidence.forModel(nil)
+    precondition(qwen3Profile.completion == 0.16 && qwen3Profile.nextWord == 0.15, "Unexpected qwen3 profile")
+    precondition(qwen35Profile.completion == 0.08 && qwen35Profile.nextWord == 0.15, "Unexpected qwen3.5 profile")
+    precondition(gemmaProfile.completion == 0.08 && gemmaProfile.nextWord == 0.15, "Unexpected gemma profile")
+    precondition(customProfile.completion == 0.08 && nilProfile.completion == 0.08, "Unexpected fallback profile")
+
+    // Mid-range completion probability p=0.12 (log(0.12) ~= -2.12026) must pass .baseline (>=0.08) and fail .qwen3 (<0.16).
+    let midProb = log(0.12)
+    precondition(PredictiveLocalModel.Confidence.baseline.accepts(midProb, completing: true, firstWord: true))
+    precondition(!PredictiveLocalModel.Confidence.qwen3.accepts(midProb, completing: true, firstWord: true))
+    let midCompletionBody = Data("data: {\"content\":\" согласова\",\"stop\":false,\"completion_probabilities\":[{\"logprob\":-0.05}]}\n\ndata: {\"content\":\"ния\",\"stop\":true,\"stop_type\":\"eos\",\"completion_probabilities\":[{\"logprob\":\(midProb)}]}\n\n".utf8)
+    let midEndpoint = mockEndpoint(18207, .status(200, body: midCompletionBody))
+    let baselineCompEvents = await runPredict(endpoint: midEndpoint, before: "после согласова", contextWord: "согласова",
+                                              completing: true, confidence: .baseline, deadline: .now() + .seconds(2))
+    precondition(baselineCompEvents == [.finished("ния")], "Baseline profile should accept p=0.12 completion, got \(baselineCompEvents)")
+    let qwen3CompEvents = await runPredict(endpoint: midEndpoint, before: "после согласова", contextWord: "согласова",
+                                           completing: true, confidence: .qwen3, deadline: .now() + .seconds(2))
+    precondition(qwen3CompEvents == [.failed("prediction.lowConfidence")], "Qwen3 profile should reject p=0.12 completion, got \(qwen3CompEvents)")
+
+    // (p) Opt-in Stage 3.4 calibrated confidence profiles (existing forModel(_:) defaults remain intact):
+    let calQwen3 = PredictiveLocalModel.Confidence.calibrated(forModel: "qwen3-0.6b-base")
+    let calQwen35 = PredictiveLocalModel.Confidence.calibrated(forModel: "qwen3.5-0.8b-base")
+    let calGemmaIT = PredictiveLocalModel.Confidence.calibrated(forModel: "gemma-4-e2b-it")
+    let calUnknown = PredictiveLocalModel.Confidence.calibrated(forModel: "gguf-custom")
+    precondition(calQwen3 == PredictiveLocalModel.Confidence(completion: 0.44, nextWord: 0.65), "Unexpected calibrated qwen3 profile")
+    precondition(calQwen35 == PredictiveLocalModel.Confidence(completion: 0.35, nextWord: 0.55), "Unexpected calibrated qwen3.5 profile")
+    precondition(calGemmaIT == PredictiveLocalModel.Confidence(completion: 0.95, nextWord: 0.93), "Unexpected calibrated gemma-4-e2b-it profile")
+    precondition(calUnknown == .baseline && PredictiveLocalModel.Confidence.calibrated(forModel: nil) == .baseline, "Unknown model should fall back to baseline")
+    // Verify calibrated Gemma IT profile rejects peaky p=0.50 next-word while accepting p=0.96.
+    let halfProbBody = Data("data: {\"content\":\" связь\",\"stop\":true,\"stop_type\":\"eos\",\"completion_probabilities\":[{\"logprob\":\(log(0.50))}]}\n\n".utf8)
+    let highProbBody = Data("data: {\"content\":\" связь\",\"stop\":true,\"stop_type\":\"eos\",\"completion_probabilities\":[{\"logprob\":\(log(0.96))}]}\n\n".utf8)
+    let gemmaHalf = await runPredict(endpoint: mockEndpoint(18208, .status(200, body: halfProbBody)),
+                                     confidence: calGemmaIT, deadline: .now() + .seconds(2))
+    precondition(gemmaHalf == [.failed("prediction.lowConfidence")], "Calibrated Gemma IT should reject p=0.50 next-word, got \(gemmaHalf)")
+    let gemmaHigh = await runPredict(endpoint: mockEndpoint(18209, .status(200, body: highProbBody)),
+                                     confidence: calGemmaIT, deadline: .now() + .seconds(2))
+    precondition(gemmaHigh == [.finished("связь")], "Calibrated Gemma IT should accept p=0.96 next-word, got \(gemmaHigh)")
+    print("Stage 3.3 protocol error handling (missing/invalid confidence, broken UTF-8, delayed cancel, false-success) and confidence profile checks passed")
 
     assertDictationUntouched("final safety verification")
     print("Stage 3.1 safety checks: incomplete file, wrong SHA-256, incompatible format, wrong arch, start failure, resource failure and dictation isolation passed")
