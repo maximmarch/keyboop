@@ -21,6 +21,7 @@ final class UserDefaults {
     func set(_ value: Any?, forKey key: String) { values[key] = value }
     func object(forKey key: String) -> Any? { values[key] }
     func bool(forKey key: String) -> Bool { values[key] as? Bool ?? false }
+    func string(forKey key: String) -> String? { values[key] as? String }
     func dictionary(forKey key: String) -> [String: Any]? { values[key] as? [String: Any] }
     func stringArray(forKey key: String) -> [String]? { values[key] as? [String] }
     func removeObject(forKey key: String) { values[key] = nil }
@@ -89,11 +90,34 @@ enum ReplyMessageReader {
         return Source()
     }
 }
+struct PredictionRoutingSnapshot: Equatable, Hashable, Sendable {
+    let enabled: Bool
+    let usesExternalServer: Bool
+    let isManagedBuiltInLocalServer: Bool
+    let modelID: String?
+    let generation: UInt64
+}
 struct PredictionRuntime {
     static let shared = PredictionRuntime()
-    struct Endpoint { let apiKey: String?, baseURL: URL, modelID: String? }
+    struct Endpoint {
+        let apiKey: String?
+        let baseURL: URL
+        let modelID: String?
+        var isManagedBuiltInLocalServer: Bool = true
+        var generation: UInt64 = 0
+    }
     struct Status { let messageKey = "" }
     let infillStatus = Status()
+    func routingSnapshot() -> PredictionRoutingSnapshot {
+        PredictionRoutingSnapshot(
+            enabled: AppSettings.shared.predictiveLocalModelEnabled,
+            usesExternalServer: false,
+            isManagedBuiltInLocalServer: true,
+            modelID: nil,
+            generation: 0
+        )
+    }
+    func isConnectionCurrent(_ endpoint: Endpoint) -> Bool { true }
     func infillConnection() -> Endpoint? { fatalError() }
     func connection() -> Endpoint? {
         precondition(!Thread.isMainThread)

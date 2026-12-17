@@ -362,9 +362,13 @@ enum PredictionTelemetry {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let cleanExpID: String?
             if let rawExpID, !rawExpID.isEmpty, rawExpID.count <= 48,
-               rawExpID.unicodeScalars.allSatisfy({
-                   ($0.value >= 48 && $0.value <= 57) || ($0.value >= 65 && $0.value <= 90)
-                   || ($0.value >= 97 && $0.value <= 122) || $0 == "-" || $0 == "_" || $0 == "."
+               rawExpID.unicodeScalars.allSatisfy({ scalar in
+                   let v = scalar.value
+                   let isDigit = v >= 48 && v <= 57
+                   let isUpper = v >= 65 && v <= 90
+                   let isLower = v >= 97 && v <= 122
+                   let isPunct = v == 45 || v == 95 || v == 46
+                   return isDigit || isUpper || isLower || isPunct
                }) {
                 cleanExpID = rawExpID
             } else {
