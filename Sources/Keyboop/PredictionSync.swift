@@ -3,10 +3,17 @@ import CryptoKit
 import Foundation
 
 final class PredictionSync {
+    static func syncDomains(bundleID: String?) -> (release: String, dev: String, sharing: String) {
+        // hostWriters persists an identifier even when the user has never enabled sync.
+        if let id = bundleID, id == "ru.keyboop.app.stage46" { return (id, id, id) }
+        return ("ru.keyboop.app", "ru.keyboop.app.dev", "ru.keyboop.prediction-sync.local")
+    }
+
     static let shared: PredictionSync = {
-        let ids = hostWriters()
+        let domains = syncDomains(bundleID: Bundle.main.bundleIdentifier)
+        let ids = hostWriters(releaseDomain: domains.release, devDomain: domains.dev)
         return PredictionSync(defaults: .standard, history: .shared, writer: ids.current, priorWriters: ids.prior,
-                              sharingDefaults: UserDefaults(suiteName: "ru.keyboop.prediction-sync.local"),
+                              sharingDefaults: domains.sharing == domains.release ? nil : UserDefaults(suiteName: domains.sharing),
                               libraries: LibrarySyncStores(dictionary: .shared, snippets: .shared, profiles: .shared))
     }()
     static let changed = Notification.Name("KeyboopPredictionSyncChanged")

@@ -8,7 +8,65 @@ func milliseconds(_ n: Double?) -> String {
     n.map { String(format: "%.3f", $0) } ?? "-"
 }
 
+// Probe the same grammar, prefix replay and token spans as the app. Only the first
+// usable event is scored. Lower the gate solely to observe rejected candidates too.
+private func scoreCalibration(modelID: String, port: Int, apiKey: String) throws {
+    let file = URL(fileURLWithPath: "Tests/PredictionEval/datasets/v2/calibration.json")
+    let dataset = try JSONDecoder().decode(V2Dataset.self, from: Data(contentsOf: file))
+    guard !dataset.sealed, dataset.split == "calibration" else { throw CocoaError(.fileReadCorruptFile) }
+    let model = PredictiveLocalModel()
+    let endpoint = URL(string: "http://127.0.0.1:\(port)")!
+    var rows: [[String: Any]] = []
+    for pos in dataset.positions where pos.isPositive && pos.fieldContext?.blocksPrediction != true {
+        let completing = pos.task == .completion
+        let before = PredictiveLocalModel.stableContext(pos.leftContext, caretPosition: pos.leftContext.utf16.count)
+        let word = completing ? pos.prefix : String(before.dropLast().reversed().prefix(while: \.isLetter).reversed())
+        let deadline = DispatchTime.now() + .milliseconds(PredictionDecision.modelBudgetMS)
+        let request = WordCompletionRequest()
+        let lock = NSLock()
+        let done = DispatchSemaphore(value: 0)
+        var sample: (String, PredictiveLocalModel.TokenMetrics)?
+        model.predictScored(before: before, contextWord: word, completing: completing, endpoint: endpoint,
+                            apiKey: apiKey, request: request, deadline: deadline,
+                            confidence: .init(completion: 1e-12, nextWord: 1e-12)) { event in
+            lock.withLock {
+                switch event {
+                case let .partial(s, m), let .finished(.some(s), .some(m)):
+                    if sample == nil { sample = (s, m) }
+                default: break
+                }
+            }
+            if case .partial = event { return }
+            done.signal()
+        }
+        _ = done.wait(timeout: deadline)
+        request.cancel()
+        var row: [String: Any] = ["id": pos.id, "task": pos.task.rawValue, "language": pos.language]
+        if let (phrase, m) = lock.withLock({ sample }) {
+            let first = phrase.split(separator: " ").first.map(String.init)
+            let score = PredictionRanker.ModelScore.calibrated(
+                meanLogProb: m.meanLogProb, firstContentTokenProb: m.firstContentTokenProb,
+                minTokenProb: m.minTokenProb, tokenCount: m.tokenCount, marginOverSecond: m.marginOverSecond,
+                modelID: modelID, task: completing ? .completion : .nextWord)
+            row["exact"] = first == pos.expected
+            row["mean_logprob"] = m.meanLogProb
+            row["length_normalized_prob"] = m.lengthNormalizedProb
+            row["first_content_token_prob"] = m.firstContentTokenProb
+            row["min_token_prob"] = m.minTokenProb
+            row["ranker_score"] = score.calibratedProbability
+        }
+        rows.append(row)
+    }
+    FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: rows, options: [.sortedKeys]))
+}
+
 do {
+    if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--score-calibration",
+       let port = Int(CommandLine.arguments[2]), (1...65535).contains(port),
+       let key = ProcessInfo.processInfo.environment["KEYBOOP_EVAL_API_KEY"], !key.isEmpty {
+        try scoreCalibration(modelID: CommandLine.arguments[3], port: port, apiKey: key)
+        exit(0)
+    }
     enum Mode: String { case pipeline = "--pipeline", compare = "--compare-completion", confidence = "--tune-confidence" }
     var args = Array(CommandLine.arguments.dropFirst())
     let resources = URL(fileURLWithPath: "Sources/Keyboop/Resources")
@@ -125,6 +183,8 @@ do {
                 }
                 speed = parsed
                 idx += 1
+            case "--pilot-safety":
+                policyConfig.pilotSafety = true
             case "--policy":
                 guard idx < remaining.count, let parsed = V2Policy(rawValue: remaining[idx]) else {
                     throw NSError(domain: "KeyboopEvaluation", code: 1,

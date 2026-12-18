@@ -97,6 +97,17 @@ with TemporaryDirectory() as v2_dir:
     json_out = v2_tmp / "v2_dev_report.json"
     pos_out = v2_tmp / "v2_dev_positions.tsv"
     v2_dev = root / "Tests/PredictionEval/datasets/v2/dev.json"
+    # Pilot legacy dispatch uses the same bundled weighted index as WordCompletion.
+    # This context exists only in the newer index.
+    pilot_data = json.loads(v2_dev.read_text(encoding="utf-8"))
+    sample = next(p for p in pilot_data["positions"] if p["language"] == "ru" and p["task"] == "next_word")
+    sample.update(left_context="банковский ", expected="счет", caret_offset=len("банковский "), target_span=[11, 15])
+    pilot_data.update(positions=[sample], passages=[])
+    pilot_file = v2_tmp / "pilot.json"
+    pilot_file.write_text(json.dumps(pilot_data, ensure_ascii=False))
+    subprocess.run(command + ["--v2-eval", str(pilot_file), "--policy", "legacy-model", "--pilot-safety",
+                              "--json-out", str(json_out)], check=True, cwd=root, stdout=subprocess.DEVNULL)
+    assert json.loads(json_out.read_text())["positions"][0].get("autoShown") == "счет", "pilot legacy resource"
     v2_stdout = subprocess.check_output(
         command + ["--v2-eval", str(v2_dev), "--speed", "200", "--policy", "baseline",
                    "--json-out", str(json_out), "--positions-out", str(pos_out)],

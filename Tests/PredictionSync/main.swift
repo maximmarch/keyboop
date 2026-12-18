@@ -292,6 +292,14 @@ defer {
 }
 setHostID(releaseID, domain: domains[0])
 setHostID(devID, domain: domains[1])
+let pilotDomains = PredictionSync.syncDomains(bundleID: "ru.keyboop.app.stage46")
+precondition(pilotDomains.release == "ru.keyboop.app.stage46" && pilotDomains.dev == pilotDomains.release)
+precondition(pilotDomains.sharing == pilotDomains.release)
+for bundle in ["ru.keyboop.app", "ru.keyboop.app.dev"] {
+    let existing = PredictionSync.syncDomains(bundleID: bundle)
+    precondition(existing.release == "ru.keyboop.app" && existing.dev == "ru.keyboop.app.dev")
+    precondition(existing.sharing == "ru.keyboop.prediction-sync.local")
+}
 let migrated = PredictionSync.hostWriters(releaseDomain: domains[0], devDomain: domains[1])
 precondition(migrated.current == releaseID && migrated.prior == [devID])
 setHostID(nil, domain: domains[1])

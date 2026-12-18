@@ -3,6 +3,7 @@ import AppKit
 /// Updates the controls in place so a progress notification never removes the active field editor.
 final class PredictionModelControls: NSStackView {
     private let runtime = PredictionRuntime.shared
+    private let pilot = Bundle.main.bundleIdentifier == "ru.keyboop.app.stage46" ? PredictionPilotControls() : nil
     private let source = NSPopUpButton(frame: .zero, pullsDown: false)
     private let model = NSPopUpButton(frame: .zero, pullsDown: false)
     private let status = WrappingLabel(string: "")
@@ -28,6 +29,7 @@ final class PredictionModelControls: NSStackView {
         alignment = .leading
         spacing = 8
 
+        if let pilot { addFullWidthRow(pilot) }
         source.addItems(withTitles: [L10n.t("prediction.source.managed"), L10n.t("prediction.source.external")])
         source.setAccessibilityLabel(L10n.t("prediction.source"))
         source.target = self
@@ -81,6 +83,7 @@ final class PredictionModelControls: NSStackView {
 
     @objc private func refresh() {
         let external = runtime.usesExternalServer
+        pilot?.refresh(external: external)
         let downloading = runtime.isDownloading
         let importing = runtime.isImporting
         let installed = runtime.hasSelectedModel

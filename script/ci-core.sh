@@ -64,6 +64,9 @@ run ./Tests/PersonalPrediction/run.sh
 run ./Tests/PredictionSync/run.sh
 run ./Tests/LibrarySync/run.sh
 run ./Tests/PredictionUsage/run.sh
+run ./Tests/PredictionPilot/run.sh
+run ./Tests/PredictionEval/run_boundary_tests.sh
+run python3 -B Tests/PredictionEval/test_calibration_46.py
 run ./Tests/Spelling/run.sh
 run ./Tests/SageRuntime/run.sh
 

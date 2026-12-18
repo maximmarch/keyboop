@@ -87,7 +87,12 @@ final class PredictionRuntime {
                         repository: "thwrhrt/Qwen3.5-0.8B-Base-Quant",
                         revision: "27707bf4d439618d2ff927f38f1fed398ae6d722",
                         filename: "Qwen3.5-0.8B-Base-Q4_K_M.gguf", bytes: 529_297_024,
-                        sha256: "c736a47eded0b5af672caf5f2622b4edd6a378a78c6e30a97867ccc6f6d39537")
+                        sha256: "c736a47eded0b5af672caf5f2622b4edd6a378a78c6e30a97867ccc6f6d39537"),
+        PredictionModel(id: "qwen3-1.7b-base", title: "Qwen3-1.7B-Base · Q4_K_M",
+                        repository: "itlwas/Qwen3-1.7B-Base-Q4_K_M-GGUF",
+                        revision: "859bddcfa4bc77c6c067f342f5bd4acb825fdb02",
+                        filename: "qwen3-1.7b-base-q4_k_m.gguf", bytes: 1_107_408_576,
+                        sha256: PredictiveLocalModel.qwen17SHA256)
     ]
     static let gemmaDictationModelID = "gemma-4-e2b-it"
     static let dictationModels = [
@@ -990,8 +995,7 @@ final class PredictionRuntime {
     }
 
     private static var modelDirectory: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Keyboop/prediction-models", isDirectory: true)
+        PredictionStorage.root().appendingPathComponent("prediction-models", isDirectory: true)
     }
 
     private static var gpuLayers: String {

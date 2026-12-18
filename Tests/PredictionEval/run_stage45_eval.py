@@ -15,7 +15,7 @@ Supports two strict, physically separated modes:
      - Paired 95% bootstrap CIs clustered by `family_id` (2,000 resamples).
      - Calls `semantic_eval.py` for anonymized blind packet + 20/20/20 slices.
 
-Caches every per-config JSON in `/tmp/keyboop-stage45/` so re-runs never waste compute.
+Caches every per-config JSON in `/tmp/keyboop-stage46/` so re-runs never waste compute.
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SERVER = "/Applications/Keyboop.app/Contents/Helpers/llama/llama-server"
 DEFAULT_QWEN06 = "/tmp/keyboop-eval-models/qwen3-0.6b-base-q4_k_m.gguf"
 DEFAULT_QWEN17 = "/tmp/keyboop-eval-models/qwen3-1.7b-base-q4_k_m.gguf"
-DEFAULT_CACHE = Path("/tmp/keyboop-stage45")
+DEFAULT_CACHE = Path("/tmp/keyboop-stage46")
 DEFAULT_BENCH = DEFAULT_CACHE / "bench"
 V2_CAL = REPO_ROOT / "Tests/PredictionEval/datasets/v2/calibration.json"
 V3_HOLDOUT = REPO_ROOT / "Tests/PredictionEval/datasets/v3_holdout/holdout_v3_sealed.json"
@@ -215,129 +215,22 @@ def run_bench_cached(
 # Section 3-Cal: Real token-logprob calibration (Brier, ECE, reliability bins)
 # ---------------------------------------------------------------------------
 
-def probe_model_logprobs(
-    server: IsolatedLlamaServer,
-    dataset_path: Path,
-    out_path: Path,
-    *,
-    force: bool = False,
-) -> List[Dict[str, Any]]:
-    if out_path.exists() and not force:
-        return json.loads(out_path.read_text(encoding="utf-8"))
+def require_scored_tasks(records):
+    for task in ("completion", "next_word"):
+        if not any(row["task"] == task and all(
+                isinstance(row.get(k), (int, float)) and math.isfinite(row[k])
+                for k in ("mean_logprob", "ranker_score")) for row in records):
+            raise ValueError(f"Missing production token scores for {task}")
 
-    ds = json.loads(dataset_path.read_text(encoding="utf-8"))
-    positions = [p for p in ds["positions"] if p["task"] in ("completion", "next_word")]
-    url = f"http://127.0.0.1:{server.port}/completion"
-    records: List[Dict[str, Any]] = []
 
-    for i, pos in enumerate(positions):
-        before = pos["left_context"]
-        prompt = before[-256:] if len(before) > 256 else before
-        payload = json.dumps({
-            "prompt": prompt,
-            "n_predict": 8,
-            "temperature": 0.0,
-            "top_k": 1,
-            "stream": False,
-            "n_probs": 2,
-            "stop": ["\n", "\r", ".", ",", "!", "?", ";", ":", "\"", "'", "(", ")", "[", "]"],
-            "cache_prompt": False,
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=payload,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {server.api_key}",
-            },
-        )
-        t0 = time.monotonic()
-        try:
-            with urllib.request.urlopen(req, timeout=5.0) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
-        except Exception as exc:
-            records.append({"id": pos["id"], "task": pos["task"], "language": pos["language"], "error": str(exc)})
-            continue
-        latency_ms = (time.monotonic() - t0) * 1000.0
-        raw_content = body.get("content", "")
-        probs = body.get("completion_probabilities") or []
-
-        # Extract first word/suffix matching Keyboop's boundary
-        completing = (pos["task"] == "completion")
-        if completing:
-            # Take up to first whitespace
-            pred = raw_content.split()[0] if raw_content and not raw_content[0].isspace() else ""
-        else:
-            stripped = raw_content.lstrip(" ")
-            pred = stripped.split()[0] if stripped else ""
-
-        # Collect logprobs for the tokens forming the first unit
-        lps: List[float] = []
-        margins: List[float] = []
-        first_content_prob: Optional[float] = None
-        acc = ""
-        target_len = len(pred) + (len(raw_content) - len(raw_content.lstrip(" ")) if not completing else 0)
-        for tok in probs:
-            tok_str = tok.get("content") or tok.get("tok_str") or ""
-            lp = tok.get("logprob")
-            if lp is None:
-                top_p = tok.get("top_logprobs") or tok.get("probs") or []
-                if top_p:
-                    lp = top_p[0].get("logprob")
-            if lp is None or not math.isfinite(lp):
-                continue
-            acc += tok_str
-            # Skip pure leading whitespace for first_content_token_prob
-            if tok_str.strip() or completing:
-                lps.append(float(lp))
-                if first_content_prob is None:
-                    first_content_prob = math.exp(min(0.0, float(lp)))
-                top_p = tok.get("top_logprobs") or tok.get("probs") or []
-                if len(top_p) >= 2:
-                    lp0 = top_p[0].get("logprob")
-                    lp1 = top_p[1].get("logprob")
-                    if lp0 is not None and lp1 is not None:
-                        margins.append(max(0.0, float(lp0) - float(lp1)))
-            if len(acc) >= max(1, target_len) and lps:
-                break
-
-        expected = pos.get("expected") or ""
-        exact = bool(pred) and (pred == expected)
-        acceptable = exact or (pred in (pos.get("acceptable_alternatives") or []))
-
-        if lps:
-            mean_lp = sum(lps) / len(lps)
-            len_norm = math.exp(min(0.0, mean_lp))
-            min_prob = math.exp(min(0.0, min(lps)))
-            margin0 = margins[0] if margins else None
-        else:
-            mean_lp = None
-            len_norm = None
-            min_prob = None
-            margin0 = None
-
-        records.append({
-            "id": pos["id"],
-            "family_id": pos["family_id"],
-            "task": pos["task"],
-            "language": pos["language"],
-            "expected": expected,
-            "pred": pred,
-            "exact": exact,
-            "acceptable": acceptable,
-            "mean_logprob": mean_lp,
-            "length_normalized_prob": len_norm,
-            "first_content_token_prob": first_content_prob,
-            "min_token_prob": min_prob,
-            "margin_over_second": margin0,
-            "token_count": len(lps),
-            "latency_ms": round(latency_ms, 2),
-        })
-        if (i + 1) % 100 == 0:
-            server.sample_rss()
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
+def probe_model_logprobs(server, bench, model_id, out_path):
+    # Never reuse a pre-4.6 cache. This Swift command uses the production stream parser.
+    raw = subprocess.check_output(
+        [str(bench), "--score-calibration", str(server.port), model_id],
+        cwd=REPO_ROOT, env={**os.environ, "KEYBOOP_EVAL_API_KEY": server.api_key})
+    records = json.loads(raw)
+    require_scored_tasks(records)
+    out_path.write_bytes(raw)
     return records
 
 
@@ -633,10 +526,10 @@ def mode_calibrate(args: argparse.Namespace) -> None:
     dict_configs = [
         ("1_legacy_dict", "baseline", []),
         ("3_stage2_dict", "weighted-silent", []),
-        ("5_stage4_dict_orig", "unified", []),
+        ("5_stage4_dict_orig", "unified", ["--min-comp-margin", "0.014"]),
         ("5b_stage4_dict_fixed005", "unified", ["--min-comp-margin", "0.05"]),
     ]
-    for name, pol, extra in dict_configs:
+    for name, pol, extra in ([] if args.scores_only else dict_configs):
         d = run_bench_cached(bench, V2_CAL, cal_dir / f"{name}.json", policy=pol, extra_args=extra, force=args.force)
         summary["architectures"][name] = summarize_eval(d)
 
@@ -647,7 +540,7 @@ def mode_calibrate(args: argparse.Namespace) -> None:
     ]:
         print(f"\n=== Calibrating {model_id} on v2/calibration.json ===", flush=True)
         with IsolatedLlamaServer(args.server, model_path, port=args.port) as srv:
-            recs = probe_model_logprobs(srv, V2_CAL, cal_dir / f"probe_{model_tag}.json", force=args.force)
+            recs = probe_model_logprobs(srv, bench, model_id, cal_dir / f"production_probe_{model_tag}.json")
             cal_report: Dict[str, Any] = {
                 "ready_ms": round(srv.ready_ms, 1),
                 "peak_rss_mb": round(srv.sample_rss(), 1),
@@ -657,15 +550,17 @@ def mode_calibrate(args: argparse.Namespace) -> None:
                 sub = recs if task == "all" else [r for r in recs if r.get("task") == task]
                 cal_report["by_task"][task] = {
                     feat: compute_calibration_metrics(sub, feat)
-                    for feat in ("mean_logprob", "length_normalized_prob", "first_content_token_prob", "min_token_prob")
+                    for feat in ("ranker_score", "mean_logprob", "length_normalized_prob", "first_content_token_prob", "min_token_prob")
                 }
             summary["models"][model_tag] = cal_report
+            if args.scores_only:
+                continue
 
             if model_tag == "qwen3_06b":
                 arch_runs = [
                     ("2_legacy_model_06b", "legacy-model", "qwen3", []),
                     ("4_stage2_cal_06b", "weighted-model", None, []),
-                    ("6_stage4_orig_cal_06b", "unified", None, []),
+                    ("6_stage4_orig_cal_06b", "unified", None, ["--min-comp-margin", "0.014"]),
                     ("6b_stage4_fixed005_cal_06b", "unified", None, ["--min-comp-margin", "0.05"]),
                     ("7_hybrid_s2c_s4n_06b", "hybrid-s2comp-s4next", None, []),
                     ("8_hybrid_s4c_s2n_06b", "hybrid-s4comp-s2next", None, ["--min-comp-margin", "0.05"]),
@@ -837,6 +732,7 @@ def main() -> None:
     p.add_argument("--cache-dir", default=str(DEFAULT_CACHE))
     p.add_argument("--bench", default=str(DEFAULT_BENCH))
     p.add_argument("--winner-policy", default="unified")
+    p.add_argument("--scores-only", action="store_true", help="only measure production confidence on calibration")
     p.add_argument("--rebuild", action="store_true")
     p.add_argument("--force", action="store_true")
     args = p.parse_args()

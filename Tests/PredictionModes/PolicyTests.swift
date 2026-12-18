@@ -527,6 +527,96 @@ func runPolicyTests(check: (Bool, String) -> Void) {
           && envUnified.rankerPoolConfig.maxCandidates == 5,
           "local-only unifiedRanker switches morphology, utility, and pool limit independently")
 
+    let envUnifiedAlias = PredictionDecision.Policy.localCurrent(
+        defaults: testSuite,
+        environment: [
+            "KEYBOOP_PREDICTION_POLICY_MODE": "unified-ranker",
+            "KEYBOOP_PREDICTION_UNCERTAINTY_ACTION": "silent",
+            "KEYBOOP_PREDICTION_ENABLE_MORPHOLOGY": "0",
+            "KEYBOOP_PREDICTION_ENABLE_UTILITY": "false",
+            "KEYBOOP_PREDICTION_POOL_LIMIT": "5"
+        ]
+    )
+    check(envUnifiedAlias == envUnified,
+          "unified-ranker launch alias matches the camelCase unifiedRanker policy")
+    let envWeightedAlias = PredictionDecision.Policy.localCurrent(
+        defaults: testSuite,
+        environment: [
+            "KEYBOOP_PREDICTION_POLICY_MODE": "weighted-confidence",
+            "KEYBOOP_PREDICTION_UNCERTAINTY_ACTION": "waitForLetters"
+        ]
+    )
+    check(envWeightedAlias == envWeighted,
+          "hyphenated weighted-confidence launch alias matches camelCase weightedConfidence")
+    let unknownPolicy = PredictionDecision.Policy.localCurrent(
+        defaults: testSuite,
+        environment: ["KEYBOOP_PREDICTION_POLICY_MODE": "unknown-experimental-mode"]
+    )
+    check(unknownPolicy == .legacy, "unknown launch mode safely falls back to legacy")
+    let envHybrid = PredictionDecision.Policy.localCurrent(
+        defaults: testSuite,
+        environment: [
+            "KEYBOOP_PREDICTION_POLICY_MODE": "hybrid-s2comp-s4next",
+            "KEYBOOP_PREDICTION_UNCERTAINTY_ACTION": "silent"
+        ]
+    )
+    check(envHybrid != .legacy, "hybrid-s2comp-s4next launch mode is recognized")
+    let envHybridCamel = PredictionDecision.Policy.localCurrent(
+        defaults: testSuite,
+        environment: [
+            "KEYBOOP_PREDICTION_POLICY_MODE": "hybridS2CompS4Next",
+            "KEYBOOP_PREDICTION_UNCERTAINTY_ACTION": "silent"
+        ]
+    )
+    check(envHybridCamel == envHybrid, "camelCase hybrid launch alias matches hyphenated form")
+
+    let ruCompletionBefore = "Нужны качественные предлож"
+    let ruNextBefore = "Спасибо за обратную "
+    let hybridCompletion = envHybrid.resolved(for: .completion(useContext: true), before: ruCompletionBefore)
+    let hybridNext = envHybrid.resolved(for: .nextWord, before: ruNextBefore)
+    let expectedWeighted = PredictionDecision.Policy.weighted(uncertainty: .silent)
+    let expectedUnified = PredictionDecision.Policy.unified(uncertainty: .silent)
+    check(hybridCompletion == expectedWeighted,
+          "hybrid completion resolves to Stage 2 weightedConfidence")
+    check(hybridNext == expectedUnified,
+          "hybrid next-word resolves to Stage 4 unifiedRanker")
+    let envHybridWithToggles = PredictionDecision.Policy.localCurrent(
+        defaults: testSuite,
+        environment: [
+            "KEYBOOP_PREDICTION_POLICY_MODE": "hybrid-s2comp-s4next",
+            "KEYBOOP_PREDICTION_UNCERTAINTY_ACTION": "silent",
+            "KEYBOOP_PREDICTION_ENABLE_MORPHOLOGY": "0",
+            "KEYBOOP_PREDICTION_ENABLE_UTILITY": "false",
+            "KEYBOOP_PREDICTION_POOL_LIMIT": "5"
+        ]
+    )
+    check(envHybridWithToggles.resolved(for: .nextWord, before: ruNextBefore) == envUnified
+          && envHybridWithToggles.resolved(for: .completion(useContext: true), before: ruCompletionBefore) == expectedWeighted,
+          "hybrid applies Stage 4 toggles only to next-word and keeps Stage 2 weighted completion parity")
+    check(envHybrid.resolved(for: .infill, before: ruNextBefore) == .legacy,
+          "hybrid leaves infill unchanged on the legacy route")
+    check(envUnified.resolved(for: .infill, before: ruNextBefore) == envUnified
+          && envWeighted.resolved(for: .infill, before: ruNextBefore) == envWeighted,
+          "existing weighted/unified infill policy stays unchanged for RU input")
+
+    // In the experimental pilot only Russian input uses new policies; EN/mixed keep legacy.
+    let englishBefore = "Hello world "
+    let mixedBefore = "Привет hello "
+    let mixedReverseBefore = "hello Привет "
+    let letterlessBefore = "123 "
+    for policy in [envWeighted, envUnified, envHybrid] {
+        check(policy.resolved(for: .completion(useContext: true), before: englishBefore) == .legacy
+              && policy.resolved(for: .nextWord, before: englishBefore) == .legacy
+              && policy.resolved(for: .completion(useContext: true), before: mixedBefore) == .legacy
+              && policy.resolved(for: .nextWord, before: mixedReverseBefore) == .legacy
+              && policy.resolved(for: .completion(useContext: true), before: letterlessBefore) == .legacy,
+              "pilot language gate keeps EN/mixed/letterless input on legacy (\(policy.mode) \(policy.hybridS2CompS4Next))")
+        check(policy.resolved(for: .completion(useContext: true), before: "Hello. Привет ") != .legacy,
+              "pilot language gate follows the current clause for Russian input")
+    }
+    check(PredictionDecision.Policy.legacy.resolved(for: .nextWord, before: ruNextBefore) == .legacy,
+          "legacy policy resolution is always legacy")
+
     let morphURL = URL(fileURLWithPath: "Sources/Keyboop/Resources/morphology_ru_v1.json")
     let morphology = RussianMorphology.load(from: morphURL)
     check(morphology.isAvailable, "bundled morphology_ru_v1.json loads cleanly for Stage 4 integration")
@@ -735,4 +825,65 @@ func runPolicyTests(check: (Bool, String) -> Void) {
     } else {
         check(false, "bundled words_ru.json / words_en.json should be readable for 11-case forbid test")
     }
+
+    // --- Test 12: Live hybrid routing, prepared follow-up, manual/auto and external legacy ---
+    let rawHybridCompletion = PredictionDecision.evaluate(
+        before: ruCompletionBefore, after: "", startsAtFieldStart: true,
+        trigger: .completion(useContext: true), index: completionIndex, next: weightedNext,
+        policy: envHybrid, guards: .automatic
+    )
+    let explicitWeightedCompletion = PredictionDecision.evaluate(
+        before: ruCompletionBefore, after: "", startsAtFieldStart: true,
+        trigger: .completion(useContext: true), index: completionIndex, next: weightedNext,
+        policy: expectedWeighted, guards: .automatic
+    )
+    check(rawHybridCompletion == explicitWeightedCompletion,
+          "raw hybrid completion is routed through Stage 2 weightedConfidence")
+
+    let hybridManualCompletion = PredictionDecision.applyManualTrigger(
+        to: rawHybridCompletion, before: ruCompletionBefore, startsAtFieldStart: true,
+        index: completionIndex, next: weightedNext
+    )
+    let weightedManualCompletion = PredictionDecision.applyManualTrigger(
+        to: explicitWeightedCompletion, before: ruCompletionBefore, startsAtFieldStart: true,
+        index: completionIndex, next: weightedNext
+    )
+    check(hybridManualCompletion.decision == weightedManualCompletion.decision
+          && hybridManualCompletion.alternatives == weightedManualCompletion.alternatives,
+          "hybrid manual completion matches auto policy and alternatives")
+
+    let hybridCompletionForPrecompute = PredictionDecision.prepareNextWord(
+        before: ruNextBefore, startsAtFieldStart: true,
+        next: weightedNext, morphology: morphology, policy: envHybrid
+    )
+    let unifiedCompletionForPrecompute = PredictionDecision.prepareNextWord(
+        before: ruNextBefore, startsAtFieldStart: true,
+        next: weightedNext, morphology: morphology, policy: expectedUnified
+    )
+    let hybridWeakForPrecompute = PredictionDecision.prepareNextWord(
+        before: "Хочу более качественные ", startsAtFieldStart: true,
+        next: weightedNext, morphology: morphology, policy: envHybrid
+    )
+    check(hybridCompletionForPrecompute == unifiedCompletionForPrecompute
+          && hybridCompletionForPrecompute == "связь" && hybridWeakForPrecompute == nil,
+          "hybrid precomputed post-accept follow-up uses Stage 4 unified next-word policy")
+
+    let externalHybridNext = PredictionDecision.evaluate(
+        before: "Хочу более качественные ", after: "", startsAtFieldStart: true,
+        trigger: .nextWord, index: completionIndex, next: legacyNext,
+        policy: hybridNext, guards: externalGuards
+    )
+    let externalNoModelHybridNext = PredictionDecision.evaluate(
+        before: "Хочу более качественные ", after: "", startsAtFieldStart: true,
+        trigger: .nextWord, index: completionIndex, next: legacyNext,
+        policy: hybridNext,
+        guards: PredictionDecision.GuardContext(
+            allowLocalModel: false,
+            isManagedBuiltInLocalServer: false,
+            usesExternalServer: true
+        )
+    )
+    check(externalHybridNext.choice == .dictionary(prefix: "", suffix: "дороги")
+          && externalNoModelHybridNext.choice == .dictionary(prefix: "", suffix: "дороги"),
+          "true external servers retain legacy 0.6.2 routing even under resolved hybrid policy")
 }

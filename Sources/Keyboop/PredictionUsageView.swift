@@ -101,7 +101,11 @@ final class PredictionUsageView: NSStackView {
     }
 
     private func title(_ build: PredictionUsage.Build) -> String {
-        "\(build.version) · \(build.binary.prefix(8)) · #\(build.number)"
+        let name = "\(build.version) · \(build.binary.prefix(8)) · #\(build.number)"
+        guard let snapshot, case let .available(period) = snapshot.breakdown(for: build.id),
+              let config = period.experimentConfig else { return name }
+        return [name, config.experimentID, config.policyMode, config.modelCategory.rawValue]
+            .compactMap { $0 }.joined(separator: " · ")
     }
 
     @objc private func beginMeasurement() {

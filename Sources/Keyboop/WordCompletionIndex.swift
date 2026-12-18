@@ -180,6 +180,41 @@ struct WordCompletionIndex {
         word.lowercased().precomposedStringWithCanonicalMapping
     }
 
+    // A real stem may have only one or two letters left, too short for candidates(for:).
+    func hasWordOrLongerForm(_ stem: String) -> Bool {
+        let key = Self.key(stem)
+        let position = Self.lowerBound(of: key, in: words)
+        return position < words.count && words[position].hasPrefix(key)
+    }
+
+    /// The completion lexicon excludes some standalone inflections which both
+    /// frequency sources still attest. Avoid extending them with a rarer form.
+    /// Also abstain on long OOV stems supported by only one or two unweighted
+    /// dictionary derivatives. Explicit terms and document references run first.
+    func weakPilotContinuation(_ stem: String) -> Bool {
+        let key = Self.key(stem)
+        guard key.count >= 3, Language(word: key) == .ru, let weights = languageWeights[.ru],
+              !weights.ranked, !weights.corroborating.isEmpty else { return false }
+        let count = weights.counts[key] ?? 0
+        let attested = count > 0 && (weights.corroborating[key] ?? 0) > 0
+        let sparse = key.count >= 7 && count == 0 && weights.corroborating[key] == nil
+        guard attested || sparse else { return false }
+        let start = Self.lowerBound(of: key, in: words)
+        var forms = 0
+        for i in start..<words.count {
+            let form = words[i]
+            guard form.hasPrefix(key) else { break }
+            if form == key { return false }
+            forms += 1
+            if sparse {
+                if forms > 2 || weights.counts[form] != nil || weights.corroborating[form] != nil { return false }
+            } else if form.count >= key.count + 2, (weights.counts[form] ?? 0) > count {
+                return false
+            }
+        }
+        return attested || forms > 0
+    }
+
     func contains(_ word: String) -> Bool {
         let key = Self.key(word)
         let position = Self.lowerBound(of: key, in: words)

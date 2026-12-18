@@ -255,6 +255,7 @@ enum PredictionTelemetry {
     enum ModelCategory: String, Codable, CaseIterable, Hashable {
         case none = "none"
         case builtInQwen3_0_6B = "qwen3-0.6b-base"
+        case builtInQwen3_1_7B = "qwen3-1.7b-base"
         case builtInQwen3_5_0_8B = "qwen3.5-0.8b-base"
         case builtInGemma4_E2B_IT = "gemma-4-e2b-it"
         case builtInQwen2_5_1_5B = "qwen2.5-1.5b-instruct"
@@ -262,12 +263,17 @@ enum PredictionTelemetry {
         case importedModel = "imported-model"
         case externalServer = "external-server"
 
+        /// Verified Qwen3-1.7B-Base Q4_K_M artifact imported under the neutral `gguf-<sha256>` id.
+        static let qwen3_1_7BGGUFHash = "gguf-97a4219d3e85be6c7912825393612737b9ec8236e5de02f93132d9c4a4ac9aa9"
+
         static func classify(modelID: String?, usesExternalServer: Bool, enabled: Bool) -> ModelCategory {
             guard enabled else { return .none }
             if usesExternalServer { return .externalServer }
-            guard let modelID, !modelID.isEmpty else { return .none }
-            switch modelID {
+            let trimmed = modelID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolved = (trimmed?.isEmpty == false) ? trimmed! : "qwen3-0.6b-base"
+            switch resolved {
             case builtInQwen3_0_6B.rawValue: return .builtInQwen3_0_6B
+            case builtInQwen3_1_7B.rawValue, qwen3_1_7BGGUFHash: return .builtInQwen3_1_7B
             case builtInQwen3_5_0_8B.rawValue: return .builtInQwen3_5_0_8B
             case builtInGemma4_E2B_IT.rawValue: return .builtInGemma4_E2B_IT
             case builtInQwen2_5_1_5B.rawValue: return .builtInQwen2_5_1_5B
@@ -283,7 +289,19 @@ enum PredictionTelemetry {
         case unifiedRanker = "unified-ranker"
         case unifiedNoMorph = "unified-ranker-nomorph"
         case unifiedNoUtility = "unified-ranker-noutility"
+        case hybridS2CompS4Next = "hybrid-s2comp-s4next"
         case customExperiment = "custom-experiment"
+
+        var canonicalPolicyMode: String {
+            switch self {
+            case .baseline062, .customExperiment: return "legacy"
+            case .weightedConfidence: return Self.weightedConfidence.rawValue
+            case .unifiedRanker: return Self.unifiedRanker.rawValue
+            case .unifiedNoMorph: return Self.unifiedNoMorph.rawValue
+            case .unifiedNoUtility: return Self.unifiedNoUtility.rawValue
+            case .hybridS2CompS4Next: return Self.hybridS2CompS4Next.rawValue
+            }
+        }
 
         private static func parseLocalBool(_ raw: String?) -> Bool? {
             guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else { return nil }
@@ -292,19 +310,30 @@ enum PredictionTelemetry {
             return nil
         }
 
+        static func usesExternalServer(
+            defaults: UserDefaults,
+            environment: [String: String] = ProcessInfo.processInfo.environment
+        ) -> Bool {
+            defaults.bool(forKey: "predictionExternalServer")
+        }
+
         static func resolve(
             defaults: UserDefaults = .standard,
             environment: [String: String] = ProcessInfo.processInfo.environment
         ) -> ExperimentProfile {
-            let modeRaw = environment["KEYBOOP_PREDICTION_POLICY_MODE"]
-                ?? defaults.string(forKey: "keyboop.local.predictionPolicyMode")
-            guard let modeRaw, !modeRaw.isEmpty, modeRaw != "legacy" else {
+            guard !usesExternalServer(defaults: defaults, environment: environment) else {
                 return .baseline062
             }
+            let modeRaw = (environment["KEYBOOP_PREDICTION_POLICY_MODE"]
+                ?? defaults.string(forKey: "keyboop.local.predictionPolicyMode"))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let modeRaw, !modeRaw.isEmpty else { return .baseline062 }
             switch modeRaw {
-            case "weightedConfidence":
+            case "legacy", "baseline", "baseline062", "baseline-0.6.2":
+                return .baseline062
+            case "weightedConfidence", "weighted-confidence":
                 return .weightedConfidence
-            case "unifiedRanker":
+            case "unifiedRanker", "unified-ranker":
                 let morphOn = parseLocalBool(environment["KEYBOOP_PREDICTION_ENABLE_MORPHOLOGY"])
                     ?? (defaults.object(forKey: "keyboop.local.predictionEnableMorphology") as? Bool)
                     ?? true
@@ -314,12 +343,26 @@ enum PredictionTelemetry {
                 if !morphOn { return .unifiedNoMorph }
                 if !utilOn { return .unifiedNoUtility }
                 return .unifiedRanker
+            case "hybrid-s2comp-s4next", "hybridS2CompS4Next":
+                return .hybridS2CompS4Next
             default:
-                return .customExperiment
+                return .baseline062
             }
         }
 
         static var current: ExperimentProfile { resolve() }
+
+        // The period records the selected arm. A slice describes the algorithm
+        // that ran for this particular input and task, including silent outcomes.
+        func routed(language: Language, task: Task) -> ExperimentProfile {
+            guard language == .ru else { return .baseline062 }
+            guard self == .hybridS2CompS4Next else { return self }
+            switch task {
+            case .completion: return .weightedConfidence
+            case .nextWord: return .unifiedRanker
+            case .infill: return .baseline062
+            }
+        }
     }
 
     /// Aggregate-only snapshot of active experiment configuration (zero user text).
@@ -336,20 +379,24 @@ enum PredictionTelemetry {
 
         static func resolve(
             defaults: UserDefaults = .standard,
-            environment: [String: String] = ProcessInfo.processInfo.environment
+            environment: [String: String] = ProcessInfo.processInfo.environment,
+            bundleID: String? = Bundle.main.bundleIdentifier
         ) -> ExperimentConfigSnapshot {
-            let modeRaw = environment["KEYBOOP_PREDICTION_POLICY_MODE"]
-                ?? defaults.string(forKey: "keyboop.local.predictionPolicyMode")
-                ?? "legacy"
+            let profile = ExperimentProfile.resolve(defaults: defaults, environment: environment)
+            let usesExternal = ExperimentProfile.usesExternalServer(defaults: defaults, environment: environment)
             let modelEnabled = defaults.bool(forKey: "predictiveLocalModelEnabled")
-            let usesExternal = defaults.bool(forKey: "predictionExternalServer")
-            let modelID = defaults.string(forKey: "predictionModelID")
+            let rawModelID = defaults.string(forKey: "predictionModelID")?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let modelID = (rawModelID?.isEmpty == false) ? rawModelID! : "qwen3-0.6b-base"
+            let knownModelID = modelID == ModelCategory.qwen3_1_7BGGUFHash ? "qwen3-1.7b-base" : modelID
             let modelCat = ModelCategory.classify(modelID: modelID, usesExternalServer: usesExternal, enabled: modelEnabled)
             let confProfileID: String
-            if modeRaw == "legacy" || usesExternal {
+            if usesExternal {
+                confProfileID = "legacy-baseline"
+            } else if profile == .baseline062 {
                 confProfileID = modelID == "qwen3-0.6b-base" ? "legacy-qwen3-0.6b-base" : "legacy-baseline"
             } else {
-                switch modelID {
+                switch knownModelID {
                 case "qwen3-0.6b-base": confProfileID = "calibrated-qwen3-0.6b-base"
                 case "qwen3-1.7b-base": confProfileID = "calibrated-qwen3-1.7b-base"
                 case "qwen3.5-0.8b-base": confProfileID = "calibrated-qwen3.5-0.8b-base"
@@ -375,11 +422,11 @@ enum PredictionTelemetry {
                 cleanExpID = nil
             }
             return ExperimentConfigSnapshot(
-                policyMode: modeRaw,
+                policyMode: profile.canonicalPolicyMode,
                 modelCategory: modelCat,
                 confidenceProfileID: confProfileID,
                 experimentID: cleanExpID,
-                algorithmVersion: "stage4.5",
+                algorithmVersion: bundleID == "ru.keyboop.app.stage46" ? "stage4.6-pilot" : "stage4.6",
                 completionEnabled: defaults.bool(forKey: "wordCompletionEnabled"),
                 nextWordEnabled: defaults.bool(forKey: "nextWordEnabled"),
                 infillEnabled: defaults.bool(forKey: "predictionInfillEnabled"),
@@ -805,7 +852,7 @@ enum PredictionTelemetry {
             var task: Task
             var trigger: Trigger
             var language: Language
-            let profile: ExperimentProfile
+            var profile: ExperimentProfile
             var model: ModelCategory
             let keyUptime: TimeInterval?
             var computeStartUptime: TimeInterval?
@@ -920,7 +967,8 @@ enum PredictionTelemetry {
         @discardableResult
         func recordShow(correlationID: UInt64, language: Language, task: Task, trigger: Trigger,
                         attribution: SourceAttribution, displayedSuffix: String,
-                        shownUptime: TimeInterval, v1Language: PredictionUsage.Language?) -> Bool {
+                        shownUptime: TimeInterval, v1Language: PredictionUsage.Language?,
+                        inputLanguage: Language? = nil) -> Bool {
             let event: StoreEvent? = lock.withLock {
                 guard var opp = active, opp.correlationID == correlationID else { return nil }
                 opp.displayedTarget = displayedSuffix
@@ -931,6 +979,7 @@ enum PredictionTelemetry {
                     return nil
                 }
                 opp.hasRecordedPrimaryShow = true
+                opp.profile = opp.profile.routed(language: inputLanguage ?? language, task: task)
                 opp.language = language
                 opp.task = task
                 opp.trigger = trigger
@@ -1173,7 +1222,8 @@ enum PredictionTelemetry {
                 }
             } else {
                 let key = SliceKey(language: opp.language, task: opp.task, trigger: opp.trigger,
-                                   source: opp.currentSource, profile: opp.profile, model: opp.model)
+                                   source: opp.currentSource,
+                                   profile: opp.profile.routed(language: opp.language, task: opp.task), model: opp.model)
                 if opp.pendingManualRequests > 0 {
                     events.append(.manualRequest(key: key, count: opp.pendingManualRequests,
                                                  v1Language: opp.pendingRequestV1Language))
@@ -1218,7 +1268,8 @@ final class PredictionUsageStore {
         bundleID: String? = Bundle.main.bundleIdentifier,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> String {
-        if let override = environment["KEYBOOP_DATA_DIR_NAME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+        if bundleID != "ru.keyboop.app.stage46",
+           let override = environment["KEYBOOP_DATA_DIR_NAME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !override.isEmpty, !override.contains("/"), !override.contains("..") {
             return override
         }
@@ -1237,16 +1288,27 @@ final class PredictionUsageStore {
     static let breakdownFilename = "prediction-telemetry-v1.json"
     let directory: URL
     let build: PredictionUsage.Build
-    private let queue = DispatchQueue(label: "ru.keyboop.prediction-usage", qos: .utility)
+    private let defaults: UserDefaults
+    private let environment: [String: String]
+    private let configOverride: PredictionTelemetry.ExperimentConfigSnapshot?
+    // Serialize the read / period selection / two-file update across reopened stores.
+    private static let writer = DispatchQueue(label: "ru.keyboop.prediction-usage", qos: .utility)
+    private var queue: DispatchQueue { Self.writer }
     private var acceptanceRun: [PredictionUsage.Language: String] = [:]  // queue only
     private var correlationPeriod: [UInt64: String] = [:]                // queue only
     private var telemetryWriteFaulted = false                            // queue only
     // Test hook to simulate a process crash between the v1 write and the telemetry write.
     var simulateCrashBeforeTelemetryWrite = false
 
-    init(directory: URL, build: PredictionUsage.Build = .current) {
+    init(directory: URL, build: PredictionUsage.Build = .current,
+         defaults: UserDefaults = .standard,
+         environment: [String: String] = ProcessInfo.processInfo.environment,
+         config: PredictionTelemetry.ExperimentConfigSnapshot? = nil) {
         self.directory = directory
         self.build = build
+        self.defaults = defaults
+        self.environment = environment
+        self.configOverride = config
     }
 
     static func read(_ url: URL) throws -> [PredictionUsage.Build] {
@@ -1358,11 +1420,60 @@ final class PredictionUsageStore {
         }
     }
 
+    private func currentExperimentConfig() -> PredictionTelemetry.ExperimentConfigSnapshot {
+        configOverride ?? PredictionTelemetry.ExperimentConfigSnapshot.resolve(defaults: defaults, environment: environment)
+    }
+
+    /// Keep separate periods when the effective experiment config changes for the same binary.
+    private func periodForCurrentConfig(_ config: PredictionTelemetry.ExperimentConfigSnapshot) -> String? {
+        let rows: [PredictionUsage.Build]
+        do {
+            rows = try Self.read(directory.appendingPathComponent(Self.filename))
+        } catch {
+            return nil
+        }
+        let activeID = active(in: rows).id
+        let archive: PredictionTelemetry.Archive
+        do {
+            archive = try Self.readTelemetry(directory.appendingPathComponent(Self.breakdownFilename))
+        } catch {
+            return activeID
+        }
+        guard let existing = archive.periods.first(where: { $0.periodID == activeID }) else {
+            return activeID
+        }
+        guard existing.experimentConfig != config else { return activeID }
+        var nextID: String?
+        do {
+            _ = try update { rows in
+                let live = self.active(in: rows)
+                guard live.number < Int.max else { return false }
+                var number = live.number + 1
+                var candidate = "\(self.build.id)#\(number)"
+                while rows.contains(where: { $0.id == candidate }) {
+                    guard number < Int.max else { return false }
+                    number += 1
+                    candidate = "\(self.build.id)#\(number)"
+                }
+                rows.insert(.init(id: candidate, version: self.build.version), at: 0)
+                nextID = candidate
+                return true
+            }
+        } catch {
+            return activeID
+        }
+        return nextID ?? activeID
+    }
+
     /// Writes v1 aggregate (when applicable) and versioned telemetry breakdown off the input thread.
     /// Any error in telemetry is isolated and never disrupts typing or v1 usage storage.
     func recordTelemetry(_ event: PredictionTelemetry.StoreEvent) {
+        let config = currentExperimentConfig()
         queue.async {
-            let periodID = self.applyV1ForTelemetry(event)
+            var isUndo = false
+            if case .undo = event { isUndo = true }
+            let preferredPeriodID = isUndo ? nil : self.periodForCurrentConfig(config)
+            let periodID = self.applyV1ForTelemetry(event, preferredPeriodID: preferredPeriodID)
             if self.simulateCrashBeforeTelemetryWrite {
                 self.telemetryWriteFaulted = true
                 DispatchQueue.main.async { NotificationCenter.default.post(name: Self.changed, object: self) }
@@ -1376,12 +1487,17 @@ final class PredictionUsageStore {
                 _ = try self.updateTelemetry { archive in
                     var index = archive.periods.firstIndex(where: { $0.periodID == periodID })
                     if index == nil {
-                        archive.periods.insert(PredictionTelemetry.PeriodBreakdown(periodID: periodID, version: self.build.version), at: 0)
+                        var period = PredictionTelemetry.PeriodBreakdown(periodID: periodID, version: self.build.version)
+                        period.experimentConfig = config
+                        archive.periods.insert(period, at: 0)
                         index = 0
                     }
                     guard let idx = index else { return false }
                     if self.telemetryWriteFaulted {
                         archive.periods[idx].incomplete = true
+                    }
+                    if archive.periods[idx].experimentConfig == nil && !isUndo {
+                        archive.periods[idx].experimentConfig = config
                     }
                     self.applyTelemetryEvent(event, to: &archive.periods[idx])
                     return true
@@ -1399,10 +1515,13 @@ final class PredictionUsageStore {
             telemetryWriteFaulted = true
             return
         }
+        let config = currentExperimentConfig()
         do {
             _ = try updateTelemetry { archive in
                 guard !archive.periods.contains(where: { $0.periodID == periodID }) else { return false }
-                archive.periods.insert(PredictionTelemetry.PeriodBreakdown(periodID: periodID, version: self.build.version), at: 0)
+                var period = PredictionTelemetry.PeriodBreakdown(periodID: periodID, version: self.build.version)
+                period.experimentConfig = config
+                archive.periods.insert(period, at: 0)
                 return true
             }
         } catch {
@@ -1411,7 +1530,8 @@ final class PredictionUsageStore {
         }
     }
 
-    private func applyV1ForTelemetry(_ event: PredictionTelemetry.StoreEvent) -> String? {
+    private func applyV1ForTelemetry(_ event: PredictionTelemetry.StoreEvent,
+                                     preferredPeriodID: String? = nil) -> String? {
         var v1Events: [(PredictionUsage.Event, PredictionUsage.Language)] = []
         var correlationToRemember: UInt64?
         var correlationForUndo: UInt64?
@@ -1469,7 +1589,7 @@ final class PredictionUsageStore {
         }
 
         if v1Events.isEmpty {
-            let activeID = currentActivePeriodID()
+            let activeID = preferredPeriodID ?? currentActivePeriodID()
             if let id = correlationToRemember, let activeID {
                 rememberCorrelation(id, periodID: activeID)
             }
@@ -1479,7 +1599,13 @@ final class PredictionUsageStore {
         do {
             var targetID: String?
             _ = try update { rows in
-                let idx = rows.firstIndex { $0.binary == self.build.id }
+                let idx: Int?
+                if let preferred = preferredPeriodID {
+                    idx = rows.firstIndex(where: { $0.id == preferred })
+                        ?? rows.firstIndex { $0.binary == self.build.id }
+                } else {
+                    idx = rows.firstIndex { $0.binary == self.build.id }
+                }
                 var live = idx.map { rows.remove(at: $0) } ?? self.build
                 for (ev, lang) in v1Events { live[lang].record(ev) }
                 targetID = live.id

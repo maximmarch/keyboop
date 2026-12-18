@@ -2,6 +2,13 @@ import Foundation
 
 /// Streams short, word-aligned completions from a loopback llama.cpp server.
 final class PredictiveLocalModel {
+    static let qwen17SHA256 = "97a4219d3e85be6c7912825393612737b9ec8236e5de02f93132d9c4a4ac9aa9"
+
+    // Older installations imported this pinned artifact before it was in the managed catalog.
+    static func canonicalModelID(_ id: String?) -> String? {
+        id == "gguf-" + qwen17SHA256 ? "qwen3-1.7b-base" : id
+    }
+
     enum Event: Equatable {
         case partial(String)
         case finished(String?)
@@ -55,11 +62,11 @@ final class PredictiveLocalModel {
         /// (never compares raw softmax probabilities across different tokenizers).
         /// Existing `forModel(_:)` defaults remain unchanged for 0.6.2 compatibility.
         static func calibrated(forModel modelID: String?) -> Self {
-            switch modelID {
+            switch canonicalModelID(modelID) {
             case "qwen3-0.6b-base":
                 return Self(completion: 0.44, nextWord: 0.65)
             case "qwen3-1.7b-base":
-                return Self(completion: 0.57, nextWord: 0.54)
+                return Self(completion: 0.57, nextWord: 0.65)
             case "qwen3.5-0.8b-base":
                 return Self(completion: 0.35, nextWord: 0.55)
             case "gemma-4-e2b-it":
@@ -101,6 +108,7 @@ final class PredictiveLocalModel {
             task: TaskKind,
             language: LanguageKind = .other
         ) -> ActiveConfidenceProfile {
+            let modelID = canonicalModelID(modelID)
             if policyKind == .legacy {
                 let conf = Confidence.forModel(modelID)
                 let id = modelID == "qwen3-0.6b-base" ? "legacy-qwen3-0.6b-base" : "legacy-baseline"
@@ -122,21 +130,9 @@ final class PredictiveLocalModel {
             let id: String
             let fallback: Bool
             switch modelID {
-            case "qwen3-0.6b-base":
-                conf = Confidence(completion: 0.44, nextWord: 0.65)
-                id = "calibrated-qwen3-0.6b-base"
-                fallback = false
-            case "qwen3-1.7b-base":
-                conf = Confidence(completion: 0.57, nextWord: 0.54)
-                id = "calibrated-qwen3-1.7b-base"
-                fallback = false
-            case "qwen3.5-0.8b-base":
-                conf = Confidence(completion: 0.35, nextWord: 0.55)
-                id = "calibrated-qwen3.5-0.8b-base"
-                fallback = false
-            case "gemma-4-e2b-it":
-                conf = Confidence(completion: 0.95, nextWord: 0.93)
-                id = "calibrated-gemma-4-e2b-it"
+            case "qwen3-0.6b-base", "qwen3-1.7b-base", "qwen3.5-0.8b-base", "gemma-4-e2b-it":
+                conf = Confidence.calibrated(forModel: modelID)
+                id = "calibrated-" + (modelID ?? "")
                 fallback = false
             default:
                 conf = .conservativeFallback

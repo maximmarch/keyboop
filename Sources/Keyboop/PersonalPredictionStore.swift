@@ -253,7 +253,8 @@ final class PersonalPredictionStore {
         bundleID: String? = Bundle.main.bundleIdentifier,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> String {
-        if let override = environment["KEYBOOP_DATA_DIR_NAME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+        if bundleID != "ru.keyboop.app.stage46",
+           let override = environment["KEYBOOP_DATA_DIR_NAME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !override.isEmpty, !override.contains("/"), !override.contains("..") {
             return override
         }

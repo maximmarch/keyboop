@@ -230,9 +230,8 @@ struct PersonalVocabulary {
 }
 
 final class PersonalDictionary {
-    static let shared = PersonalDictionary(file: Foundation.FileManager.default.urls(
-        for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("Keyboop/personal-dictionary/terms.json"))
+    static let shared = PersonalDictionary(file: PredictionStorage.root()
+        .appendingPathComponent("personal-dictionary/terms.json"))
     static let didChange = Notification.Name("KeyboopPersonalDictionaryChanged")
     enum Failure: Error { case invalidTerm, duplicate, unreadable, changed, write }
     private struct Archive: Codable {

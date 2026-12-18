@@ -18,7 +18,27 @@ defer { try? FileManager.default.removeItem(at: temp) }
 let suite = "KeyboopTests." + UUID().uuidString
 let defaults = UserDefaults(suiteName: suite)!
 defer { defaults.removePersistentDomain(forName: suite) }
+testStorageBoundaries()
+let qwen17Hash = "97a4219d3e85be6c7912825393612737b9ec8236e5de02f93132d9c4a4ac9aa9"
+guard let qwen17 = PredictionRuntime.models.first(where: { $0.id == "qwen3-1.7b-base" }),
+      qwen17.bytes == 1107408576, qwen17.sha256 == qwen17Hash else {
+    print("FAIL: missing pinned Qwen3-1.7B-Base in managed registry")
+    exit(1)
+}
+let importedProfile = PredictiveLocalModel.ConfidenceProfileResolver.resolve(
+    modelID: "gguf-" + qwen17Hash, policyKind: .unifiedRanker, task: .nextWord)
+guard importedProfile.isCalibrated, importedProfile.activeThreshold == 0.65,
+      !importedProfile.confidence.accepts(log(0.60), completing: false, firstWord: true),
+      importedProfile.confidence.accepts(log(0.60), completing: true, firstWord: true) else {
+    print("FAIL: Qwen 1.7B should reject 0.60 for next word and accept for completion")
+    exit(1)
+}
+precondition(PredictiveLocalModel.ConfidenceProfileResolver.resolve(
+    modelID: "gguf-" + qwen17Hash + "0", policyKind: .unifiedRanker, task: .nextWord).isConservativeFallback)
 let manager = PredictionRuntime(defaults: defaults, directory: temp)
+manager.selectedModelID = qwen17.id
+precondition(manager.selectedModelID == qwen17.id)
+manager.selectedModelID = "qwen3-0.6b-base"
 precondition(!manager.usesExternalServer && !manager.hasSelectedModel)
 precondition(manager.selectedModelID == "qwen3-0.6b-base")
 precondition(manager.connection() == nil)
@@ -750,7 +770,7 @@ do {
         let expQwen17Comp = PredictiveLocalModel.ConfidenceProfileResolver.resolve(
             modelID: "qwen3-1.7b-base", policyKind: .unifiedRanker, task: .completion, language: .ru
         )
-        precondition(expQwen17Comp.confidence == PredictiveLocalModel.Confidence(completion: 0.57, nextWord: 0.54))
+        precondition(expQwen17Comp.confidence == PredictiveLocalModel.Confidence(completion: 0.57, nextWord: 0.65))
         precondition(expQwen17Comp.activeThreshold == 0.57 && expQwen17Comp.profileID == "calibrated-qwen3-1.7b-base")
 
         let expUnknown = PredictiveLocalModel.ConfidenceProfileResolver.resolve(

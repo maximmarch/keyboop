@@ -39,6 +39,34 @@ enum PredictionDecision {
         var rankerScoringConfig: PredictionRanker.ScoringConfiguration = .default
         var rankerUtilityPolicy: PredictionRanker.UtilityPolicy = .default
         var preserveExactWordDominanceRule: Bool = true
+        /// Launch alias `hybrid-s2comp-s4next`: completion uses Stage 2 weightedConfidence,
+        /// next-word uses Stage 4 unifiedRanker (including precomputed follow-ups).
+        var hybridS2CompS4Next: Bool = false
+
+        /// Resolves the configured launch mode for a live trigger and input script.
+        /// In the 4.6 pilot, experimental policies only run on Russian input; EN/mixed
+        /// input keeps the original legacy route.
+        func resolved(for trigger: Trigger, before rawBefore: String) -> Policy {
+            guard mode != .legacy else { return self }
+            guard Self.isRussianPilotInput(rawBefore) else { return .legacy }
+            return resolvedRouting(for: trigger)
+        }
+
+        /// Applies trigger routing without consulting input script (used by evaluation entry points).
+        func resolvedRouting(for trigger: Trigger) -> Policy {
+            guard hybridS2CompS4Next, mode != .legacy else { return self }
+            switch trigger {
+            case .completion:
+                return Policy.weighted(uncertainty: uncertaintyAction)
+            case .nextWord:
+                var policy = self
+                policy.mode = .unifiedRanker
+                policy.hybridS2CompS4Next = false
+                return policy
+            case .infill:
+                return .legacy
+            }
+        }
 
         static let legacy = Policy(mode: .legacy, uncertaintyAction: .queryLocalModel)
 
@@ -100,35 +128,72 @@ enum PredictionDecision {
             return nil
         }
 
+        /// Pilot language gate: only Russian input uses experimental policies. English,
+        /// mixed-script, and letterless clauses keep the original legacy route.
+        static func isRussianPilotInput(_ rawBefore: String) -> Bool {
+            let text = rawBefore.replacingOccurrences(of: "\u{00A0}", with: " ")
+            let clause: Substring
+            if let boundary = text.lastIndex(where: { $0 == "." || $0 == "!" || $0 == "?" || $0.isNewline }) {
+                clause = text[text.index(after: boundary)...]
+            } else {
+                clause = text[...]
+            }
+            var hasRu = false
+            var hasEn = false
+            for scalar in clause.unicodeScalars {
+                switch scalar.value {
+                case 0x410...0x44F, 0x401, 0x451:
+                    hasRu = true
+                case 65...90, 97...122:
+                    hasEn = true
+                default:
+                    continue
+                }
+                if hasRu && hasEn { return false }
+            }
+            return hasRu
+        }
+
+        private static func applyUnifiedToggles(to policy: inout Policy,
+                                                defaults: Foundation.UserDefaults,
+                                                environment: [String: String]) {
+            if let morphFlag = parseLocalBool(environment["KEYBOOP_PREDICTION_ENABLE_MORPHOLOGY"])
+                ?? (defaults.object(forKey: localEnableMorphologyDefaultsKey) as? Bool) {
+                policy.rankerScoringConfig.enableMorphology = morphFlag
+            }
+            if let utilFlag = parseLocalBool(environment["KEYBOOP_PREDICTION_ENABLE_UTILITY"])
+                ?? (defaults.object(forKey: localEnableUtilityDefaultsKey) as? Bool) {
+                policy.rankerUtilityPolicy.enableUtilityGating = utilFlag
+            }
+            if let limitStr = environment["KEYBOOP_PREDICTION_POOL_LIMIT"], let limit = Int(limitStr), (1...16).contains(limit) {
+                policy.rankerPoolConfig.maxCandidates = limit
+            } else if let limit = defaults.object(forKey: localPoolLimitDefaultsKey) as? Int, (1...16).contains(limit) {
+                policy.rankerPoolConfig.maxCandidates = limit
+            }
+        }
+
         static func localCurrent(defaults: Foundation.UserDefaults = .standard,
                                  environment: [String: String] = ProcessInfo.processInfo.environment) -> Policy {
             let modeRaw = environment["KEYBOOP_PREDICTION_POLICY_MODE"] ?? defaults.string(forKey: localModeDefaultsKey)
-            guard let modeRaw, let mode = PredictionPolicyMode(rawValue: modeRaw), mode != PredictionPolicyMode.legacy else {
-                return .legacy
-            }
+            guard let modeRaw else { return .legacy }
             let actionRaw = environment["KEYBOOP_PREDICTION_UNCERTAINTY_ACTION"] ?? defaults.string(forKey: localUncertaintyDefaultsKey)
             let action = actionRaw.flatMap(UncertaintyAction.init(rawValue:)) ?? .queryLocalModel
-            switch mode {
-            case .legacy:
+            switch modeRaw.trimmingCharacters(in: .whitespacesAndNewlines) {
+            case "legacy":
                 return .legacy
-            case .weightedConfidence:
+            case "weightedConfidence", "weighted-confidence":
                 return .weighted(uncertainty: action)
-            case .unifiedRanker:
+            case "unifiedRanker", "unified-ranker":
                 var policy = Policy.unified(uncertainty: action)
-                if let morphFlag = parseLocalBool(environment["KEYBOOP_PREDICTION_ENABLE_MORPHOLOGY"])
-                    ?? (defaults.object(forKey: localEnableMorphologyDefaultsKey) as? Bool) {
-                    policy.rankerScoringConfig.enableMorphology = morphFlag
-                }
-                if let utilFlag = parseLocalBool(environment["KEYBOOP_PREDICTION_ENABLE_UTILITY"])
-                    ?? (defaults.object(forKey: localEnableUtilityDefaultsKey) as? Bool) {
-                    policy.rankerUtilityPolicy.enableUtilityGating = utilFlag
-                }
-                if let limitStr = environment["KEYBOOP_PREDICTION_POOL_LIMIT"], let limit = Int(limitStr), (1...16).contains(limit) {
-                    policy.rankerPoolConfig.maxCandidates = limit
-                } else if let limit = defaults.object(forKey: localPoolLimitDefaultsKey) as? Int, (1...16).contains(limit) {
-                    policy.rankerPoolConfig.maxCandidates = limit
-                }
+                applyUnifiedToggles(to: &policy, defaults: defaults, environment: environment)
                 return policy
+            case "hybrid-s2comp-s4next", "hybridS2CompS4Next":
+                var policy = Policy.unified(uncertainty: action)
+                applyUnifiedToggles(to: &policy, defaults: defaults, environment: environment)
+                policy.hybridS2CompS4Next = true
+                return policy
+            default:
+                return .legacy
             }
         }
     }
@@ -145,6 +210,7 @@ enum PredictionDecision {
         /// External/custom servers (even on 127.0.0.1) MUST set this to false and `usesExternalServer = true`.
         var isManagedBuiltInLocalServer: Bool = true
         var usesExternalServer: Bool = false
+        var pilotSafety: Bool = Bundle.main.bundleIdentifier == "ru.keyboop.app.stage46"
 
         /// Experimental expanded model routing is allowed ONLY for the managed built-in local server.
         var allowsExpandedModelRouting: Bool {
@@ -500,6 +566,22 @@ enum PredictionDecision {
         return false
     }
 
+    /// Restrict unsupported long stems only after checking explicit terms and references.
+    /// Ordinary short stems and words with one or two letters remaining stay eligible.
+    static func unsupportedStem(_ word: String, in index: WordCompletionIndex,
+                                morphology: RussianMorphology?) -> Bool {
+        guard word.count >= 7, !index.hasWordOrLongerForm(word) else { return false }
+        return morphology?.morphologicalAnalysis(for: WordCompletionIndex.key(word)).isEmpty ?? true
+    }
+
+    static func isQueryFragment(_ before: String) -> Bool {
+        let clause = before.suffix(256).split(omittingEmptySubsequences: false,
+                                              whereSeparator: { $0.isNewline || $0 == ";" }).last ?? ""
+        let parts = clause.lowercased().split(whereSeparator: { !$0.isLetter })
+        guard let start = parts.lastIndex(of: "select") else { return false }
+        return parts[start...].contains("from")
+    }
+
     /// General algorithmic OOV typo & fused-word detector (zero word/phrase blacklists).
     /// Runs only when `word` is lowercase, not in the dictionary, and NOT a prefix of any dictionary word.
     static func isLikelyTypoOrFusedWord(_ word: String, in index: WordCompletionIndex,
@@ -697,10 +779,22 @@ enum PredictionDecision {
         if guards.hasSelection { return .forbid(.selectionActive) }
         guard after.isEmpty || after.first?.isNewline == true else { return .forbid(.rightText) }
 
+        if policy.hybridS2CompS4Next, policy.mode != .legacy {
+            return evaluate(
+                before: rawBefore, after: after, startsAtFieldStart: startsAtFieldStart,
+                endsAtFieldEnd: endsAtFieldEnd, trigger: trigger,
+                index: index(), next: next(), references: references(),
+                useFieldReferences: useFieldReferences, replySuffix: replySuffix,
+                personal: personal(), preparedNextWord: preparedNextWord,
+                dictionaryCompletion: dictionaryCompletion, morphology: morphology,
+                policy: policy.resolvedRouting(for: trigger), guards: guards
+            )
+        }
+
         let before = rawBefore.replacingOccurrences(of: "\u{00A0}", with: " ")
         // Custom/external user servers MUST strictly retain legacy 0.6.2 request boundaries
         // and context limits (zero expanded experimental model routing).
-        if policy.mode == .legacy || (guards.allowLocalModel && guards.usesExternalServer) {
+        if policy.mode == .legacy || guards.usesExternalServer {
             return evaluateLegacy(
                 before: before, after: after, startsAtFieldStart: startsAtFieldStart,
                 endsAtFieldEnd: endsAtFieldEnd, trigger: trigger,
@@ -723,7 +817,7 @@ enum PredictionDecision {
         }
 
         // Weighted confidence policy
-        if PredictionReferenceIndex.isInsideCode(before) {
+        if PredictionReferenceIndex.isInsideCode(before) || isQueryFragment(before) {
             return .forbid(.insideCode)
         }
 
@@ -762,10 +856,11 @@ enum PredictionDecision {
                 return .protected(ProtectedSuggestion(prefix: prefix, suffix: suffix, source: .reply))
             }
             // Completed word in frequency dictionary -> Hard Forbid (0 model calls, 0 suggestions).
-            if index().contains(prefix) {
+            if index().contains(prefix) || (guards.pilotSafety && index().weakPilotContinuation(prefix)) {
                 return .forbid(.completedWord)
             }
-            if isLikelyTypoOrFusedWord(prefix, in: index(), morphology: morphology) {
+            if unsupportedStem(prefix, in: index(), morphology: morphology) ||
+                isLikelyTypoOrFusedWord(prefix, in: index(), morphology: morphology) {
                 return .forbid(.spellcheck)
             }
             let preceding = String(before.dropLast(prefix.count))
@@ -848,6 +943,14 @@ enum PredictionDecision {
                                        preparedNextWord: String?,
                                        dictionaryCompletion: ((String) -> String?)?,
                                        guards: GuardContext) -> Decision {
+        if guards.pilotSafety {
+            if PredictionReferenceIndex.isInsideCode(before) || isQueryFragment(before) {
+                return .forbid(.insideCode)
+            }
+            if case .completion = trigger, isURLOrPath(before: before, completing: true) {
+                return .forbid(.urlOrPath)
+            }
+        }
         switch trigger {
         case let .completion(useContext):
             guard let (prefix, term) = completionStart(before: before, after: after, startsAtFieldStart: startsAtFieldStart,
@@ -878,6 +981,11 @@ enum PredictionDecision {
             if let replySuffix, !PredictionReferenceIndex.isInsideCode(before), let suffix = replySuffix(before, prefix) {
                 return .protected(ProtectedSuggestion(prefix: prefix, suffix: suffix, source: .reply))
             }
+            if guards.pilotSafety {
+                if index.contains(prefix) || index.weakPilotContinuation(prefix) { return .forbid(.completedWord) }
+                if unsupportedStem(prefix, in: index, morphology: nil) ||
+                    isLikelyTypoOrFusedWord(prefix, in: index) { return .forbid(.spellcheck) }
+            }
             let preceding = String(before.dropLast(prefix.count))
             if let personal, !PredictionReferenceIndex.isInsideCode(before) {
                 let context = useContext ? PersonalPredictionObservation.context(before: preceding,
@@ -904,6 +1012,13 @@ enum PredictionDecision {
             return .forbid(.ineligible)
 
         case .nextWord:
+            if guards.pilotSafety {
+                if isURLOrPath(before: before, completing: false) { return .forbid(.urlOrPath) }
+                if before.last == " ",
+                   let word = WordCompletionIndex.prefix(before: String(before.dropLast()), after: "",
+                                                         startsAtFieldStart: startsAtFieldStart),
+                   isLikelyTypoOrFusedWord(word, in: index) { return .forbid(.spellcheck) }
+            }
             if let replySuffix, before.last == " ", before.dropLast().last?.isWhitespace == false,
                !PredictionReferenceIndex.isInsideCode(before), let word = replySuffix(before, "") {
                 return .protected(ProtectedSuggestion(prefix: "", suffix: word, source: .reply))
@@ -1172,7 +1287,7 @@ enum PredictionDecision {
         guard after.isEmpty || after.first?.isNewline == true else { return forbid(.rightText) }
 
         let before = rawBefore.replacingOccurrences(of: "\u{00A0}", with: " ")
-        if PredictionReferenceIndex.isInsideCode(before) {
+        if PredictionReferenceIndex.isInsideCode(before) || isQueryFragment(before) {
             return forbid(.insideCode)
         }
 
@@ -1221,11 +1336,13 @@ enum PredictionDecision {
             // - Truly completed words (where no longer form dominates by >4x) remain Hard Forbid (0 model calls, 0 shows).
             // - Prefixes that happen to be rare/short dictionary words while a longer word dominates >4x enter the pool.
             let prefixIsExact = wordIndex.contains(prefix)
+            if guards.pilotSafety && wordIndex.weakPilotContinuation(prefix) { return forbid(.completedWord) }
             let legacyBestSuffix = wordIndex.suffix(for: prefix, preferredWord: nil)
             if prefixIsExact && (!policy.preserveExactWordDominanceRule || legacyBestSuffix == nil) {
                 return forbid(.completedWord)
             }
-            if !prefixIsExact && isLikelyTypoOrFusedWord(prefix, in: wordIndex, morphology: effMorphology) {
+            if !prefixIsExact && (unsupportedStem(prefix, in: wordIndex, morphology: effMorphology) ||
+                isLikelyTypoOrFusedWord(prefix, in: wordIndex, morphology: effMorphology)) {
                 return forbid(.spellcheck)
             }
             // Also catch inflected Russian finished words missing from words_ru.json when OpenCorpora

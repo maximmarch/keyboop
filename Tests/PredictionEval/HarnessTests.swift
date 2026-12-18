@@ -1067,6 +1067,286 @@ func testStabilityMetricsAndStrongDictImmediate() {
     check(sim.usableBeforeNextKeyCount >= 1, "usableBeforeNextKeyCount should record timely display")
 }
 
+// MARK: - 16. Stage 4.6: Simulated Timing & Model Deadline Accounting
+
+func testSimulatedModelAttemptReportedAtStart() {
+    let index = WordCompletionIndex(words: ["предложение"], frequencies: ["предложение": 1000])
+    let next = NextWordIndex(one: [:], two: [:])
+    var modelCalls = 0
+    let model: V2ModelQuerier = { _, _, _ in
+        modelCalls += 1
+        return V2ModelQueryResponse(suffix: "ование", metrics: nil, latencyMS: 50.0, modelID: "qwen3-0.6b-base")
+    }
+    var sim = TypingSessionSimulator(
+        index: index, next: next, config: V2PolicyConfig(mode: .legacyModel),
+        fixedLookupMS: 1.0, modelQuerier: model
+    )
+    sim.seedBuffer("кван")
+    sim.typeCharacter("т", atMS: 0) // debounce at 120ms; model query starts at 120ms, finishes at 171ms
+    sim.advanceClock(toMS: 121.0)
+    check(modelCalls == 1, "expected model query to start at debounce boundary, got \(modelCalls) calls")
+    check(sim.visibleSuggestion == nil, "50ms model latency must not be visible at 121ms")
+    check(sim.modelQueryCount == 1,
+          "model attempt must be reported when started, not only when delivered, got \(sim.modelQueryCount)")
+}
+
+func testSimulatedTimingSeparatesDebounceAndModelDeadlines() {
+    let index = WordCompletionIndex(words: ["предложение"], frequencies: ["предложение": 1000])
+    let next = NextWordIndex(one: [:], two: [:])
+    let stack = TypingSessionSimulator.LatencyStack(
+        debounceMS: 120, contextPrepMS: 2, queueMS: 1,
+        rankingOverheadMS: 2, stabilizationOverheadMS: 1, displayOverheadMS: 2
+    )
+
+    // 1. Dictionary-only path: key during debounce is a debounce miss, NEVER a model miss/attempt.
+    do {
+        var sim = TypingSessionSimulator(
+            index: index, next: next, config: V2PolicyConfig(mode: .baseline),
+            fixedLookupMS: 0.5, latencyStack: stack
+        )
+        sim.seedBuffer("пре")
+        sim.typeCharacter("д", atMS: 0) // debounce 120 + pre 3 = compute starts at 123
+        sim.advanceClock(toMS: 119)
+        check(sim.visibleSuggestion == nil, "dictionary lookup must not be visible at 119ms")
+        sim.typeCharacter("л", atMS: 119) // burst key during debounce; original 120ms deadline preserved
+        check(sim.lateCount == 1, "burst key during debounce must still be counted in legacy lateCount")
+        check(sim.debounceMissCount == 1, "key during debounce must count as a debounce miss, got \(sim.debounceMissCount)")
+        check(sim.missedModelDeadlineCount == 0, "dictionary-only debounce miss must NOT count as missed model deadline")
+        check(sim.modelAttemptCount == 0, "dictionary-only path must report 0 model attempts, got \(sim.modelAttemptCount)")
+        check(sim.lookupLatenciesMS.isEmpty, "no lookup has executed yet")
+
+        sim.advanceClock(toMS: 128.5) // compute 123 + lookup 0.5 + post 5
+        check(sim.visibleSuggestion == "ожение", "expected 'ожение', got \(String(describing: sim.visibleSuggestion))")
+        check(sim.lookupLatenciesMS.count == 1 && approx(sim.lookupLatenciesMS[0], 0.5),
+              "lookup-only latency must exclude debounce/overhead, got \(sim.lookupLatenciesMS)")
+        check(sim.keyToVisibleLatenciesMS.count == 1 && approx(sim.keyToVisibleLatenciesMS[0], 9.5),
+              "key-to-visible must run from latest burst key (119ms) to visibility (128.5ms), got \(sim.keyToVisibleLatenciesMS)")
+        check(sim.modelAttemptCount == 0 && sim.missedModelDeadlineCount == 0,
+              "dictionary show must leave model counters at zero")
+    }
+
+    // 2. Controlled model latency: attempt starts at compute start; retry after in-flight typing counts
+    //    in-flight model deadline miss and starts a new attempt when retry compute begins.
+    do {
+        var modelCalls = 0
+        let model: V2ModelQuerier = { _, _, _ in
+            modelCalls += 1
+            return V2ModelQueryResponse(suffix: "ование", metrics: nil, latencyMS: 50.0, modelID: "qwen3-0.6b-base")
+        }
+        var sim = TypingSessionSimulator(
+            index: index, next: next, config: V2PolicyConfig(mode: .legacyModel),
+            fixedLookupMS: 1.0, latencyStack: stack, modelQuerier: model
+        )
+        sim.seedBuffer("кван")
+        sim.typeCharacter("т", atMS: 0)
+        sim.advanceClock(toMS: 123.0) // debounce 120 + pre 3 -> compute/model starts; ready at 179
+        check(modelCalls == 1, "model must start at 123ms, got \(modelCalls) calls")
+        check(sim.modelAttemptCount == 1, "attempt must be reported at start, got \(sim.modelAttemptCount)")
+        check(sim.visibleSuggestion == nil, "50ms model response is not visible at 123ms")
+
+        sim.typeCharacter("о", atMS: 150.0) // arrives while model is in-flight (123 + 51 > 150)
+        check(sim.debounceMissCount == 0, "key after debounce fired must NOT be counted as debounce miss")
+        check(sim.missedModelDeadlineCount == 1,
+              "key during in-flight model query must count as missed model deadline, got \(sim.missedModelDeadlineCount)")
+        check(sim.lateCount == 1, "legacy lateCount still counts all pre-visible keys")
+        check(sim.modelAttemptCount == 1, "in-flight attempt remains counted before retry compute starts")
+
+        sim.advanceClock(toMS: 167.9) // retry debounce deadline 165 + pre 3 = 168, not yet started
+        check(sim.modelAttemptCount == 1, "retry model attempt must not be reported before compute starts")
+        sim.advanceClock(toMS: 168.0)
+        check(modelCalls == 2, "retry compute must issue a second model attempt, got \(modelCalls) calls")
+        check(sim.modelAttemptCount == 2,
+              "retry attempt must be reported when started, got \(sim.modelAttemptCount) (started attempts=\(modelCalls))")
+        sim.advanceClock(toMS: 224.0) // 168 + (1 + 50) + 5
+        check(sim.visibleSuggestion != nil, "retry result should become visible at 224ms")
+        check(sim.keyToVisibleLatenciesMS.count == 1 && approx(sim.keyToVisibleLatenciesMS[0], 74.0),
+              "key-to-visible after retry must run from typing change (150ms) to visibility (224ms), got \(sim.keyToVisibleLatenciesMS)")
+    }
+
+    // 3. Clean model show: key-to-visible includes debounce (120) + pre (3) + lookup (1+50) + post (5) = 179ms,
+    //    while lookup-only latency stays 51ms.
+    do {
+        let model: V2ModelQuerier = { _, _, _ in
+            V2ModelQueryResponse(suffix: "ование", metrics: nil, latencyMS: 50.0, modelID: "qwen3-0.6b-base")
+        }
+        var sim = TypingSessionSimulator(
+            index: index, next: next, config: V2PolicyConfig(mode: .legacyModel),
+            fixedLookupMS: 1.0, latencyStack: stack, modelQuerier: model
+        )
+        sim.seedBuffer("кван")
+        sim.typeCharacter("т", atMS: 0)
+        sim.advanceClock(toMS: 179.0)
+        check(sim.visibleSuggestion == "ование", "expected model suffix at 179ms, got \(String(describing: sim.visibleSuggestion))")
+        check(sim.modelAttemptCount == 1 && sim.missedModelDeadlineCount == 0 && sim.debounceMissCount == 0,
+              "clean model show counters wrong: attempts=\(sim.modelAttemptCount) missed=\(sim.missedModelDeadlineCount) debounce=\(sim.debounceMissCount)")
+        check(sim.lookupLatenciesMS.count == 1 && approx(sim.lookupLatenciesMS[0], 51.0),
+              "lookup-only latency must stay 51ms without debounce/overhead, got \(sim.lookupLatenciesMS)")
+        check(sim.keyToVisibleLatenciesMS.count == 1 && approx(sim.keyToVisibleLatenciesMS[0], 179.0),
+              "key-to-visible must include debounce + overhead + model, got \(sim.keyToVisibleLatenciesMS)")
+    }
+
+    // 4. Model already finished, only display overhead remains -> late key is NOT a missed model deadline.
+    do {
+        let zeroLatencyModel: V2ModelQuerier = { _, _, _ in
+            V2ModelQueryResponse(suffix: "ование", metrics: nil, latencyMS: 0.0, modelID: "qwen3-0.6b-base")
+        }
+        let postOnlyStack = TypingSessionSimulator.LatencyStack(
+            debounceMS: 120, contextPrepMS: 0, queueMS: 0,
+            rankingOverheadMS: 0, stabilizationOverheadMS: 0, displayOverheadMS: 10
+        )
+        var sim = TypingSessionSimulator(
+            index: index, next: next, config: V2PolicyConfig(mode: .legacyModel),
+            fixedLookupMS: 1.0, latencyStack: postOnlyStack, modelQuerier: zeroLatencyModel
+        )
+        sim.seedBuffer("кван")
+        sim.typeCharacter("т", atMS: 0) // compute 120, model done 121, visible 131
+        sim.advanceClock(toMS: 125.0)
+        check(sim.visibleSuggestion == nil, "display overhead delays visibility until 131ms")
+        sim.typeCharacter("о", atMS: 125.0) // model done at 121, typing arrives during display overhead
+        check(sim.lateCount == 1, "key before visibility still counts in total lateCount")
+        check(sim.debounceMissCount == 0, "compute already started at 120ms")
+        check(sim.missedModelDeadlineCount == 0,
+              "model completed at 121ms, so 125ms key must not count as missed model deadline, got \(sim.missedModelDeadlineCount)")
+        check(sim.modelAttemptCount == 1, "one model query started at 120ms")
+    }
+}
+
+func testSimulatedKeyToVisibleSummaryMetricsAndDecoding() throws {
+    let index = WordCompletionIndex(words: ["предложение"], frequencies: ["предложение": 1000])
+    let next = NextWordIndex(one: [:], two: [:])
+    let basePassage = V2Passage(
+        sequenceID: "timing-1", docID: "timing-1", familyID: "timing", split: "dev",
+        language: "ru", domain: "work", fullTargetText: "предложение",
+        positionIDs: [], replayEligible: true
+    )
+    let dictionaryDataset = V2Dataset(
+        schemaVersion: "2.0", datasetVersion: "2.0.0", split: "dev", sealed: false,
+        passages: [basePassage], positions: []
+    )
+
+    // 1. Dictionary-only simulated passage at 400ms cadence: key-to-visible includes 120ms debounce,
+    //    lookup-only simCliP95MS remains small, and editorMeasuredP95MS stays nil.
+    let dictReport = PredictionV2Harness.evaluateDataset(
+        dictionaryDataset, index: index, next: next, morphology: nil,
+        speed: .ms400, config: V2PolicyConfig(mode: .baseline), readyTimeMS: 1.0, modelQuerier: nil
+    )
+    let dictSummary = dictReport.passageSummaries.first(where: { $0.group == "all" })!
+    check(dictSummary.editorMeasuredP95MS == nil, "editorMeasuredP95MS must remain nil for simulated CLI timing")
+    check(dictSummary.simCliP95MS != nil && dictSummary.simCliP95MS! < 50,
+          "lookup-only simCliP95MS must exclude debounce/overhead, got \(String(describing: dictSummary.simCliP95MS))")
+    check(dictSummary.simKeyToVisibleP95MS != nil && dictSummary.simKeyToVisibleP95MS! >= 119.9 && dictSummary.simKeyToVisibleP95MS! < 300,
+          "dictionary key-to-visible p95 must include debounce (~120ms), got \(String(describing: dictSummary.simKeyToVisibleP95MS))")
+    check(dictSummary.modelAttempts == 0 && dictSummary.missedModelDeadlines == 0 && dictSummary.debounceMisses == 0,
+          "dictionary passage must report zero model/debounce miss counters, got attempts=\(dictSummary.modelAttempts) missed=\(dictSummary.missedModelDeadlines) debounce=\(dictSummary.debounceMisses)")
+    check(dictSummary.missedModelDeadlineRatePercent == nil, "zero model attempts -> nil model deadline miss rate")
+    check(dictSummary.lateRatePercent != nil && dictSummary.debounceMissRatePercent != nil,
+          "dictionary summary must keep lateRatePercent and report debounceMissRatePercent")
+
+    // Ideal replay has no simulated wall-clock events -> key-to-visible nil, lookup-only retained.
+    let idealReport = PredictionV2Harness.evaluateDataset(
+        dictionaryDataset, index: index, next: next, morphology: nil,
+        speed: .ideal, config: V2PolicyConfig(mode: .baseline), readyTimeMS: 1.0, modelQuerier: nil
+    )
+    let idealSummary = idealReport.passageSummaries.first(where: { $0.group == "all" })!
+    check(idealSummary.simCliP95MS != nil, "ideal replay must preserve lookup-only simCliP95MS")
+    check(idealSummary.simKeyToVisibleP95MS == nil, "ideal replay has no simulated visible timing events")
+    check(idealSummary.editorMeasuredP95MS == nil, "ideal replay editorMeasuredP95MS must remain nil")
+
+    // 2. Controlled model latency (80ms) at slow cadence: key-to-visible adds debounce + model latency to
+    //    the lookup-only baseline; attempts are counted even if later unseen; no deadline misses when idle.
+    let completionPassage = V2Passage(
+        sequenceID: "timing-model", docID: "timing-model", familyID: "timing", split: "dev",
+        language: "ru", domain: "work", fullTargetText: "квантование",
+        positionIDs: [], replayEligible: true
+    )
+    let completionDataset = V2Dataset(
+        schemaVersion: "2.0", datasetVersion: "2.0.0", split: "dev", sealed: false,
+        passages: [completionPassage], positions: []
+    )
+    var modelCalls80 = 0
+    let model80: V2ModelQuerier = { _, _, _ in
+        modelCalls80 += 1
+        return V2ModelQueryResponse(suffix: "тование", metrics: nil, latencyMS: 80.0, modelID: "qwen3-0.6b-base")
+    }
+    let modelReport = PredictionV2Harness.evaluateDataset(
+        completionDataset, index: index, next: next, morphology: nil,
+        speed: .ms400, config: V2PolicyConfig(mode: .legacyModel), readyTimeMS: 1.0, modelQuerier: model80
+    )
+    let modelSummary = modelReport.passageSummaries.first(where: { $0.group == "all" })!
+    check(modelSummary.modelAttempts > 0 && modelSummary.modelAttempts <= modelCalls80,
+          "summary modelAttempts must report started calls (simulated + ideal both invoke querier: \(modelCalls80)), got \(modelSummary.modelAttempts)")
+    check(modelSummary.missedModelDeadlines == 0 && modelSummary.debounceMisses == 0,
+          "slow 400ms cadence with 80ms model must have no deadline/debounce misses, got missed=\(modelSummary.missedModelDeadlines) debounce=\(modelSummary.debounceMisses)")
+    check(modelSummary.missedModelDeadlineRatePercent != nil && approx(modelSummary.missedModelDeadlineRatePercent, 0.0),
+          "zero missed deadlines with attempts should report 0% rate, got \(String(describing: modelSummary.missedModelDeadlineRatePercent))")
+    check(modelSummary.simCliP95MS != nil && modelSummary.simCliP95MS! >= 79 && modelSummary.simCliP95MS! < 200,
+          "lookup-only p95 should be ~80ms model latency, got \(String(describing: modelSummary.simCliP95MS))")
+    check(modelSummary.simKeyToVisibleP95MS != nil && modelSummary.simKeyToVisibleP95MS! >= 199 && modelSummary.simKeyToVisibleP95MS! < 400,
+          "key-to-visible p95 should include 120ms debounce + 80ms model, got \(String(describing: modelSummary.simKeyToVisibleP95MS))")
+    check(modelSummary.editorMeasuredP95MS == nil, "editorMeasuredP95MS must remain nil")
+
+    // 3. Slow model (450ms) at 200ms cadence: typing interrupts in-flight model -> separate missed model
+    //    deadlines from debounce misses in the report summary.
+    var modelCalls450 = 0
+    let model450: V2ModelQuerier = { _, _, _ in
+        modelCalls450 += 1
+        return V2ModelQueryResponse(suffix: "тование", metrics: nil, latencyMS: 450.0, modelID: "qwen3-0.6b-base")
+    }
+    let slowReport = PredictionV2Harness.evaluateDataset(
+        completionDataset, index: index, next: next, morphology: nil,
+        speed: .ms200, config: V2PolicyConfig(mode: .legacyModel), readyTimeMS: 1.0, modelQuerier: model450
+    )
+    let slowSummary = slowReport.passageSummaries.first(where: { $0.group == "all" })!
+    check(slowSummary.modelAttempts > 0 && slowSummary.modelAttempts <= modelCalls450,
+          "slow model attempts must report started calls (simulated + ideal both invoke querier: \(modelCalls450)), got \(slowSummary.modelAttempts)")
+    check(slowSummary.missedModelDeadlines > 0 && slowSummary.missedModelDeadlines <= slowSummary.modelAttempts,
+          "slow model at 200ms cadence must report in-flight model misses, got \(slowSummary.missedModelDeadlines)/\(slowSummary.modelAttempts)")
+    check(slowSummary.debounceMisses == 0,
+          "200ms cadence must not be misclassified as debounce misses, got \(slowSummary.debounceMisses)")
+    check(slowSummary.missedModelDeadlineRatePercent != nil && slowSummary.missedModelDeadlineRatePercent! > 0,
+          "missed model deadline rate must be reported when misses occur")
+    let missedRate = 100 * Double(slowSummary.missedModelDeadlines) / Double(slowSummary.modelAttempts)
+    check(abs((slowSummary.missedModelDeadlineRatePercent ?? -1) - missedRate) < 0.0001,
+          "missed model deadline rate must use model attempts as denominator, expected \(missedRate)")
+
+    // 4. Backwards-compatible decoding of a pre-4.6 V2PassageSummary JSON (new keys absent).
+    let legacyJSON = """
+    {
+      "group": "all",
+      "speed": "200ms",
+      "passages": 1,
+      "targetChars": 100,
+      "shown": 2,
+      "accepted": 1,
+      "skippedSpans": 0,
+      "netSavings": 5,
+      "netSavingsPer100Shows": 250.0,
+      "simNetSavingsPer1000Chars": 50.0,
+      "idealNetSavingsPer1000Chars": 75.0,
+      "simCliP50MS": 1.0,
+      "simCliP95MS": 2.0,
+      "simCliP99MS": 3.0,
+      "editorMeasuredP95MS": null,
+      "lateRatePercent": 10.0,
+      "cancelRatePercent": 5.0,
+      "usableBeforeNextKeyRatePercent": 50.0,
+      "visibleReplacements": 0,
+      "avgStableDisplayMS": 40.0,
+      "flickerReappearances": 0,
+      "repeatShows": 0
+    }
+    """
+    let decoded = try JSONDecoder().decode(V2PassageSummary.self, from: Data(legacyJSON.utf8))
+    check(decoded.group == "all" && approx(decoded.simCliP95MS, 2.0) && approx(decoded.lateRatePercent, 10.0),
+          "legacy summary fields must decode unchanged")
+    check(decoded.modelAttempts == 0 && decoded.missedModelDeadlines == 0 && decoded.debounceMisses == 0,
+          "missing timing counters must default to 0 for legacy reports")
+    check(decoded.missedModelDeadlineRatePercent == nil && decoded.debounceMissRatePercent == nil,
+          "missing timing rates must default to nil for legacy reports")
+    check(decoded.simKeyToVisibleP50MS == nil && decoded.simKeyToVisibleP95MS == nil && decoded.simKeyToVisibleP99MS == nil,
+          "missing key-to-visible percentiles must default to nil for legacy reports")
+}
+
 @main
 enum HarnessTestsRunner {
     static func main() {
@@ -1086,7 +1366,10 @@ enum HarnessTestsRunner {
             try testHit3InvariantAndMRRReferenceMath()
             try testHybridAndLegacyModelPoliciesAndCadences()
             testStabilityMetricsAndStrongDictImmediate()
-            print("Task 1.4 + Stage 2 + Stage 4 + Stage 4.5 harness TDD tests: all 15 suites passed")
+            testSimulatedModelAttemptReportedAtStart()
+            testSimulatedTimingSeparatesDebounceAndModelDeadlines()
+            try testSimulatedKeyToVisibleSummaryMetricsAndDecoding()
+            print("Task 1.4 + Stage 2 + Stage 4 + Stage 4.5 + Stage 4.6 harness TDD tests: all 18 suites passed")
         } catch {
             fputs("FAIL: \(error)\n", stderr)
             exit(1)

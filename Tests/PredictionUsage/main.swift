@@ -559,11 +559,13 @@ do {
             "KEYBOOP_PREDICTION_EXPERIMENT_ID": "ab-exp-45"
         ]
     )
-    precondition(cfg.policyMode == "unifiedRanker" && cfg.experimentID == "ab-exp-45" && cfg.algorithmVersion == "stage4.5")
+    precondition(cfg.policyMode == "unified-ranker" && cfg.experimentID == "ab-exp-45" && cfg.algorithmVersion == "stage4.6")
 
     // 2. Application Support isolation: dev & custom experimental bundle IDs NEVER touch production "Keyboop".
     precondition(PredictionUsageStore.appSupportFolderName(bundleID: "ru.keyboop.app", environment: [:]) == "Keyboop")
     precondition(PredictionUsageStore.appSupportFolderName(bundleID: "ru.keyboop.app.dev", environment: [:]) == "Keyboop-Dev")
+    precondition(PredictionUsageStore.appSupportFolderName(bundleID: "ru.keyboop.app.stage46",
+        environment: ["KEYBOOP_DATA_DIR_NAME": "Keyboop"]) == "Keyboop-ru.keyboop.app.stage46")
     precondition(PredictionUsageStore.appSupportFolderName(bundleID: "ru.keyboop.app.exp1", environment: [:]) == "Keyboop-ru.keyboop.app.exp1")
 
     // 3. Per-1,000-char denominator (typed + accepted - undone) and stability metrics (replacements, staleIgnored, cancels)
@@ -611,4 +613,245 @@ do {
     let v1Rows = try PredictionUsageStore.read(isoDir.appendingPathComponent(PredictionUsageStore.filename))
     precondition(v1Rows.count == 1 && v1Rows[0].ru.shown == 2 && v1Rows[0].ru.accepted == 2 && v1Rows[0].ru.undone == 1)
     print("PASS: Stage 4.5 Section 14 telemetry profile, per-1k-char denominator, stability metrics & A/B isolation")
+}
+
+// MARK: - Stage 4.6: Effective experiment config, aliases, model resolution & per-period isolation
+do {
+    let suiteName = "KeyboopStage46ConfigTests." + UUID().uuidString
+    let cfgDefaults = UserDefaults(suiteName: suiteName)!
+    defer { cfgDefaults.removePersistentDomain(forName: suiteName) }
+
+    // Old and new launch-parameter spellings resolve to the same profile and canonical policy.
+    precondition(Telemetry.ExperimentProfile.resolve(defaults: cfgDefaults, environment: [
+        "KEYBOOP_PREDICTION_POLICY_MODE": "unified-ranker"
+    ]) == .unifiedRanker)
+    precondition(Telemetry.ExperimentProfile.resolve(defaults: cfgDefaults, environment: [
+        "KEYBOOP_PREDICTION_POLICY_MODE": "unifiedRanker"
+    ]) == .unifiedRanker)
+    precondition(Telemetry.ExperimentProfile.resolve(defaults: cfgDefaults, environment: [
+        "KEYBOOP_PREDICTION_POLICY_MODE": "weighted-confidence"
+    ]) == .weightedConfidence)
+    precondition(Telemetry.ExperimentProfile.resolve(defaults: cfgDefaults, environment: [
+        "KEYBOOP_PREDICTION_POLICY_MODE": "hybrid-s2comp-s4next"
+    ]).rawValue == "hybrid-s2comp-s4next")
+    precondition(Telemetry.ExperimentProfile.resolve(defaults: cfgDefaults, environment: [
+        "KEYBOOP_PREDICTION_POLICY_MODE": "unknown-mode"
+    ]) == .baseline062)
+
+    let oldSpelling = Telemetry.ExperimentConfigSnapshot.resolve(defaults: cfgDefaults, environment: [
+        "KEYBOOP_PREDICTION_POLICY_MODE": "unifiedRanker",
+        "KEYBOOP_PREDICTION_EXPERIMENT_ID": "ab-exp-46"
+    ])
+    let newSpelling = Telemetry.ExperimentConfigSnapshot.resolve(defaults: cfgDefaults, environment: [
+        "KEYBOOP_PREDICTION_POLICY_MODE": "unified-ranker",
+        "KEYBOOP_PREDICTION_EXPERIMENT_ID": "ab-exp-46"
+    ])
+    precondition(oldSpelling == newSpelling && newSpelling.policyMode == "unified-ranker")
+    let hybridCfg = Telemetry.ExperimentConfigSnapshot.resolve(defaults: cfgDefaults, environment: [
+        "KEYBOOP_PREDICTION_POLICY_MODE": "hybrid-s2comp-s4next"
+    ])
+    precondition(hybridCfg.policyMode == "hybrid-s2comp-s4next")
+    let guarded = Telemetry.ExperimentConfigSnapshot.resolve(defaults: cfgDefaults, environment: [:],
+        bundleID: "ru.keyboop.app.stage46")
+    precondition(guarded.algorithmVersion == "stage4.6-pilot" && guarded.policyMode == "legacy")
+    precondition(Telemetry.ExperimentConfigSnapshot.resolve(defaults: cfgDefaults, environment: [
+        "KEYBOOP_PREDICTION_POLICY_MODE": "hybridS2CompS4Next"
+    ]) == hybridCfg)
+    precondition(Telemetry.ExperimentProfile.resolve(defaults: cfgDefaults, environment: [
+        "KEYBOOP_PREDICTION_POLICY_MODE": "unified-ranker-nomorph"
+    ]) == .baseline062)
+    let unknownCfg = Telemetry.ExperimentConfigSnapshot.resolve(defaults: cfgDefaults, environment: [
+        "KEYBOOP_PREDICTION_POLICY_MODE": "future-unknown-mode"
+    ])
+    precondition(unknownCfg.policyMode == "legacy"
+                 && unknownCfg.confidenceProfileID == "legacy-qwen3-0.6b-base")
+
+    // Effective default model is qwen3-0.6b-base; qwen3-1.7b-base and its verified GGUF hash are recognized.
+    let defaultModelCfg = Telemetry.ExperimentConfigSnapshot.resolve(defaults: cfgDefaults, environment: [
+        "KEYBOOP_PREDICTION_POLICY_MODE": "unified-ranker"
+    ])
+    precondition(defaultModelCfg.confidenceProfileID == "calibrated-qwen3-0.6b-base")
+    cfgDefaults.set(true, forKey: "predictiveLocalModelEnabled")
+    let defaultEnabledCfg = Telemetry.ExperimentConfigSnapshot.resolve(defaults: cfgDefaults, environment: [
+        "KEYBOOP_PREDICTION_POLICY_MODE": "unified-ranker"
+    ])
+    precondition(defaultEnabledCfg.modelCategory == .builtInQwen3_0_6B)
+
+    cfgDefaults.set("qwen3-1.7b-base", forKey: "predictionModelID")
+    let qwen17Cfg = Telemetry.ExperimentConfigSnapshot.resolve(defaults: cfgDefaults, environment: [
+        "KEYBOOP_PREDICTION_POLICY_MODE": "unified-ranker"
+    ])
+    precondition(qwen17Cfg.confidenceProfileID == "calibrated-qwen3-1.7b-base"
+                 && qwen17Cfg.modelCategory.rawValue == "qwen3-1.7b-base")
+
+    let qwen17Hash = "gguf-97a4219d3e85be6c7912825393612737b9ec8236e5de02f93132d9c4a4ac9aa9"
+    cfgDefaults.set(qwen17Hash, forKey: "predictionModelID")
+    let qwen17HashCfg = Telemetry.ExperimentConfigSnapshot.resolve(defaults: cfgDefaults, environment: [
+        "KEYBOOP_PREDICTION_POLICY_MODE": "unified-ranker"
+    ])
+    precondition(qwen17HashCfg.confidenceProfileID == "calibrated-qwen3-1.7b-base"
+                 && qwen17HashCfg.modelCategory.rawValue == "qwen3-1.7b-base")
+    let qwen17HashData = try JSONEncoder().encode(qwen17HashCfg)
+    precondition(!String(decoding: qwen17HashData, as: UTF8.self).contains("97a4219d"),
+                 "recognized model hash must not be persisted verbatim")
+
+    // External server enabled forces legacy profile/policy regardless of requested experiment mode.
+    cfgDefaults.set(true, forKey: "predictionExternalServer")
+    precondition(Telemetry.ExperimentProfile.resolve(defaults: cfgDefaults, environment: [
+        "KEYBOOP_PREDICTION_POLICY_MODE": "unifiedRanker"
+    ]) == .baseline062)
+    let externalCfg = Telemetry.ExperimentConfigSnapshot.resolve(defaults: cfgDefaults, environment: [
+        "KEYBOOP_PREDICTION_POLICY_MODE": "hybrid-s2comp-s4next"
+    ])
+    precondition(externalCfg.policyMode == "legacy"
+                 && externalCfg.confidenceProfileID == "legacy-baseline"
+                 && externalCfg.modelCategory == .externalServer)
+    print("PASS: Stage 4.6 profile aliases, unknown/external fallback and model recognition")
+}
+
+// Persist effective ExperimentConfigSnapshot per period and split same-binary periods on
+// experiment id / model / policy switches while keeping undo routing and aggregate privacy.
+do {
+    let suiteName = "KeyboopStage46PeriodTests." + UUID().uuidString
+    let periodDefaults = UserDefaults(suiteName: suiteName)!
+    defer { periodDefaults.removePersistentDomain(forName: suiteName) }
+
+    let sepDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: sepDir) }
+    let sepBuild = Usage.Build(id: "stage46-build", version: "0.6.2")
+    let sentinel = "SENTINEL_STAGE46_SECRET_TEXT_42"
+    let qwen17Hash = "gguf-97a4219d3e85be6c7912825393612737b9ec8236e5de02f93132d9c4a4ac9aa9"
+    let emptyEnv: [String: String] = [:]
+
+    func configure(experiment: String, model: String, policy: String) {
+        periodDefaults.set(experiment, forKey: "keyboop.local.predictionExperimentID")
+        periodDefaults.set(model, forKey: "predictionModelID")
+        periodDefaults.set(policy, forKey: "keyboop.local.predictionPolicyMode")
+        periodDefaults.set(true, forKey: "predictiveLocalModelEnabled")
+    }
+
+    // Period A: exp-A, default model, unified ranker.
+    configure(experiment: "exp-A", model: "qwen3-0.6b-base", policy: "unified-ranker")
+    let cfgA = Telemetry.ExperimentConfigSnapshot.resolve(defaults: periodDefaults, environment: emptyEnv)
+    let storeA = PredictionUsageStore(directory: sepDir, build: sepBuild,
+                                      defaults: periodDefaults, environment: emptyEnv)
+    let trackerA = Telemetry.SessionTracker(store: storeA)
+    let oppA = trackerA.beginOpportunity(task: .completion, trigger: .auto, language: .ru,
+                                         profile: .unifiedRanker, model: .builtInQwen3_0_6B, keyUptime: 10.0)
+    precondition(trackerA.recordShow(correlationID: oppA, language: .ru, task: .completion, trigger: .auto,
+                                     attribution: Telemetry.Source.attribute([.frequencyDict])!,
+                                     displayedSuffix: sentinel, shownUptime: 10.05, v1Language: .ru))
+    let tokenA = trackerA.recordAcceptConfirmed(correlationID: oppA, saved: 4,
+                                                acceptedUptime: 10.2, v1Language: .ru)
+    precondition(tokenA != nil)
+
+    // Period B: reopens the SAME binary with a different experiment id and model (verified GGUF hash alias).
+    configure(experiment: "exp-B", model: qwen17Hash, policy: "unified-ranker")
+    let cfgB = Telemetry.ExperimentConfigSnapshot.resolve(defaults: periodDefaults, environment: emptyEnv)
+    let storeB = PredictionUsageStore(directory: sepDir, build: sepBuild,
+                                      defaults: periodDefaults, environment: emptyEnv)
+    let trackerB = Telemetry.SessionTracker(store: storeB)
+    let oppB = trackerB.beginOpportunity(task: .nextWord, trigger: .auto, language: .en,
+                                         profile: .unifiedRanker, model: .builtInQwen3_1_7B, keyUptime: 20.0)
+    precondition(trackerB.recordShow(correlationID: oppB, language: .en, task: .nextWord, trigger: .auto,
+                                     attribution: Telemetry.Source.attribute([.nextWordPhrases])!,
+                                     displayedSuffix: "answer", shownUptime: 20.05, v1Language: .en))
+
+    // Undo from period A arrives after period B started: it must amend period A, not period B.
+    precondition(trackerA.recordUndo(token: tokenA!, undoUptime: 10.5))
+    _ = waitSnapshot(storeA)
+    _ = waitSnapshot(storeB)
+    var sepSnap = waitSnapshot(storeB)
+    precondition(sepSnap.builds.count == 2)
+    precondition(sepSnap.builds[0].id == "stage46-build#2" && sepSnap.builds[1].id == sepBuild.id)
+    precondition(sepSnap.builds[0].ru == Usage.Counts() && sepSnap.builds[0].en.shown == 1)
+    precondition(sepSnap.builds[1].ru.shown == 1 && sepSnap.builds[1].ru.accepted == 1
+                 && sepSnap.builds[1].ru.undone == 1 && sepSnap.builds[1].ru.saved == 0)
+    guard case let .available(periodA) = sepSnap.breakdown(for: sepBuild.id),
+          case let .available(periodB) = sepSnap.breakdown(for: "\(sepBuild.id)#2") else {
+        fatalError("Both switched experiment periods must be available")
+    }
+    precondition(periodA.experimentConfig == cfgA && cfgA.experimentID == "exp-A"
+                 && cfgA.policyMode == "unified-ranker"
+                 && cfgA.confidenceProfileID == "calibrated-qwen3-0.6b-base")
+    precondition(periodB.experimentConfig == cfgB && cfgB.experimentID == "exp-B"
+                 && cfgB.policyMode == "unified-ranker"
+                 && cfgB.confidenceProfileID == "calibrated-qwen3-1.7b-base"
+                 && cfgB.modelCategory == .builtInQwen3_1_7B)
+    precondition(periodA.totals().shown == 1 && periodA.totals().accepted == 1
+                 && periodA.totals().undone == 1 && periodA.totals().saved == 0)
+    precondition(periodB.totals().shown == 1 && periodB.totals().accepted == 0)
+    precondition(periodB.slices.first(where: { $0.metrics.shown == 1 })?.key.profile == .baseline062,
+                 "English fallback should report its actual policy in the shown slice")
+
+    // Period C: same experiment id and model, policy switch only -> third distinct period.
+    configure(experiment: "exp-B", model: qwen17Hash, policy: "hybrid-s2comp-s4next")
+    let cfgC = Telemetry.ExperimentConfigSnapshot.resolve(defaults: periodDefaults, environment: emptyEnv)
+    precondition(cfgC.policyMode == "hybrid-s2comp-s4next" && cfgC.experimentID == "exp-B")
+    let storeC = PredictionUsageStore(directory: sepDir, build: sepBuild,
+                                      defaults: periodDefaults, environment: emptyEnv)
+    let trackerC = Telemetry.SessionTracker(store: storeC)
+    let oppC = trackerC.beginOpportunity(task: .completion, trigger: .auto, language: .ru,
+                                         profile: .hybridS2CompS4Next, model: .builtInQwen3_1_7B, keyUptime: 30.0)
+    precondition(trackerC.recordShow(correlationID: oppC, language: .ru, task: .completion, trigger: .auto,
+                                     attribution: Telemetry.Source.attribute([.localModel])!,
+                                     displayedSuffix: sentinel, shownUptime: 30.05, v1Language: .ru))
+    sepSnap = waitSnapshot(storeC)
+    precondition(sepSnap.builds.count == 3)
+    precondition(sepSnap.builds[0].id == "stage46-build#3" && sepSnap.builds[0].ru.shown == 1)
+    guard case let .available(periodC) = sepSnap.breakdown(for: "stage46-build#3") else {
+        fatalError("Policy-switch period must be available")
+    }
+    precondition(periodC.experimentConfig == cfgC && periodC.totals().shown == 1)
+    guard case let .available(periodBAfter) = sepSnap.breakdown(for: "stage46-build#2") else {
+        fatalError("Earlier experiment period must stay unchanged")
+    }
+    precondition(periodBAfter.experimentConfig == cfgB && periodBAfter.totals().shown == 1
+                 && periodBAfter.v1EN.shown == 1)
+
+    // Reopening the same binary with the same effective config resumes period C; no fourth period.
+    let storeC2 = PredictionUsageStore(directory: sepDir, build: sepBuild,
+                                       defaults: periodDefaults, environment: emptyEnv)
+    let trackerC2 = Telemetry.SessionTracker(store: storeC2)
+    let oppC2 = trackerC2.beginOpportunity(task: .completion, trigger: .auto, language: .ru,
+                                           profile: .hybridS2CompS4Next, model: .builtInQwen3_1_7B, keyUptime: 31.0)
+    precondition(trackerC2.recordShow(correlationID: oppC2, language: .ru, task: .completion, trigger: .auto,
+                                      attribution: Telemetry.Source.attribute([.localModel])!,
+                                      displayedSuffix: sentinel, shownUptime: 31.05, v1Language: .ru))
+    sepSnap = waitSnapshot(storeC2)
+    precondition(sepSnap.builds.count == 3 && sepSnap.builds[0].id == "stage46-build#3"
+                 && sepSnap.builds[0].ru.shown == 2)
+    guard case let .available(periodCResumed) = sepSnap.breakdown(for: "stage46-build#3") else {
+        fatalError("Resumed period must be available")
+    }
+    precondition(periodCResumed.experimentConfig == cfgC && periodCResumed.totals().shown == 2)
+    let mixed = trackerC2.beginOpportunity(task: .nextWord, trigger: .auto, language: .other,
+        profile: .hybridS2CompS4Next, model: .none, keyUptime: 32.0)
+    trackerC2.recordUnshownOutcome(.noCandidate, correlationID: mixed, isLate: false, language: .mixed)
+    guard case let .available(updatedC) = waitSnapshot(storeC2).breakdown(for: "stage46-build#3") else {
+        fatalError("Lost hybrid period")
+    }
+    precondition(updatedC.slices.contains { $0.key.language == .mixed && $0.key.profile == .baseline062 },
+                 "Unshown mixed input must use the legacy fallback")
+    precondition(updatedC.slices.contains { $0.key.task == .completion && $0.key.profile == .weightedConfidence },
+                 "Hybrid completion must identify Stage 2 in its slice")
+
+    // Aggregate privacy: no raw suggestion text, and the recognized model hash never appears verbatim.
+    let savedFiles = try FileManager.default.contentsOfDirectory(at: sepDir, includingPropertiesForKeys: nil)
+    for file in savedFiles where file.pathExtension == "json" {
+        let raw = String(decoding: try Data(contentsOf: file), as: UTF8.self)
+        precondition(!raw.contains(sentinel), "PRIVACY VIOLATION: raw text leaked into \(file.lastPathComponent)")
+        precondition(!raw.contains("97a4219d"), "PRIVACY VIOLATION: model hash leaked into \(file.lastPathComponent)")
+    }
+    let v1JSON = try JSONSerialization.jsonObject(
+        with: Data(contentsOf: sepDir.appendingPathComponent(PredictionUsageStore.filename))) as! [[String: Any]]
+    precondition(v1JSON.allSatisfy { Set($0.keys) == ["id", "version", "ru", "en"] })
+
+    // Old telemetry format without experimentConfig stays readable.
+    let oldTelemetry = Data(#"{"schemaVersion":1,"periods":[{"periodID":"old-format","version":"0.6.1","incomplete":false,"v1RU":{"shown":1,"accepted":0,"undone":0,"saved":0,"requests":0,"cycles":0},"v1EN":{"shown":0,"accepted":0,"undone":0,"saved":0,"requests":0,"cycles":0},"slices":[],"crossSourceAccepts":[]}]}"#.utf8)
+    let oldURL = sepDir.appendingPathComponent("old-telemetry.json")
+    try oldTelemetry.write(to: oldURL)
+    let oldArchive = try PredictionUsageStore.readTelemetry(oldURL)
+    precondition(oldArchive.periods.count == 1 && oldArchive.periods[0].experimentConfig == nil)
+    print("PASS: Stage 4.6 per-period config persistence, A/B/C separation, undo routing and privacy")
 }

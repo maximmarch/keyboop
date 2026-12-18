@@ -1089,6 +1089,7 @@ struct V2PolicyOverrides: Equatable, Hashable, Codable {
 
 struct V2PolicyConfig: Equatable, Hashable, Codable {
     var mode: V2Policy = .baseline
+    var pilotSafety = false
     var modelID: String? = nil
     var global: V2PolicyOverrides = V2PolicyOverrides()
     var ru: V2PolicyOverrides = V2PolicyOverrides()
@@ -1306,6 +1307,7 @@ struct TypingSessionSimulator {
     private struct PendingLookup {
         var requestID: UInt64
         var debounceDeadlineMS: Double
+        var triggeredAtMS: Double
         var typedAheadUTF16: Int
         var trigger: PredictionDecision.Trigger
         var computeStartedAtMS: Double?
@@ -1335,11 +1337,16 @@ struct TypingSessionSimulator {
     private(set) var visibleSinceMS: Double?
     private(set) var ledger = V2NetSavingsLedger()
     private(set) var lookupLatenciesMS: [Double] = []
+    private(set) var keyToVisibleLatenciesMS: [Double] = []
     private(set) var totalOpportunities = 0
     private(set) var lateCount = 0
+    private(set) var debounceMissCount = 0
+    private(set) var missedModelDeadlineCount = 0
     private(set) var totalRequests = 0
     private(set) var cancelledCount = 0
-    private(set) var modelQueryCount = 0
+    private(set) var modelAttemptCount = 0
+    /// Backwards-compatible alias: model attempts are counted when started, not when delivered.
+    var modelQueryCount: Int { modelAttemptCount }
     private(set) var visibleReplacements = 0
     private(set) var flickerReappearances = 0
     private(set) var usableBeforeNextKeyCount = 0
@@ -1436,6 +1443,9 @@ struct TypingSessionSimulator {
             guard canStart else { return }
             let step = resolveCurrent(trigger: current.trigger, requestID: current.requestID, startMS: startBoundary)
             let lookupMS = step.totalLookupMS
+            if step.didStartModelQuery {
+                modelAttemptCount += 1
+            }
             current.computeStartedAtMS = startBoundary
             current.readyAtMS = startBoundary + lookupMS + latencyStack.postComputeOverheadMS
             current.resolvedStep = step
@@ -1444,14 +1454,12 @@ struct TypingSessionSimulator {
         guard let readyAt = current.readyAtMS, let step = current.resolvedStep else { return }
         let ready = strictlyBefore ? (readyAt < nowMS) : (readyAt <= nowMS)
         guard ready else { return }
+        let triggeredAtMS = current.triggeredAtMS
         pending = nil
-        if step.wouldQueryModel {
-            modelQueryCount += 1
-        }
-        deliverResolvedStep(step, requestID: current.requestID, readyAtMS: readyAt)
+        deliverResolvedStep(step, requestID: current.requestID, readyAtMS: readyAt, triggeredAtMS: triggeredAtMS)
     }
 
-    private mutating func deliverResolvedStep(_ step: PredictionV2Harness.ResolvedStep, requestID: UInt64, readyAtMS: Double) {
+    private mutating func deliverResolvedStep(_ step: PredictionV2Harness.ResolvedStep, requestID: UInt64, readyAtMS: Double, triggeredAtMS: Double) {
         let prevVisibleFirstWord = visibleSuggestion.map { PredictionPhrase.firstChunk($0) }
         var shownSuffix: String? = nil
 
@@ -1510,6 +1518,7 @@ struct TypingSessionSimulator {
             }
             visibleSuggestion = suffix
             visibleSinceMS = readyAtMS
+            keyToVisibleLatenciesMS.append(max(0.0, readyAtMS - triggeredAtMS))
             usableBeforeNextKeyCount += 1
             ledger.recordShow()
         }
@@ -1539,6 +1548,16 @@ struct TypingSessionSimulator {
             // 2. Keystroke arrived before the pending lookup completed -> pre-key opportunity was late.
             totalOpportunities += 1
             lateCount += 1
+            if active.computeStartedAtMS == nil {
+                debounceMissCount += 1
+            } else if let startedAt = active.computeStartedAtMS,
+                      let step = active.resolvedStep,
+                      step.didStartModelQuery,
+                      nowMS < startedAt + step.fastLookupMS + step.modelLatencyMS {
+                // Only keys arriving while the started model query itself is still pending count here;
+                // late keys after the model finished (e.g. during display overhead) stay in lateCount only.
+                missedModelDeadlineCount += 1
+            }
             buffer.append(ch)
             let text = String(ch)
             let absorbable = (text == " " || ch.isLetter) && !secureField
@@ -1546,6 +1565,7 @@ struct TypingSessionSimulator {
             if absorbable {
                 active.typedAheadUTF16 += text.utf16.count
                 active.trigger = (ch == " " || ch == "\u{00A0}") ? .nextWord : .completion(useContext: true)
+                active.triggeredAtMS = nowMS
                 if active.computeStartedAtMS != nil {
                     // Key arrived while lookup was in-flight: matches WordCompletion's 15ms follow-up retry.
                     nextRequestID += 1
@@ -1558,6 +1578,9 @@ struct TypingSessionSimulator {
                 } else if nowMS >= active.debounceDeadlineMS + latencyStack.preComputeOverheadMS {
                     // Exact boundary (nowMS == debounceDeadlineMS): debounce fires now on updated buffer.
                     let step = resolveCurrent(trigger: active.trigger, requestID: active.requestID, startMS: nowMS)
+                    if step.didStartModelQuery {
+                        modelAttemptCount += 1
+                    }
                     active.computeStartedAtMS = nowMS
                     active.readyAtMS = nowMS + step.totalLookupMS + latencyStack.postComputeOverheadMS
                     active.resolvedStep = step
@@ -1680,7 +1703,7 @@ struct TypingSessionSimulator {
         totalOpportunities += 1
         nextRequestID += 1
         pending = PendingLookup(requestID: nextRequestID, debounceDeadlineMS: nowMS + delayMS,
-                                typedAheadUTF16: 0, trigger: trigger)
+                                triggeredAtMS: nowMS, typedAheadUTF16: 0, trigger: trigger)
     }
 
     private mutating func resolveCurrent(trigger: PredictionDecision.Trigger, requestID: UInt64, startMS: Double) -> PredictionV2Harness.ResolvedStep {
@@ -1711,8 +1734,12 @@ struct V2PassageReplayResult: Codable {
     let skippedSpans: Int
     let ledger: V2NetSavingsLedger
     let lookupLatenciesMS: [Double]
+    let keyToVisibleLatenciesMS: [Double]
     let totalOpportunities: Int
     let lateCount: Int
+    let debounceMisses: Int
+    let missedModelDeadlines: Int
+    let modelAttempts: Int
     let totalRequests: Int
     let cancelledCount: Int
     let visibleReplacements: Int
@@ -1720,6 +1747,93 @@ struct V2PassageReplayResult: Codable {
     let usableBeforeNextKeyCount: Int
     let repeatShows: Int
     let avgStableDisplayMS: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case sequenceID, language, domain, targetChars, accepted, skippedSpans, ledger
+        case lookupLatenciesMS, keyToVisibleLatenciesMS, totalOpportunities, lateCount
+        case debounceMisses, missedModelDeadlines, modelAttempts
+        case totalRequests, cancelledCount, visibleReplacements, flickerReappearances
+        case usableBeforeNextKeyCount, repeatShows, avgStableDisplayMS
+    }
+
+    init(sequenceID: String, language: String, domain: String, targetChars: Int, accepted: Int,
+         skippedSpans: Int, ledger: V2NetSavingsLedger, lookupLatenciesMS: [Double],
+         totalOpportunities: Int, lateCount: Int, totalRequests: Int, cancelledCount: Int,
+         visibleReplacements: Int, flickerReappearances: Int, usableBeforeNextKeyCount: Int,
+         repeatShows: Int, avgStableDisplayMS: Double?, keyToVisibleLatenciesMS: [Double] = [],
+         debounceMisses: Int = 0, missedModelDeadlines: Int = 0, modelAttempts: Int = 0) {
+        self.sequenceID = sequenceID
+        self.language = language
+        self.domain = domain
+        self.targetChars = targetChars
+        self.accepted = accepted
+        self.skippedSpans = skippedSpans
+        self.ledger = ledger
+        self.lookupLatenciesMS = lookupLatenciesMS
+        self.keyToVisibleLatenciesMS = keyToVisibleLatenciesMS
+        self.totalOpportunities = totalOpportunities
+        self.lateCount = lateCount
+        self.debounceMisses = debounceMisses
+        self.missedModelDeadlines = missedModelDeadlines
+        self.modelAttempts = modelAttempts
+        self.totalRequests = totalRequests
+        self.cancelledCount = cancelledCount
+        self.visibleReplacements = visibleReplacements
+        self.flickerReappearances = flickerReappearances
+        self.usableBeforeNextKeyCount = usableBeforeNextKeyCount
+        self.repeatShows = repeatShows
+        self.avgStableDisplayMS = avgStableDisplayMS
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sequenceID = try c.decode(String.self, forKey: .sequenceID)
+        language = try c.decode(String.self, forKey: .language)
+        domain = try c.decode(String.self, forKey: .domain)
+        targetChars = try c.decode(Int.self, forKey: .targetChars)
+        accepted = try c.decode(Int.self, forKey: .accepted)
+        skippedSpans = try c.decode(Int.self, forKey: .skippedSpans)
+        ledger = try c.decode(V2NetSavingsLedger.self, forKey: .ledger)
+        lookupLatenciesMS = try c.decodeIfPresent([Double].self, forKey: .lookupLatenciesMS) ?? []
+        keyToVisibleLatenciesMS = try c.decodeIfPresent([Double].self, forKey: .keyToVisibleLatenciesMS) ?? []
+        totalOpportunities = try c.decodeIfPresent(Int.self, forKey: .totalOpportunities) ?? 0
+        lateCount = try c.decodeIfPresent(Int.self, forKey: .lateCount) ?? 0
+        debounceMisses = try c.decodeIfPresent(Int.self, forKey: .debounceMisses) ?? 0
+        missedModelDeadlines = try c.decodeIfPresent(Int.self, forKey: .missedModelDeadlines) ?? 0
+        modelAttempts = try c.decodeIfPresent(Int.self, forKey: .modelAttempts) ?? 0
+        totalRequests = try c.decodeIfPresent(Int.self, forKey: .totalRequests) ?? 0
+        cancelledCount = try c.decodeIfPresent(Int.self, forKey: .cancelledCount) ?? 0
+        visibleReplacements = try c.decodeIfPresent(Int.self, forKey: .visibleReplacements) ?? 0
+        flickerReappearances = try c.decodeIfPresent(Int.self, forKey: .flickerReappearances) ?? 0
+        usableBeforeNextKeyCount = try c.decodeIfPresent(Int.self, forKey: .usableBeforeNextKeyCount) ?? 0
+        repeatShows = try c.decodeIfPresent(Int.self, forKey: .repeatShows) ?? 0
+        avgStableDisplayMS = try c.decodeIfPresent(Double.self, forKey: .avgStableDisplayMS)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(sequenceID, forKey: .sequenceID)
+        try c.encode(language, forKey: .language)
+        try c.encode(domain, forKey: .domain)
+        try c.encode(targetChars, forKey: .targetChars)
+        try c.encode(accepted, forKey: .accepted)
+        try c.encode(skippedSpans, forKey: .skippedSpans)
+        try c.encode(ledger, forKey: .ledger)
+        try c.encode(lookupLatenciesMS, forKey: .lookupLatenciesMS)
+        try c.encode(keyToVisibleLatenciesMS, forKey: .keyToVisibleLatenciesMS)
+        try c.encode(totalOpportunities, forKey: .totalOpportunities)
+        try c.encode(lateCount, forKey: .lateCount)
+        try c.encode(debounceMisses, forKey: .debounceMisses)
+        try c.encode(missedModelDeadlines, forKey: .missedModelDeadlines)
+        try c.encode(modelAttempts, forKey: .modelAttempts)
+        try c.encode(totalRequests, forKey: .totalRequests)
+        try c.encode(cancelledCount, forKey: .cancelledCount)
+        try c.encode(visibleReplacements, forKey: .visibleReplacements)
+        try c.encode(flickerReappearances, forKey: .flickerReappearances)
+        try c.encode(usableBeforeNextKeyCount, forKey: .usableBeforeNextKeyCount)
+        try c.encode(repeatShows, forKey: .repeatShows)
+        try c.encode(avgStableDisplayMS, forKey: .avgStableDisplayMS)
+    }
 }
 
 enum V2SequentialReplay {
@@ -1744,6 +1858,7 @@ enum V2SequentialReplay {
             var latencies: [Double] = []
             var totalOpportunities = 0
             var totalRequests = 0
+            var modelAttempts = 0
             var usableBeforeNextKey = 0
             var caret = 0
             var buffer = ""
@@ -1764,6 +1879,7 @@ enum V2SequentialReplay {
                     modelQuerier: modelQuerier
                 )
                 latencies.append(step.totalLookupMS)
+                if step.didStartModelQuery { modelAttempts += 1 }
                 if let fastResult = step.unifiedEval?.rankResult, let baseCtx = step.unifiedEval?.rankContext {
                     let fastT = stabilizer.beginFastEvaluation(
                         requestID: reqID, nowMS: Double(reqID) * 1000.0,
@@ -1859,7 +1975,8 @@ enum V2SequentialReplay {
                                          totalRequests: totalRequests, cancelledCount: 0,
                                          visibleReplacements: 0, flickerReappearances: 0,
                                          usableBeforeNextKeyCount: usableBeforeNextKey, repeatShows: 0,
-                                         avgStableDisplayMS: nil)
+                                         avgStableDisplayMS: nil, keyToVisibleLatenciesMS: [],
+                                         debounceMisses: 0, missedModelDeadlines: 0, modelAttempts: modelAttempts)
         }
 
         var sim = TypingSessionSimulator(index: index, next: next, morphology: morphology, config: config, modelQuerier: modelQuerier)
@@ -1904,7 +2021,11 @@ enum V2SequentialReplay {
                                      flickerReappearances: sim.flickerReappearances,
                                      usableBeforeNextKeyCount: sim.usableBeforeNextKeyCount,
                                      repeatShows: sim.repeatShows,
-                                     avgStableDisplayMS: sim.avgStableDisplayMS)
+                                     avgStableDisplayMS: sim.avgStableDisplayMS,
+                                     keyToVisibleLatenciesMS: sim.keyToVisibleLatenciesMS,
+                                     debounceMisses: sim.debounceMissCount,
+                                     missedModelDeadlines: sim.missedModelDeadlineCount,
+                                     modelAttempts: sim.modelAttemptCount)
     }
 
     private static func countSkippedPositions(_ positions: [V2Position], acceptedRanges: [(start: Int, end: Int)]) -> Int {
@@ -2184,6 +2305,138 @@ struct V2PassageSummary: Codable {
     let avgStableDisplayMS: Double?
     let flickerReappearances: Int
     let repeatShows: Int
+    let modelAttempts: Int
+    let debounceMisses: Int
+    let missedModelDeadlines: Int
+    /// Share of total lookup opportunities whose key arrived before debounce fired.
+    let debounceMissRatePercent: Double?
+    /// Share of started model queries still in flight at the next key.
+    let missedModelDeadlineRatePercent: Double?
+    let simKeyToVisibleP50MS: Double?
+    let simKeyToVisibleP95MS: Double?
+    let simKeyToVisibleP99MS: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case group, speed, passages, targetChars, shown, accepted, skippedSpans, netSavings
+        case netSavingsPer100Shows, simNetSavingsPer1000Chars, idealNetSavingsPer1000Chars
+        case simCliP50MS, simCliP95MS, simCliP99MS, editorMeasuredP95MS
+        case lateRatePercent, cancelRatePercent, usableBeforeNextKeyRatePercent
+        case visibleReplacements, avgStableDisplayMS, flickerReappearances, repeatShows
+        case modelAttempts, debounceMisses, missedModelDeadlines
+        case debounceMissRatePercent, missedModelDeadlineRatePercent
+        case simKeyToVisibleP50MS, simKeyToVisibleP95MS, simKeyToVisibleP99MS
+    }
+
+    init(group: String, speed: String, passages: Int, targetChars: Int, shown: Int, accepted: Int,
+         skippedSpans: Int, netSavings: Int, netSavingsPer100Shows: Double?,
+         simNetSavingsPer1000Chars: Double?, idealNetSavingsPer1000Chars: Double?,
+         simCliP50MS: Double?, simCliP95MS: Double?, simCliP99MS: Double?,
+         editorMeasuredP95MS: Double?, lateRatePercent: Double?, cancelRatePercent: Double?,
+         usableBeforeNextKeyRatePercent: Double? = nil, visibleReplacements: Int = 0,
+         avgStableDisplayMS: Double? = nil, flickerReappearances: Int = 0, repeatShows: Int = 0,
+         modelAttempts: Int = 0, debounceMisses: Int = 0, missedModelDeadlines: Int = 0,
+         debounceMissRatePercent: Double? = nil, missedModelDeadlineRatePercent: Double? = nil,
+         simKeyToVisibleP50MS: Double? = nil, simKeyToVisibleP95MS: Double? = nil,
+         simKeyToVisibleP99MS: Double? = nil) {
+        self.group = group
+        self.speed = speed
+        self.passages = passages
+        self.targetChars = targetChars
+        self.shown = shown
+        self.accepted = accepted
+        self.skippedSpans = skippedSpans
+        self.netSavings = netSavings
+        self.netSavingsPer100Shows = netSavingsPer100Shows
+        self.simNetSavingsPer1000Chars = simNetSavingsPer1000Chars
+        self.idealNetSavingsPer1000Chars = idealNetSavingsPer1000Chars
+        self.simCliP50MS = simCliP50MS
+        self.simCliP95MS = simCliP95MS
+        self.simCliP99MS = simCliP99MS
+        self.editorMeasuredP95MS = editorMeasuredP95MS
+        self.lateRatePercent = lateRatePercent
+        self.cancelRatePercent = cancelRatePercent
+        self.usableBeforeNextKeyRatePercent = usableBeforeNextKeyRatePercent
+        self.visibleReplacements = visibleReplacements
+        self.avgStableDisplayMS = avgStableDisplayMS
+        self.flickerReappearances = flickerReappearances
+        self.repeatShows = repeatShows
+        self.modelAttempts = modelAttempts
+        self.debounceMisses = debounceMisses
+        self.missedModelDeadlines = missedModelDeadlines
+        self.debounceMissRatePercent = debounceMissRatePercent
+        self.missedModelDeadlineRatePercent = missedModelDeadlineRatePercent
+        self.simKeyToVisibleP50MS = simKeyToVisibleP50MS
+        self.simKeyToVisibleP95MS = simKeyToVisibleP95MS
+        self.simKeyToVisibleP99MS = simKeyToVisibleP99MS
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        group = try c.decode(String.self, forKey: .group)
+        speed = try c.decode(String.self, forKey: .speed)
+        passages = try c.decode(Int.self, forKey: .passages)
+        targetChars = try c.decode(Int.self, forKey: .targetChars)
+        shown = try c.decode(Int.self, forKey: .shown)
+        accepted = try c.decode(Int.self, forKey: .accepted)
+        skippedSpans = try c.decode(Int.self, forKey: .skippedSpans)
+        netSavings = try c.decode(Int.self, forKey: .netSavings)
+        netSavingsPer100Shows = try c.decodeIfPresent(Double.self, forKey: .netSavingsPer100Shows)
+        simNetSavingsPer1000Chars = try c.decodeIfPresent(Double.self, forKey: .simNetSavingsPer1000Chars)
+        idealNetSavingsPer1000Chars = try c.decodeIfPresent(Double.self, forKey: .idealNetSavingsPer1000Chars)
+        simCliP50MS = try c.decodeIfPresent(Double.self, forKey: .simCliP50MS)
+        simCliP95MS = try c.decodeIfPresent(Double.self, forKey: .simCliP95MS)
+        simCliP99MS = try c.decodeIfPresent(Double.self, forKey: .simCliP99MS)
+        editorMeasuredP95MS = try c.decodeIfPresent(Double.self, forKey: .editorMeasuredP95MS)
+        lateRatePercent = try c.decodeIfPresent(Double.self, forKey: .lateRatePercent)
+        cancelRatePercent = try c.decodeIfPresent(Double.self, forKey: .cancelRatePercent)
+        usableBeforeNextKeyRatePercent = try c.decodeIfPresent(Double.self, forKey: .usableBeforeNextKeyRatePercent)
+        visibleReplacements = try c.decodeIfPresent(Int.self, forKey: .visibleReplacements) ?? 0
+        avgStableDisplayMS = try c.decodeIfPresent(Double.self, forKey: .avgStableDisplayMS)
+        flickerReappearances = try c.decodeIfPresent(Int.self, forKey: .flickerReappearances) ?? 0
+        repeatShows = try c.decodeIfPresent(Int.self, forKey: .repeatShows) ?? 0
+        modelAttempts = try c.decodeIfPresent(Int.self, forKey: .modelAttempts) ?? 0
+        debounceMisses = try c.decodeIfPresent(Int.self, forKey: .debounceMisses) ?? 0
+        missedModelDeadlines = try c.decodeIfPresent(Int.self, forKey: .missedModelDeadlines) ?? 0
+        debounceMissRatePercent = try c.decodeIfPresent(Double.self, forKey: .debounceMissRatePercent)
+        missedModelDeadlineRatePercent = try c.decodeIfPresent(Double.self, forKey: .missedModelDeadlineRatePercent)
+        simKeyToVisibleP50MS = try c.decodeIfPresent(Double.self, forKey: .simKeyToVisibleP50MS)
+        simKeyToVisibleP95MS = try c.decodeIfPresent(Double.self, forKey: .simKeyToVisibleP95MS)
+        simKeyToVisibleP99MS = try c.decodeIfPresent(Double.self, forKey: .simKeyToVisibleP99MS)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(group, forKey: .group)
+        try c.encode(speed, forKey: .speed)
+        try c.encode(passages, forKey: .passages)
+        try c.encode(targetChars, forKey: .targetChars)
+        try c.encode(shown, forKey: .shown)
+        try c.encode(accepted, forKey: .accepted)
+        try c.encode(skippedSpans, forKey: .skippedSpans)
+        try c.encode(netSavings, forKey: .netSavings)
+        try c.encode(netSavingsPer100Shows, forKey: .netSavingsPer100Shows)
+        try c.encode(simNetSavingsPer1000Chars, forKey: .simNetSavingsPer1000Chars)
+        try c.encode(idealNetSavingsPer1000Chars, forKey: .idealNetSavingsPer1000Chars)
+        try c.encode(simCliP50MS, forKey: .simCliP50MS)
+        try c.encode(simCliP95MS, forKey: .simCliP95MS)
+        try c.encode(simCliP99MS, forKey: .simCliP99MS)
+        try c.encode(editorMeasuredP95MS, forKey: .editorMeasuredP95MS)
+        try c.encode(lateRatePercent, forKey: .lateRatePercent)
+        try c.encode(cancelRatePercent, forKey: .cancelRatePercent)
+        try c.encode(usableBeforeNextKeyRatePercent, forKey: .usableBeforeNextKeyRatePercent)
+        try c.encode(visibleReplacements, forKey: .visibleReplacements)
+        try c.encode(avgStableDisplayMS, forKey: .avgStableDisplayMS)
+        try c.encode(flickerReappearances, forKey: .flickerReappearances)
+        try c.encode(repeatShows, forKey: .repeatShows)
+        try c.encode(modelAttempts, forKey: .modelAttempts)
+        try c.encode(debounceMisses, forKey: .debounceMisses)
+        try c.encode(missedModelDeadlines, forKey: .missedModelDeadlines)
+        try c.encode(debounceMissRatePercent, forKey: .debounceMissRatePercent)
+        try c.encode(missedModelDeadlineRatePercent, forKey: .missedModelDeadlineRatePercent)
+        try c.encode(simKeyToVisibleP50MS, forKey: .simKeyToVisibleP50MS)
+        try c.encode(simKeyToVisibleP95MS, forKey: .simKeyToVisibleP95MS)
+        try c.encode(simKeyToVisibleP99MS, forKey: .simKeyToVisibleP99MS)
+    }
 }
 
 struct V2BenchmarkReport: Codable {
@@ -2245,6 +2498,7 @@ enum PredictionV2Harness {
         let manualTop3: [String]
         let fastLookupMS: Double
         let modelLatencyMS: Double
+        let didStartModelQuery: Bool
         var totalLookupMS: Double { fastLookupMS + modelLatencyMS }
 
         static func forbidden(reason: PredictionDecision.ForbidReason, fastLookupMS: Double) -> ResolvedStep {
@@ -2260,7 +2514,8 @@ enum PredictionV2Harness {
                 finalTop3: [],
                 manualTop3: [],
                 fastLookupMS: fastLookupMS,
-                modelLatencyMS: 0
+                modelLatencyMS: 0,
+                didStartModelQuery: false
             )
         }
     }
@@ -2324,7 +2579,7 @@ enum PredictionV2Harness {
         } else {
             allowModel = config.mode.defaultAllowLocalModel
         }
-        let guards = PredictionDecision.GuardContext(allowLocalModel: allowModel)
+        let guards = PredictionDecision.GuardContext(allowLocalModel: allowModel, pilotSafety: config.pilotSafety)
         let activePersonal = (useUnified && !decisionPolicy.rankerScoringConfig.enableHistory) ? nil : personal
         return PredictionDecision.evaluate(
             before: before, after: after, startsAtFieldStart: true,
@@ -2364,7 +2619,7 @@ enum PredictionV2Harness {
             let allowModel = (modelQuerier != nil) && decisionPolicy.rankerScoringConfig.enableCalibratedModel
             if allowModel { decisionPolicy.uncertaintyAction = .queryLocalModel }
             let activePersonal = decisionPolicy.rankerScoringConfig.enableHistory ? personal : nil
-            let guards = PredictionDecision.GuardContext(allowLocalModel: allowModel)
+            let guards = PredictionDecision.GuardContext(allowLocalModel: allowModel, pilotSafety: config.pilotSafety)
             let evaluated = PredictionDecision.evaluateUnified(
                 before: before, after: after, startsAtFieldStart: true,
                 trigger: trigger, index: index, next: next,
@@ -2402,6 +2657,7 @@ enum PredictionV2Harness {
         var wouldQueryModel = false
         var isStrongImmediate = false
         var modelLatencyMS = 0.0
+        var didStartModelQuery = false
 
         func mergeTop3(leading: String, existing: [String]) -> [String] {
             var out = [leading]
@@ -2435,6 +2691,7 @@ enum PredictionV2Harness {
                 wouldQueryModel = true
                 if config.mode == .legacyModel, let querier = modelQuerier, modelBudgetMS > 0 {
                     let query = PredictionDecision.ModelQuery(before: qBefore, prefix: qPrefix, contextWord: qContextWord)
+                    didStartModelQuery = true
                     let resp = querier(query, completing, modelBudgetMS)
                     modelLatencyMS = resp.latencyMS
                     if let modelSuffix = resp.suffix, !modelSuffix.isEmpty {
@@ -2471,6 +2728,7 @@ enum PredictionV2Harness {
                 if config.mode.supportsModelQuerier, decision.shouldQueryModel,
                    let query = info.modelQuery, let querier = modelQuerier {
                     if modelBudgetMS > 0 {
+                        didStartModelQuery = true
                         let resp = querier(query, completing, modelBudgetMS)
                         modelLatencyMS = resp.latencyMS
                         if let modelSuffix = resp.suffix, !modelSuffix.isEmpty {
@@ -2566,7 +2824,8 @@ enum PredictionV2Harness {
             finalTop3: finalTop3,
             manualTop3: manualTop3,
             fastLookupMS: fastLookupMS,
-            modelLatencyMS: modelLatencyMS
+            modelLatencyMS: modelLatencyMS,
+            didStartModelQuery: didStartModelQuery
         )
     }
 
@@ -2904,8 +3163,12 @@ enum PredictionV2Harness {
             var accepted = 0
             var skipped = 0
             var latencies: [Double] = []
+            var keyToVisibleLatencies: [Double] = []
             var opps = 0
             var lates = 0
+            var debounceMisses = 0
+            var missedModelDeadlines = 0
+            var modelAttempts = 0
             var reqs = 0
             var cancels = 0
             var usableBeforeNext = 0
@@ -2919,8 +3182,12 @@ enum PredictionV2Harness {
                 accepted += r.accepted
                 skipped += r.skippedSpans
                 latencies.append(contentsOf: r.lookupLatenciesMS)
+                keyToVisibleLatencies.append(contentsOf: r.keyToVisibleLatenciesMS)
                 opps += r.totalOpportunities
                 lates += r.lateCount
+                debounceMisses += r.debounceMisses
+                missedModelDeadlines += r.missedModelDeadlines
+                modelAttempts += r.modelAttempts
                 reqs += r.totalRequests
                 cancels += r.cancelledCount
                 usableBeforeNext += r.usableBeforeNextKeyCount
@@ -2959,7 +3226,16 @@ enum PredictionV2Harness {
                 visibleReplacements: visReplacements,
                 avgStableDisplayMS: avgStable,
                 flickerReappearances: flickers,
-                repeatShows: repeats
+                repeatShows: repeats,
+                modelAttempts: modelAttempts,
+                debounceMisses: debounceMisses,
+                missedModelDeadlines: missedModelDeadlines,
+                debounceMissRatePercent: opps > 0 ? 100.0 * Double(debounceMisses) / Double(opps) : nil,
+                missedModelDeadlineRatePercent: (speed != .ideal && modelAttempts > 0)
+                    ? 100.0 * Double(missedModelDeadlines) / Double(modelAttempts) : nil,
+                simKeyToVisibleP50MS: percentile(0.50, in: keyToVisibleLatencies),
+                simKeyToVisibleP95MS: percentile(0.95, in: keyToVisibleLatencies),
+                simKeyToVisibleP99MS: percentile(0.99, in: keyToVisibleLatencies)
             )
         }
 
@@ -2996,7 +3272,9 @@ enum PredictionV2Harness {
         guard data.isLoaded else { throw EvalError("Missing layout dictionaries") }
         let index = try CompletionVocabulary.index(words: data.wordsRu.union(data.wordsEn), resources: resources)
         let next: NextWordIndex
-        if config.mode.usesWeightedResource {
+        // The live app loads one index at startup, including for the pilot's
+        // legacy fallback. Preserve historical baseline resources outside the pilot.
+        if config.pilotSafety || config.mode.usesWeightedResource {
             next = try NextWordIndex.load(in: resources)
         } else {
             next = try JSONDecoder().decode(

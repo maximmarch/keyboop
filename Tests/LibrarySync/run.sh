@@ -15,7 +15,7 @@ trap 'rm -rf "$scratch"' EXIT
 } > "$scratch/Controls.swift"
 swiftc -swift-version 5 -module-cache-path "${KEYBOOP_MODULE_CACHE:-$scratch/modules}" \
     Sources/Keyboop/{PredictionSyncLedger,PredictionSync,PersonalPredictionStore,PredictionReferenceIndex,WordCompletionIndex}.swift \
-    Sources/Keyboop/{DynamicKeymap,Keymap,SnippetStore,SnippetTemplateParser,VoiceContextProfile,PersonalDictionary}.swift \
+    Sources/Keyboop/{DynamicKeymap,Keymap,SnippetStore,SnippetTemplateParser,VoiceContextProfile,PredictionStorage,PersonalDictionary}.swift \
     Sources/Keyboop/{TextSnippetStore,SnippetsEditor}.swift \
     Sources/Keyboop/LibrarySync*.swift Sources/Keyboop/L10n.swift Sources/Keyboop/PredictionSyncView.swift \
     "$scratch/Controls.swift" Tests/LibrarySync/main.swift -o "$scratch/tests"

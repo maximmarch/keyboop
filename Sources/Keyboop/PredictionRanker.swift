@@ -232,7 +232,7 @@ enum PredictionRanker {
             case "qwen3-0.6b-base":
                 return task == .completion ? 0.44 : 0.65
             case "qwen3-1.7b-base":
-                return task == .completion ? 0.57 : 0.54
+                return task == .completion ? 0.57 : 0.65
             case "qwen3.5-0.8b-base":
                 return task == .completion ? 0.35 : 0.55
             case "gemma-4-e2b-it":

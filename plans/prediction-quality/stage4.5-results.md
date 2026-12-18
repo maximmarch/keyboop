@@ -212,6 +212,8 @@ Generated via `Tests/PredictionEval/semantic_eval.py` (`seed=45003`, anonymized 
 
 ## 7. Isolated Experimental Build, A/B Pilot & Instant Rollback (§17)
 
+> Historical instructions only. The 4.5 binary did not resolve all the documented policy aliases or isolate all prediction stores. Use the [4.6 pilot procedure](stage4.6-results.md) for new measurements.
+
 - **Isolated Build Artifact:** `/tmp/keyboop-stage45-build/Keyboop-stage45.app`
   - `CFBundleIdentifier`: `ru.keyboop.app.stage45` (isolated data dir `~/Library/Application Support/Keyboop-ru.keyboop.app.stage45/`)
   - `/Applications/Keyboop.app` and `~/Library/Application Support/Keyboop/` are **completely untouched**.

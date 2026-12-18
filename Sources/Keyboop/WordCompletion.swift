@@ -133,6 +133,7 @@ final class WordCompletion {
         var telemetryLanguage: PredictionTelemetry.Language? = nil
         var telemetryCorrelationID: UInt64? = nil
         var readyUptime: TimeInterval? = nil
+        var usesUnifiedRanker: Bool = false
     }
 
     enum InvalidationReason {
@@ -158,7 +159,9 @@ final class WordCompletion {
         self.renderPreview = renderPreview
         self.policyProvider = policyProvider
     }
-    var policy: PredictionDecision.Policy { policyProvider() }
+    private func resolvedPolicy(for trigger: Trigger, before rawBefore: String) -> PredictionDecision.Policy {
+        policyProvider().resolved(for: trigger, before: rawBefore)
+    }
     private var accessibilityRequestedPID: pid_t?
     private lazy var localModel = PredictiveLocalModel()
     private var glossaryIndex = (text: "", index: PredictionReferenceIndex(glossary: ""))
@@ -622,13 +625,13 @@ final class WordCompletion {
         didObserveAllowedTyping = true
         tail.typed += characters
         guard let remainder = PredictionPhrase.remaining(tail.original.suffix, afterTyping: tail.typed) else {
-            if policy.mode == .unifiedRanker {
+            if tail.original.usesUnifiedRanker {
                 _ = stabilizer.invalidate(.divergentTyping)
             }
             telemetry.observeAllowedCharacter(characters, at: now)
             return false
         }
-        if policy.mode == .unifiedRanker {
+        if tail.original.usesUnifiedRanker {
             _ = stabilizer.handleTypedText(characters, nowMS: now * 1000.0)
         }
         if let oppID = tail.original.telemetryCorrelationID {
@@ -735,7 +738,8 @@ final class WordCompletion {
                                      task: Self.telemetryTask(for: displayed.trigger),
                                      trigger: activeOpportunityTrigger,
                                      attribution: attribution, displayedSuffix: visibleText,
-                                     shownUptime: shownAt, v1Language: v1Language)
+                                     shownUptime: shownAt, v1Language: v1Language,
+                                     inputLanguage: .classify(before: displayed.field.before))
             } else if let oppID = displayed.telemetryCorrelationID,
                       let attribution = displayed.telemetryAttribution {
                 let telLang = displayed.telemetryLanguage ?? PredictionTelemetry.Language.classify(
@@ -833,10 +837,12 @@ final class WordCompletion {
     private func prepareFollowingWord(for visible: Suggestion, request: WordCompletionRequest) {
         preparedNextWord = nil
         guard !visible.trigger.isInfill, AppSettings.shared.nextWordEnabled, !AppSettings.shared.predictionManualOnly else { return }
-        let currentPolicy = policy
+        let before = (visible.field.before + visible.displayedSuffix + " ").replacingOccurrences(of: "\u{00a0}", with: " ")
+        let resolved = resolvedPolicy(for: .nextWord, before: before)
+        let currentPolicy: PredictionDecision.Policy = PredictionRuntime.shared.routingSnapshot().usesExternalServer
+            ? .legacy : resolved
         worker.async { [weak self] in
             guard let self, !request.isCancelled else { return }
-            let before = (visible.field.before + visible.displayedSuffix + " ").replacingOccurrences(of: "\u{00a0}", with: " ")
             guard let word = PredictionDecision.prepareNextWord(
                 before: before,
                 startsAtFieldStart: visible.field.startsAtFieldStart,
@@ -936,7 +942,7 @@ final class WordCompletion {
                 current.field = field
                 current.choice = i
                 current.suffix = current.alternatives[i]
-                if self.policy.mode == .unifiedRanker {
+                if current.usesUnifiedRanker {
                     _ = self.stabilizer.handleManualCycle(alternatives: current.alternatives)
                 }
                 if i < current.alternativeSources.count {
@@ -1067,7 +1073,7 @@ final class WordCompletion {
                         }
                         candidate.suffix = suffix
                         candidate.binding = command?.binding ?? binding
-                        if self.policy.mode == .unifiedRanker,
+                        if candidate.usesUnifiedRanker,
                            let visible = self.suggestion,
                            !visible.trigger.isInfill {
                             // DisplayStabilizer strict invariant: late updates may ONLY extend the visible text
@@ -1181,7 +1187,7 @@ final class WordCompletion {
         guard let candidate = suggestion, isEligible(candidate.trigger), candidate.isCurrent,
               Self.keyboardLayoutID() == candidate.inputSource else { return false }
         if candidate.trigger.isInfill { return acceptInfill(candidate, finished: finished) }
-        if policy.mode == .unifiedRanker, stabilizer.visibleSuggestion != nil {
+        if candidate.usesUnifiedRanker, stabilizer.visibleSuggestion != nil {
             let ctxBinding = Self.stabilizerContextBinding(
                 field: candidate.field, binding: candidate.binding, dictionary: candidate.dictionaryContext
             )
@@ -1299,8 +1305,10 @@ final class WordCompletion {
         let task: PredictionTelemetry.Task = suggestion.map { Self.telemetryTask(for: $0.trigger) } ?? .completion
         let source: PredictionTelemetry.Source = suggestion?.telemetryAttribution?.primary ?? suggestion?.currentSource ?? .none
         let model: PredictionTelemetry.ModelCategory = suggestion?.modelCategory ?? .none
+        let inputLanguage = suggestion.map { PredictionTelemetry.Language.classify(before: $0.field.before) } ?? telLang
         let key = PredictionTelemetry.SliceKey(language: telLang, task: task, trigger: .manual,
-                                               source: source, profile: .current, model: model)
+                                               source: source, profile: .current.routed(language: inputLanguage, task: task),
+                                               model: model)
         PredictionUsageStore.shared.recordTelemetry(.manualRequest(key: key, count: count, v1Language: language))
     }
 
@@ -1382,9 +1390,10 @@ final class WordCompletion {
         let personalHistory = history()
         let refIndex = referenceIndex(for: references)
         let runtimeSnapshot = PredictionRuntime.shared.routingSnapshot()
-        let rawPolicy = self.policy
+        let rawPolicy = policyProvider()
         // Custom user servers MUST strictly retain legacy 0.6.2 request boundaries and context limits.
-        let currentPolicy = (useLocalModel && runtimeSnapshot.usesExternalServer) ? .legacy : rawPolicy
+        let currentPolicy = runtimeSnapshot.usesExternalServer
+            ? .legacy : rawPolicy.resolved(for: trigger, before: field.before)
         let guards = PredictionDecision.GuardContext(
             secureInput: IsSecureEventInputEnabled(),
             privateField: false,
@@ -1571,8 +1580,9 @@ final class WordCompletion {
         }
         let modelCat = Self.telemetryModelCategory(modelID: endpoint.modelID, hasAPIKey: true)
         let infillLang = PredictionTelemetry.Language.classify(before: field.before)
+        let infillPolicy = resolvedPolicy(for: .infill, before: field.before)
         let infillProfile = Self.resolveConfidenceProfile(
-            modelID: endpoint.modelID, policy: policy, trigger: .infill,
+            modelID: endpoint.modelID, policy: infillPolicy, trigger: .infill,
             language: infillLang, isManagedBuiltInLocalServer: endpoint.isManagedBuiltInLocalServer
         )
         let deadline = DispatchTime.now() + .milliseconds(PredictionDecision.modelBudgetMS)
@@ -1648,6 +1658,7 @@ final class WordCompletion {
             let primarySrc = computedAttr?.primary ?? Self.telemetrySource(for: choice.origin(for: trigger))
             var candidate = Suggestion(field: field, trigger: trigger, prefix: prefix, suffix: suffix, inputSource: source,
                                        replyContext: replyContext, dictionaryContext: dictionary, usesTerm: usesTerm)
+            candidate.usesUnifiedRanker = unifiedPolicy.mode == .unifiedRanker && unifiedEval != nil
             candidate.telemetryAttribution = computedAttr
             candidate.currentSource = primarySrc
             candidate.modelCategory = modelCategory
@@ -1868,12 +1879,13 @@ final class WordCompletion {
                     guard case let .reference(prefix, suffix, .personalDictionary) = term else { return nil }
                     return Suggestion(field: field, trigger: .completion(useContext: false), prefix: prefix,
                                       suffix: suffix, inputSource: candidate.inputSource, dictionaryContext: dictionary, usesTerm: true,
-                                      binding: candidate.binding)
+                                      binding: candidate.binding, usesUnifiedRanker: candidate.usesUnifiedRanker)
                 }
                 let prefix = field.before.reversed().prefix(while: { $0.isLetter }).reversed()
                 return Suggestion(field: field, trigger: candidate.trigger, prefix: String(prefix),
                                   suffix: remainder, inputSource: candidate.inputSource, replyContext: candidate.replyContext,
-                                  dictionaryContext: candidate.dictionaryContext, usesTerm: candidate.usesTerm, binding: candidate.binding)
+                                  dictionaryContext: candidate.dictionaryContext, usesTerm: candidate.usesTerm, binding: candidate.binding,
+                                  usesUnifiedRanker: candidate.usesUnifiedRanker)
             }
         }
         return nil

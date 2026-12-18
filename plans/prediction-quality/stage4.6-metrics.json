@@ -1,0 +1,272 @@
+{
+  "split": "v2/dev/ru",
+  "pilotSafety": true,
+  "blind": false,
+  "cadenceMS": 120,
+  "dataSHA256": {
+    "positions.json": "fc4e6fc38f2cd5ccc48791e41fb3bdf104bce9ccfd66f4c1f83e24f02b4e0a9e",
+    "passages.json": "7f23d3875db5e0ebc83dba44347658c7c2fa43de15d7183ed449da17c82eb624"
+  },
+  "calibration": {
+    "qwen3_06b": {
+      "completion": {
+        "n": 158,
+        "ece": 0.1893,
+        "brier": 0.2277
+      },
+      "next_word": {
+        "n": 172,
+        "ece": 0.0871,
+        "brier": 0.0831
+      }
+    },
+    "qwen3_17b": {
+      "completion": {
+        "n": 163,
+        "ece": 0.2149,
+        "brier": 0.2444
+      },
+      "next_word": {
+        "n": 177,
+        "ece": 0.0802,
+        "brier": 0.1253
+      }
+    }
+  },
+  "runs": [
+    {
+      "model": "qwen3-0.6b-base",
+      "policy": "legacy-model",
+      "positions": {
+        "totalPositions": 600,
+        "positives": 480,
+        "negatives": 120,
+        "negativesForbid": 44,
+        "extraShowsForbid": 0,
+        "forbidModelQueries": 0,
+        "top1Exact": 76,
+        "extraShowsPositiveMismatch": 302,
+        "extraShowsLowUtility": 42,
+        "precisionAmongShownPercent": 18.095238095238095,
+        "potentialSavedKeys": 244
+      },
+      "replay": {
+        "passages": 4,
+        "targetChars": 507,
+        "shown": 69,
+        "accepted": 15,
+        "simNetSavingsPer1000Chars": 86.78500986193293,
+        "simKeyToVisibleP95MS": 105.84749999999985,
+        "simCliP95MS": 84.26237499999999,
+        "debounceMisses": 210,
+        "modelAttempts": 31,
+        "missedModelDeadlines": 3,
+        "missedModelDeadlineRatePercent": 9.67741935483871,
+        "editorMeasuredP95MS": null
+      },
+      "completion": {
+        "exact": 57,
+        "shown": 159
+      },
+      "next_word": {
+        "exact": 19,
+        "shown": 219
+      }
+    },
+    {
+      "model": "qwen3-0.6b-base",
+      "policy": "unified",
+      "positions": {
+        "totalPositions": 600,
+        "positives": 480,
+        "negatives": 120,
+        "negativesForbid": 44,
+        "extraShowsForbid": 0,
+        "forbidModelQueries": 0,
+        "top1Exact": 52,
+        "extraShowsPositiveMismatch": 84,
+        "extraShowsLowUtility": 12,
+        "precisionAmongShownPercent": 35.13513513513514,
+        "potentialSavedKeys": 170
+      },
+      "replay": {
+        "passages": 4,
+        "targetChars": 507,
+        "shown": 41,
+        "accepted": 8,
+        "simNetSavingsPer1000Chars": 49.30966469428008,
+        "simKeyToVisibleP95MS": 16.14074999999866,
+        "simCliP95MS": 106.389083,
+        "debounceMisses": 217,
+        "modelAttempts": 58,
+        "missedModelDeadlines": 8,
+        "missedModelDeadlineRatePercent": 13.793103448275861,
+        "editorMeasuredP95MS": null
+      },
+      "completion": {
+        "exact": 41,
+        "shown": 113
+      },
+      "next_word": {
+        "exact": 11,
+        "shown": 23
+      }
+    },
+    {
+      "model": "qwen3-0.6b-base",
+      "policy": "hybrid-s2comp-s4next",
+      "positions": {
+        "totalPositions": 600,
+        "positives": 480,
+        "negatives": 120,
+        "negativesForbid": 44,
+        "extraShowsForbid": 0,
+        "forbidModelQueries": 0,
+        "top1Exact": 60,
+        "extraShowsPositiveMismatch": 86,
+        "extraShowsLowUtility": 6,
+        "precisionAmongShownPercent": 39.473684210526315,
+        "potentialSavedKeys": 194
+      },
+      "replay": {
+        "passages": 4,
+        "targetChars": 507,
+        "shown": 35,
+        "accepted": 14,
+        "simNetSavingsPer1000Chars": 104.53648915187377,
+        "simKeyToVisibleP95MS": 116.58916599999975,
+        "simCliP95MS": 97.970833,
+        "debounceMisses": 211,
+        "modelAttempts": 64,
+        "missedModelDeadlines": 5,
+        "missedModelDeadlineRatePercent": 7.8125,
+        "editorMeasuredP95MS": null
+      },
+      "completion": {
+        "exact": 49,
+        "shown": 123
+      },
+      "next_word": {
+        "exact": 11,
+        "shown": 23
+      }
+    },
+    {
+      "model": "qwen3-1.7b-base",
+      "policy": "legacy-model",
+      "positions": {
+        "totalPositions": 600,
+        "positives": 480,
+        "negatives": 120,
+        "negativesForbid": 44,
+        "extraShowsForbid": 0,
+        "forbidModelQueries": 0,
+        "top1Exact": 88,
+        "extraShowsPositiveMismatch": 304,
+        "extraShowsLowUtility": 42,
+        "precisionAmongShownPercent": 20.276497695852534,
+        "potentialSavedKeys": 307
+      },
+      "replay": {
+        "passages": 4,
+        "targetChars": 507,
+        "shown": 68,
+        "accepted": 9,
+        "simNetSavingsPer1000Chars": 49.30966469428008,
+        "simKeyToVisibleP95MS": 75.45287500000086,
+        "simCliP95MS": 159.28633399999998,
+        "debounceMisses": 207,
+        "modelAttempts": 35,
+        "missedModelDeadlines": 23,
+        "missedModelDeadlineRatePercent": 65.71428571428571,
+        "editorMeasuredP95MS": null
+      },
+      "completion": {
+        "exact": 63,
+        "shown": 169
+      },
+      "next_word": {
+        "exact": 25,
+        "shown": 223
+      }
+    },
+    {
+      "model": "qwen3-1.7b-base",
+      "policy": "unified",
+      "positions": {
+        "totalPositions": 600,
+        "positives": 480,
+        "negatives": 120,
+        "negativesForbid": 44,
+        "extraShowsForbid": 0,
+        "forbidModelQueries": 0,
+        "top1Exact": 58,
+        "extraShowsPositiveMismatch": 89,
+        "extraShowsLowUtility": 12,
+        "precisionAmongShownPercent": 36.477987421383645,
+        "potentialSavedKeys": 194
+      },
+      "replay": {
+        "passages": 4,
+        "targetChars": 507,
+        "shown": 42,
+        "accepted": 11,
+        "simNetSavingsPer1000Chars": 65.08875739644971,
+        "simKeyToVisibleP95MS": 15.701624999999694,
+        "simCliP95MS": 179.70495899999997,
+        "debounceMisses": 204,
+        "modelAttempts": 61,
+        "missedModelDeadlines": 27,
+        "missedModelDeadlineRatePercent": 44.26229508196721,
+        "editorMeasuredP95MS": null
+      },
+      "completion": {
+        "exact": 41,
+        "shown": 113
+      },
+      "next_word": {
+        "exact": 17,
+        "shown": 34
+      }
+    },
+    {
+      "model": "qwen3-1.7b-base",
+      "policy": "hybrid-s2comp-s4next",
+      "positions": {
+        "totalPositions": 600,
+        "positives": 480,
+        "negatives": 120,
+        "negativesForbid": 44,
+        "extraShowsForbid": 0,
+        "forbidModelQueries": 0,
+        "top1Exact": 72,
+        "extraShowsPositiveMismatch": 85,
+        "extraShowsLowUtility": 6,
+        "precisionAmongShownPercent": 44.171779141104295,
+        "potentialSavedKeys": 227
+      },
+      "replay": {
+        "passages": 4,
+        "targetChars": 507,
+        "shown": 27,
+        "accepted": 7,
+        "simNetSavingsPer1000Chars": 53.25443786982248,
+        "simKeyToVisibleP95MS": 95.85504100000071,
+        "simCliP95MS": 160.0545,
+        "debounceMisses": 214,
+        "modelAttempts": 69,
+        "missedModelDeadlines": 23,
+        "missedModelDeadlineRatePercent": 33.333333333333336,
+        "editorMeasuredP95MS": null
+      },
+      "completion": {
+        "exact": 55,
+        "shown": 123
+      },
+      "next_word": {
+        "exact": 17,
+        "shown": 34
+      }
+    }
+  ]
+}

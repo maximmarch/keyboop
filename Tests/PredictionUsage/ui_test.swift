@@ -112,7 +112,9 @@ struct PredictionUsageUITest {
         let richDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: richDir) }
         let richBuild = PredictionUsage.Build(id: "rich-ui", version: "0.6.2")
-        let richStore = PredictionUsageStore(directory: richDir, build: richBuild)
+        let richStore = PredictionUsageStore(directory: richDir, build: richBuild, environment: [
+            "KEYBOOP_PREDICTION_EXPERIMENT_ID": "pilot-A"
+        ])
         let richTracker = PredictionTelemetry.SessionTracker(store: richStore)
 
         let o1 = richTracker.beginOpportunity(task: .completion, trigger: .auto, language: .ru,
@@ -144,6 +146,7 @@ struct PredictionUsageUITest {
             }
             let strings = allVisibleStrings(in: view)
             precondition(strings.contains(L10n.t("usage.task.nextWord")))
+            precondition(strings.contains(where: { $0.contains("pilot-A") && $0.contains("legacy") }))
             precondition(strings.contains(L10n.t("usage.source.nextWordPhrases")))
             precondition(strings.contains("n=1"), "Explicit sample size must be visible")
             precondition(!strings.contains(L10n.t("usage.breakdown.unavailable")))
