@@ -387,20 +387,25 @@ do {
                         for entry in period.slices {
                             let k = entry.key
                             let m = entry.metrics
-                            let row = [
+                            // Keep the TSV sections separate to bound Swift's type inference.
+                            var row: [String] = [
                                 build.id, statusLabel, k.profile.rawValue, k.model.rawValue,
-                                k.language.rawValue, k.task.rawValue, k.trigger.rawValue, k.source.rawValue,
+                                k.language.rawValue, k.task.rawValue, k.trigger.rawValue, k.source.rawValue
+                            ]
+                            row.append(contentsOf: [
                                 String(m.shown), String(m.multiSourceAgreed),
                                 String(m.acceptedAsPrimary), String(m.acceptedAsAlternate), String(m.switchedAwayAccepted),
-                                String(m.unconfirmedAccepts), String(m.undone), String(m.saved), String(m.netSaved),
+                                String(m.unconfirmedAccepts), String(m.undone), String(m.saved), String(m.netSaved)
+                            ])
+                            row.append(contentsOf: [
                                 fmtMS(m.keyToFirstShow.p50MS), fmtMS(m.keyToFirstShow.p95MS), fmtMS(m.keyToFirstShow.p99MS),
-                                fmtMS(m.computeToReady.p95MS), fmtMS(m.timeToNextKey.p50MS), number(m.latePercent),
-                                String(m.outcome(.noCandidate)), String(m.outcome(.lowConfidence)),
-                                String(m.outcome(.timedOut)), String(m.outcome(.modelNotReady)),
-                                String(m.outcome(.typingCancelled)), String(m.outcome(.noRoom)),
-                                String(m.outcome(.dismissedEsc)), String(m.outcome(.manualTypedMatch)),
-                                String(m.outcome(.diverged)), String(m.outcome(.unknown))
+                                fmtMS(m.computeToReady.p95MS), fmtMS(m.timeToNextKey.p50MS), number(m.latePercent)
+                            ])
+                            let outcomes: [PredictionTelemetry.Outcome] = [
+                                .noCandidate, .lowConfidence, .timedOut, .modelNotReady, .typingCancelled,
+                                .noRoom, .dismissedEsc, .manualTypedMatch, .diverged, .unknown
                             ]
+                            row.append(contentsOf: outcomes.map { String(m.outcome($0)) })
                             print(row.joined(separator: "\t"))
                         }
                     }
