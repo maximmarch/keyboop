@@ -13,6 +13,20 @@ precondition(SageCorrectionText.validated("Сумма 50 рублей.", for: "�
 precondition(SageCorrectionText.validated("Имя\u{0000}", for: "Имя") == nil)
 print("SAGE correction: Russian text, formatting and protected fragments passed")
 
+func automaticResult(_ typed: String, _ answer: String) -> String {
+    guard let edit = SageCorrectionText.typingEdit(from: typed, to: answer, mode: .automatic) else { return typed }
+    return (typed as NSString).replacingCharacters(in: edit.range, with: edit.replacement)
+}
+for (text, answer) in [("Я хотел бы ", "Я хотел бы."), ("Хорошего", "Хорошего!"),
+                       ("До скорой ", "До скорой..."), ("Буду признателен за  ", "Буду признателен за?"),
+                       ("Давайте обсудим ", "Давайте обсудим…"), ("Я думаю ", "Я думаю,"),
+                       ("Как дела? ", "Как дела."), ("Уже готово. ", "Уже готово")] {
+    precondition(automaticResult(text, answer) == text, "automatic punctuation changed the open end")
+}
+precondition(automaticResult("Я думаю что это опичатка ", "Я думаю, что это опечатка.") == "Я думаю, что это опечатка ")
+precondition(automaticResult("Я думаю что это опичатка! ", "Я думаю, что это опечатка!") == "Я думаю, что это опечатка! ")
+precondition(SageCorrectionText.typingEdit(from: "Хорошего ", to: "Хорошего!", mode: .confirmation) != nil)
+
 let typed = "Старый текст. Я думаю что это опичатка. "
 let current = SageCorrectionText.typingRange(before: typed, startsAtFieldStart: true)!
 precondition((typed as NSString).substring(with: current) == "Я думаю что это опичатка. ")

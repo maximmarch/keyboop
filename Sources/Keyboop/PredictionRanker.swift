@@ -110,6 +110,17 @@ enum PredictionRanker {
         let latencyMS: Double?
         let profile: String?
 
+        // A one-nat gap means the selected opening token is at least
+        // e times as likely as the runner-up. Still require a grammatical
+        // match for the entire word at both admission and scoring.
+        var hasClearOpeningToken: Bool {
+            guard profile == "calibrated-qwen3-0.6b-base",
+                  let gap = marginOverSecond, gap.isFinite, gap >= 1,
+                  let p = lengthNormalizedProb, p >= 0.16,
+                  let weakest = minTokenProb, weakest >= 0.09 else { return false }
+            return true
+        }
+
         init(
             calibratedProbability: Double? = nil,
             logProbability: Double? = nil,
@@ -227,7 +238,7 @@ enum PredictionRanker {
             )
         }
 
-        private static func defaultThreshold(modelID: String?, task: Task) -> Double {
+        fileprivate static func defaultThreshold(modelID: String?, task: Task) -> Double {
             switch modelID {
             case "qwen3-0.6b-base":
                 return task == .completion ? 0.44 : 0.65
@@ -973,7 +984,7 @@ enum PredictionRanker {
             let freqFeat = cfg.enableFrequency ? cfg.wFrequency * PredictionRanker.frequencyFeature(c, poolMaxPrimary: maxPrimary, poolMaxAux: maxAux) : 0.0
             let corrFeat = cfg.enableMultiSourceCorroboration ? cfg.wMultiSourceCorroboration * PredictionRanker.corroborationFeature(c.sources) : 0.0
             let histFeat = cfg.enableHistory ? cfg.wHistory * PredictionRanker.historyFeature(c) : 0.0
-            let modFeat = cfg.enableCalibratedModel ? cfg.wCalibratedModel * PredictionRanker.calibratedModelFeature(c.modelScore) : 0.0
+            let modFeat = cfg.modelContribution(c, raw: PredictionRanker.calibratedModelFeature(c.modelScore))
             return ctxFeat + freqFeat + corrFeat + histFeat + modFeat
         }
     }
@@ -995,6 +1006,34 @@ enum PredictionRanker {
         var enableMultiSourceCorroboration: Bool = true
         var enableHistory: Bool = true
         var enableCalibratedModel: Bool = true
+
+        func modelContribution(_ candidate: Candidate, raw: Double,
+                               correspondenceSupport: @autoclosure () -> Bool = false) -> Double {
+            guard enableCalibratedModel else { return 0 }
+            guard candidate.task == .nextWord,
+                  let model = candidate.modelScore, model.profile == "calibrated-qwen3-0.6b-base",
+                  WordCompletionIndex.Language(word: candidate.firstWord) == .ru else {
+                return wCalibratedModel * raw
+            }
+            let weight = wCalibratedModel == Self.calibrated.wCalibratedModel ? 0.80 : wCalibratedModel
+            if !candidate.hasMultiSourceCorroboration {
+                let cutoff = ModelScore.defaultThreshold(modelID: "qwen3-0.6b-base", task: .nextWord)
+                guard let p = model.lengthNormalizedProb else { return 0 }
+                // Use the blended score too. Cyrillic words can have a weak
+                // first subtoken even when their geometric mean clears cutoff.
+                // Context can lift one word only to the evidence floor.
+                let supportedProbability = p >= 0.43 && raw >= 0.22 && (model.minTokenProb ?? 0) >= 0.07
+                if enableMorphology, supportedProbability || model.hasClearOpeningToken,
+                   candidate.fullForm == candidate.firstWord, correspondenceSupport() {
+                    // With both signals, a specific noun can outrank generic
+                    // preposition continuations without relaxing the margin.
+                    let floor = supportedProbability && model.hasClearOpeningToken ? 0.60 : 0.50
+                    return weight * max(raw, floor)
+                }
+                guard p >= cutoff else { return 0 }
+            }
+            return weight * raw
+        }
 
         static let `default` = ScoringConfiguration()
         /// Locked Stage 4 calibrated scoring weights (Task 4.3 on calibration.json).
@@ -1280,6 +1319,33 @@ enum PredictionRanker {
 
     // MARK: - Unified Ranking Entry Point
 
+    // A weak first token requires independent corpus or grammatical evidence.
+    // Check this before merging sources so that a rejected vote cannot give
+    // a history entry or an unrelated dictionary row a corroboration bonus.
+    private static func supportedVotes(_ rows: [RawCandidate], context: RankContext,
+                                       config: ScoringConfiguration, morphology: RussianMorphology?) -> [RawCandidate] {
+        guard context.task == .nextWord, rows.contains(where: { $0.modelScore != nil }) else { return rows }
+        return rows.filter { row in
+            guard row.sources == [.localModel], let model = row.modelScore,
+                  model.profile?.hasPrefix("calibrated-") == true,
+                  let probability = model.lengthNormalizedProb, probability < 0.22 else { return true }
+            guard config.enableCalibratedModel, config.enableMultiSourceCorroboration,
+                  config.enableContextSupport, model.profile == "calibrated-qwen3-0.6b-base",
+                  probability >= 0.075, let minimum = model.minTokenProb, minimum >= 0.035,
+                  row.fullForm.count >= 4, WordCompletionIndex.isWord(row.fullForm),
+                  WordCompletionIndex.Language(word: row.fullForm) == .ru,
+                  context.leftContextWords.count >= 2 else { return false }
+            if config.enableMorphology, model.hasClearOpeningToken,
+               morphology?.supportsCorrespondenceWord(row.fullForm, before: context.before) == true {
+                return true
+            }
+            return rows.contains { other in
+                other.sources == [.nextWordPhrases] && other.fullForm == row.fullForm
+                    && (other.contextSupport?.corpusFrequency ?? 0) >= 50
+            }
+        }
+    }
+
     static func rank(
         candidates rawCandidates: [RawCandidate],
         context: RankContext,
@@ -1300,7 +1366,8 @@ enum PredictionRanker {
             )
         }
 
-        let pool = CandidatePool.build(from: rawCandidates, context: context, config: poolConfig, morphology: morphology, scoringConfig: scoringConfig)
+        let votes = supportedVotes(rawCandidates, context: context, config: scoringConfig, morphology: morphology)
+        let pool = CandidatePool.build(from: votes, context: context, config: poolConfig, morphology: morphology, scoringConfig: scoringConfig)
         guard !pool.candidates.isEmpty else {
             return RankResult(
                 pool: pool,
@@ -1322,7 +1389,17 @@ enum PredictionRanker {
         for candidate in pool.candidates {
             let rawCtx = contextSupportFeature(candidate.contextSupport)
             let rawFreq = frequencyFeature(candidate, poolMaxPrimary: maxPrimary, poolMaxAux: maxAux)
-            let rawCorr = corroborationFeature(candidate.sources)
+            // Give full agreement credit when the exact single word also
+            // has substantial counts in the bundled phrase corpus.
+            let confirmed = context.task == .nextWord && scoringConfig.enableCalibratedModel
+                && scoringConfig.enableContextSupport && candidate.sources.contains(.nextWordPhrases)
+                && candidate.sources.contains(.localModel) && candidate.fullForm == candidate.firstWord
+                && candidate.modelScore?.profile == "calibrated-qwen3-0.6b-base"
+                && (candidate.modelScore?.lengthNormalizedProb ?? 0) >= 0.075
+                && (candidate.contextSupport?.corpusFrequency ?? 0) >= 50
+                && candidate.fullForm.count >= 4 && leftWords.count >= 2
+                && WordCompletionIndex.Language(word: candidate.firstWord) == .ru
+            let rawCorr = confirmed ? 1.0 : corroborationFeature(candidate.sources)
             let rawHist = historyFeature(candidate)
             let rawModel = calibratedModelFeature(candidate.modelScore)
 
@@ -1350,7 +1427,10 @@ enum PredictionRanker {
             let wFreq = scoringConfig.enableFrequency ? scoringConfig.wFrequency * rawFreq : 0.0
             let wCorr = scoringConfig.enableMultiSourceCorroboration ? scoringConfig.wMultiSourceCorroboration * rawCorr : 0.0
             let wHist = scoringConfig.enableHistory ? scoringConfig.wHistory * rawHist : 0.0
-            let wMod = scoringConfig.enableCalibratedModel ? scoringConfig.wCalibratedModel * rawModel : 0.0
+            let wMod = scoringConfig.modelContribution(candidate, raw: rawModel,
+                correspondenceSupport: morphology?.supportsCorrespondenceWord(
+                    candidate.firstWord, before: context.before
+                ) == true)
             let total = wCtx + wFreq + morphContribution + wCorr + wHist + wMod
 
             let breakdown = ScoreBreakdown(

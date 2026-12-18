@@ -1,5 +1,12 @@
 
 extension WordCompletion {
+    func panelHasImmediateTransitions() -> Bool {
+        _ = NSApplication.shared
+        displayOverlay(NSView(), frame: NSRect(x: -30000, y: -30000, width: 1, height: 1))
+        defer { invalidate() }
+        return overlay?.animationBehavior == NSWindow.AnimationBehavior.none
+    }
+
     var lookupActive: Bool { request != nil }
     var resultSettled: Bool { request == nil || (hasSuggestion && pendingCycles == 0 && queuedCommands == 0) }
     var currentSuffix: String? { suggestion?.displayedSuffix }

@@ -33,6 +33,9 @@ struct PredictionConnection: Equatable {
 }
 
 struct PredictionRoutingSnapshot: Equatable, Hashable, Sendable {
+    var needsLocalStart: Bool {
+        enabled && !usesExternalServer && !isManagedBuiltInLocalServer && modelID != nil
+    }
     let enabled: Bool
     let usesExternalServer: Bool
     let isManagedBuiltInLocalServer: Bool
@@ -146,7 +149,9 @@ final class PredictionRuntime {
     private lazy var infillClient = PredictiveLocalModel()
     private var idleTimer: DispatchSourceTimer?
     private var memoryPressure: DispatchSourceMemoryPressure?
-    private var underMemoryPressure = false
+    private var pressureLevel: DispatchSource.MemoryPressureEvent = .normal
+    private var underMemoryPressure: Bool { !pressureLevel.intersection([.warning, .critical]).isEmpty }
+    private var pressureCooldown = DispatchTime(uptimeNanoseconds: 0)
     private var healthRequest: URLSessionDataTask?
     private var retryAfter = DispatchTime.now()
 
@@ -174,12 +179,7 @@ final class PredictionRuntime {
         let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: queue)
         pressure.setEventHandler { [weak self] in
             guard let self, let status = self.memoryPressure?.data else { return }
-            self.underMemoryPressure = !status.intersection([.warning, .critical]).isEmpty
-            guard self.underMemoryPressure else { return }
-            self.retryAfter = .now() + .seconds(15)
-            guard self.process != nil else { return }
-            self.stopServer()
-            self.showStandby()
+            self.handleMemoryPressure(status, now: .now())
         }
         memoryPressure = pressure
         pressure.resume()
@@ -192,6 +192,19 @@ final class PredictionRuntime {
                   origin.directory == self.directory, let id = note.userInfo?["id"] as? String else { return }
             self.queue.async { self.refreshLibrary(changedID: id) }
         }
+    }
+
+    private func handleMemoryPressure(_ status: DispatchSource.MemoryPressureEvent, now: DispatchTime) {
+        // Repeated warnings must not keep extending the cooldown or evicting
+        // the small model every time a user resumes typing.
+        guard status != pressureLevel else { return }
+        pressureLevel = status
+        guard underMemoryPressure else { return }
+        pressureCooldown = now + .seconds(15)
+        restartAfterRetirement = false
+        guard process != nil else { return }
+        stopServer()
+        showStandby()
     }
 
     deinit {
@@ -293,6 +306,23 @@ final class PredictionRuntime {
                 )
             }
             return managedConnection()
+        }
+    }
+
+    // Wake without passing any field text. An unready server is never trusted
+    // for expanded routing. A subsequent lookup must acquire a new snapshot.
+    @discardableResult
+    func prepareForPrediction(ifCurrent snapshot: PredictionRoutingSnapshot) -> Bool {
+        queue.sync {
+            guard purpose == .prediction, snapshot.needsLocalStart,
+                  snapshot.generation == connectionGeneration, snapshot.modelID == selected.id,
+                  enabled, !external, download == nil, importStatus == nil else { return false }
+            if underMemoryPressure {
+                guard !pressureLevel.contains(.critical), selected.id == Self.defaultModel.id,
+                      selected.sha256 == Self.defaultModel.sha256 else { return false }
+            }
+            _ = managedConnection()
+            return process != nil || restartAfterRetirement
         }
     }
 
@@ -821,6 +851,10 @@ final class PredictionRuntime {
 
     private func startServer() {
         guard process == nil, enabled, !external, isInstalled else { return }
+        guard !pressureLevel.contains(.critical), DispatchTime.now() >= pressureCooldown else {
+            showStandby()
+            return
+        }
         if let retiring, retiring.isRunning {
             restartAfterRetirement = true
             update("starting")

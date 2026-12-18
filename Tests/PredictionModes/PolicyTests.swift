@@ -141,6 +141,44 @@ func runPolicyTests(check: (Bool, String) -> Void) {
     let weightedWait = PredictionDecision.Policy.weighted(uncertainty: .waitForLetters)
     let weightedModel = PredictionDecision.Policy.weighted(uncertainty: .queryLocalModel)
 
+    // An independently supported short ending should survive the length filter.
+    let greeting = WordCompletionIndex(words: ["привет","приводит","привести","спаси","спасибо"],
+        languageWeights: [.ru: .init(counts: ["привет": 200, "приводит": 90, "привести": 60, "спасибо": 200],
+                                     corroborating: ["привет": 180, "приводит": 10, "привести": 8])])
+    for input in ["прив", "Прив", "ПРИВ"] {
+        let result = PredictionDecision.evaluate(before: input, after: "", startsAtFieldStart: true,
+            trigger: .completion(useContext: true), index: greeting, next: nil, policy: weightedModel)
+        let wanted = input == "ПРИВ" ? "ЕТ" : "ет"
+        if case let .confident(item) = result {
+            check(item.suffix == wanted && !result.shouldQueryModel, "two-letter consensus completion " + input)
+            let query = result.systemQuery(before: input, startsAtFieldStart: true)!
+            check(query.gate(result, finding: .complete) == result,
+                  "both corpora confirm a short ending despite macOS accepting " + input)
+            check(query.gate(result, finding: .likelyTypo) == .forbid(.spellcheck),
+                  "short ending never overrides typo protection")
+            let ordinary = PredictionDecision.Decision.confident(.init(prefix: input, suffix: wanted,
+                source: .dictionary, corroborated: true))
+            check(query.gate(ordinary, finding: .complete) == .forbid(.spellcheck),
+                  "context alone cannot override a completed word")
+        } else { check(false, "two-letter consensus completion " + input) }
+    }
+    let closedWord = PredictionDecision.evaluate(before: "спаси", after: "", startsAtFieldStart: true,
+        trigger: .completion(useContext: true), index: greeting, next: nil, policy: weightedModel)
+    check(closedWord == .forbid(.completedWord), "preserve genuine short completed words")
+    let conflict = WordCompletionIndex(words: ["привет","приводит"], languageWeights: [
+        .ru: .init(counts: ["привет": 200,"приводит": 90], corroborating: ["привет": 2,"приводит": 80])])
+    let uncertain = PredictionDecision.evaluate(before: "прив", after: "", startsAtFieldStart: true,
+        trigger: .completion(useContext: true), index: conflict, next: nil, policy: weightedModel)
+    check(uncertain.shouldQueryModel, "a conflicting short completion cannot bypass uncertainty")
+
+    let inPhrase = PredictionDecision.evaluate(before: "Это прив", after: "", startsAtFieldStart: true,
+        trigger: .completion(useContext: true), index: greeting, next: nil, policy: weightedModel)
+    check(inPhrase.shouldQueryModel, "context may require a different ending than the standalone greeting")
+    let inflections = WordCompletionIndex(words: ["подготовка","подготовки"], languageWeights: [
+        .ru: .init(counts: ["подготовка": 200,"подготовки": 115], corroborating: ["подготовка": 100,"подготовки": 90])])
+    let inContext = PredictionDecision.evaluate(before: "План подгот", after: "", startsAtFieldStart: true,
+        trigger: .completion(useContext: true), index: inflections, next: nil, policy: weightedModel)
+    check(inContext.shouldQueryModel, "defer competing Russian inflections to the contextual model")
     // --- Test 1: Weak 1-word-only association NOT auto-shown under weighted policy (weighted & legacy table) ---
     let weakWeighted = PredictionDecision.evaluate(
         before: "Хочу более качественные ", after: "", startsAtFieldStart: true,

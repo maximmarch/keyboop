@@ -1,5 +1,18 @@
 import AppKit
 
+let bounds = CGRect(x: -1280, y: 30, width: 1280, height: 700)
+let nearRight = CGRect(x: -3, y: 700, width: 1, height: 15)
+let size = CGSize(width: 100, height: 25)
+guard let bubble = CaretLocator.suggestionBubble(caret: nearRight, size: size, visible: bounds),
+      bounds.contains(bubble), bubble.maxY < nearRight.minY else {
+    print("FAIL ordinary unnumbered suggestion must fit below caret at top-right edge"); exit(1)
+}
+let bottom = CGRect(x: -1278, y: 31, width: 1, height: 14)
+precondition(CaretLocator.suggestionBubble(caret: bottom, size: size, visible: bounds)!.minY > bottom.maxY)
+precondition(CaretLocator.suggestionBubble(caret: bottom, size: .init(width: 1800, height: 25), visible: bounds) == nil)
+precondition(CaretLocator.suggestionBubble(caret: bottom.offsetBy(dx: 1600, dy: 0), size: size, visible: bounds) == nil)
+print("PASS narrow-field fallback and offscreen guard")
+
 let viewport = CGRect(x: -1280, y: -30, width: 160, height: 60)
 let glyph = CGRect(x: -1260, y: -14, width: 7, height: 15)
 let leading = CGRect(x: glyph.minX, y: glyph.minY, width: 1, height: glyph.height)

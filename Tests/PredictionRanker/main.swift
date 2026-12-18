@@ -1318,6 +1318,129 @@ do {
     }
 }
 
+// The calibrated probability at the trained cutoff is 0.50. Do not
+// accidentally demand 0.40 / 0.55 again from a model that passed it.
+do {
+    func ranked(_ probability: Double, context: String = "Встретимся завтра ", corroborated: Bool = false,
+                model: String = "qwen3-0.6b-base") -> PredictionRanker.RankResult {
+        let score = PredictionRanker.ModelScore.calibrated(meanLogProb: log(probability), tokenCount: 1,
+            modelID: model, task: .nextWord, confidenceThreshold: 0.65, profile: "calibrated-" + model)
+        var rows = [makeNextWord(word: "утром", sources: [.localModel], modelScore: score)]
+        if corroborated { rows.append(makeNextWord(word: "утром")) }
+        return PredictionRanker.rank(candidates: rows,
+            context: .init(before: context, prefix: "", task: .nextWord),
+            poolConfig: .calibrated, scoringConfig: .calibrated, utilityPolicy: .calibrated)
+    }
+    check(ranked(0.69).decision.shownCandidate != nil, "RU Qwen 0.6B should not face an unintended second threshold")
+    check(ranked(0.40).decision.shownCandidate == nil, "weak uncorroborated output must abstain")
+    check(ranked(0.40, corroborated: true).decision.shownCandidate != nil, "rank agreement between phrase and model")
+    check(ranked(0.69, model: "qwen3-1.7b-base").decision.shownCandidate == nil, "other models keep their own calibration")
+}
+
+do {
+    var history = PersonalPredictionHistory()
+    for _ in 0..<3 {
+        history.record(PersonalPredictionObservation(word: "макет", context: ["завтра", "пришлю"])!)
+    }
+    func learned(_ before: String) -> String? {
+        let result = PredictionDecision.evaluateUnified(before: before, after: "", startsAtFieldStart: true,
+            trigger: .nextWord, index: WordCompletionIndex(words: ["пришлю"]), next: nil, personal: history)
+        return result.rankResult?.decision.shownCandidate?.candidate.firstWord
+    }
+    check(learned("Завтра пришлю ") == "макет", "repeated exact pair should pass Hybrid without a corpus entry")
+    check(learned("Сегодня пришлю ") == nil, "one-word rollup cannot override a longer context")
+
+    func offered(_ before: String, _ word: String, _ probability: Double, first: Double? = nil,
+                 model: String = "qwen3-0.6b-base", useMorph: Bool = true) -> Bool {
+        let score = PredictionRanker.ModelScore.calibrated(meanLogProb: log(probability),
+            firstContentTokenProb: first ?? probability, minTokenProb: first ?? probability,
+            tokenCount: first == nil ? 1 : 3, modelID: model, task: .nextWord,
+            confidenceThreshold: 0.65, profile: "calibrated-" + model)
+        let row = makeNextWord(word: word, sources: [.localModel], modelScore: score)
+        return PredictionRanker.rank(candidates: [row],
+            context: .init(before: before, prefix: "", task: .nextWord),
+            poolConfig: .calibrated, scoringConfig: .calibrated, utilityPolicy: .calibrated,
+            morphology: useMorph ? morph : nil).decision.shownCandidate != nil
+    }
+    check(offered("Я хотел бы ", "узнать", 0.46), "wish + infinitive")
+    check(offered("Мы хотели бы ", "обсудить", 0.51), "plural wish + another verb")
+    check(offered("Не могли бы вы ", "помочь", 0.64, first: 0.27), "request across subject")
+    check(offered("Не могли бы вы ", "помочь", 0.66, first: 0.27), "higher probability keeps supported word")
+    check(!offered("Я хотел\nбы ", "узнать", 0.54), "no cross-line support")
+    check(!offered("Я хотел бы ", "узнать больше", 0.54), "no support for unchecked extension")
+    check(offered("Отправляю вам ", "письмо", 0.49, first: 0.08), "transferred object")
+    check(offered("Я передам ему ", "документы", 0.54), "different recipient and verb")
+    check(!offered("Я хотел бы ", "вы", 0.55), "pronoun instead of infinitive")
+    check(!offered("Я хотел бы ", "узнать", 0.27), "weak token")
+    check(!offered("Я хотел бы ", "узнать", 0.54, first: 0.01), "implausible first token")
+    check(!offered("Я хотел бы ", "узнать", 0.54, useMorph: false), "missing morphology")
+    check(!offered("Я хотел бы ", "узнать", 0.54, model: "qwen3-1.7b-base"), "other model")
+    check(!offered("Я хотел. Бы ", "узнать", 0.54), "clause boundary")
+    check(!offered("Мы сказали бы ", "сделать", 0.54), "unrelated governor")
+    check(!offered("Отправляю вам ", "письма́", 0.49), "unknown form")
+    check(!offered("Отправляю вам ", "погоду", 0.49), "unrelated object")
+    check(!offered("Верю вам ", "письмо", 0.49), "unrelated verb")
+}
+
+// Exercise the shipped competing candidates, including high-frequency
+// finite verbs after a pronoun and function words after a recipient.
+do {
+    let resources = URL(fileURLWithPath: ProcessInfo.processInfo.environment["KEYBOOP_DATA_DIR"]
+        ?? "Sources/Keyboop/Resources")
+    let next = try NextWordIndex.load(in: resources)
+    for (text, word, probability, first, tokens) in [
+        ("Я хотел бы ", "узнать", 0.458, 0.458, 1),
+        ("Не могли бы вы ", "помочь", 0.644, 0.273, 3),
+        ("Отправляю вам ", "письмо", 0.50, 0.081, 4),
+    ] {
+        let score = PredictionRanker.ModelScore.calibrated(meanLogProb: log(probability),
+            firstContentTokenProb: first, minTokenProb: first, tokenCount: tokens,
+            modelID: "qwen3-0.6b-base", task: .nextWord, confidenceThreshold: 0.65,
+            profile: "calibrated-qwen3-0.6b-base")
+        let index = WordCompletionIndex(words: Set(text.lowercased().split(separator: " ").map(String.init)))
+        let result = PredictionDecision.evaluateUnified(before: text, after: "", startsAtFieldStart: true,
+            trigger: .nextWord, index: index, next: next, morphology: morph, modelCandidate: (word, score))
+        check(result.rankResult?.decision.shownCandidate?.candidate.firstWord == word,
+              "contextually supported word with bundled competitors: " + word)
+    }
+}
+
+// A low-probability first token can only confirm a real corpus entry.
+do {
+    let resources = URL(fileURLWithPath: ProcessInfo.processInfo.environment["KEYBOOP_DATA_DIR"]
+        ?? "Sources/Keyboop/Resources")
+    let next = try NextWordIndex.load(in: resources)
+    func matched(_ text: String, _ word: String, _ p: Double, dictionary: Bool = true,
+                 model: String = "qwen3-0.6b-base", gap: Double? = nil) -> String? {
+        let score = PredictionRanker.ModelScore.calibrated(meanLogProb: log(p),
+            firstContentTokenProb: p, minTokenProb: p, tokenCount: 1, marginOverSecond: gap, modelID: model,
+            task: .nextWord, confidenceThreshold: 0.65, profile: "calibrated-" + model)
+        let index = WordCompletionIndex(words: Set(text.lowercased().split(separator: " ").map(String.init)))
+        let result = PredictionDecision.evaluateUnified(before: text, after: "", startsAtFieldStart: true,
+            trigger: .nextWord, index: index, next: dictionary ? next : nil, morphology: morph,
+            modelCandidate: (word, score))
+        return result.rankResult?.decision.shownCandidate?.candidate.firstWord
+    }
+    check(matched("Мы хотели бы ", "узнать", 0.182, gap: 1.11) == "узнать", "decisive infinitive")
+    check(matched("Мы хотели бы ", "узнать", 0.182, gap: 0.2) == nil, "close alternative")
+    check(matched("Мы хотели бы ", "узнать", 0.182) == nil, "missing margin")
+    check(matched("Мы хотели бы ", "узнать", 0.182, model: "qwen3.5-0.8b-base", gap: 1.1) == nil, "profile boundary")
+    check(matched("Мы сказали бы ", "узнать", 0.182, gap: 1.1) == nil, "different verb")
+    check(matched("Мы хотели\nбы ", "узнать", 0.182, gap: 1.1) == nil, "different paragraph")
+    check(matched("Можете прислать мне ", "ссылку", 0.277, gap: 1.07) == "ссылку", "transfer request")
+    check(matched("Можете прислать мне ", "ссылка", 0.277, gap: 1.07) == nil, "wrong object case")
+    check(matched("Вчера мы договорились о ", "встрече", 0.434, gap: 1.38) == "встрече", "prepositional object")
+    check(matched("Вчера мы договорились о ", "встречу", 0.434, gap: 1.38) == nil, "wrong prepositional case")
+    check(matched("Вчера мы договорились о ", "погоде", 0.434, gap: 1.38) == nil, "unrelated object")
+    check(matched("У меня возник ", "вопрос", 0.081) == "вопрос", "noun supported by corpus and model")
+    check(matched("Расскажите немного о ", "себе", 0.181) == "себе", "pronoun supported by pair")
+    check(matched("У меня возник ", "вопрос", 0.081, dictionary: false) == nil, "weak solo")
+    check(matched("У меня возник ", "вопрос", 0.03) == nil, "below evidence floor")
+    check(matched("Расскажите немного о ", "себе", 0.181, model: "qwen3-1.7b-base") == nil,
+          "other profiles cannot use weak model agreement")
+    check(matched("У меня возник ", "проект", 0.15) == nil, "unlisted continuation")
+}
+
 print("PredictionRanker TDD suite: \(passedChecks) passed, \(failedChecks) failed")
 if failedChecks > 0 {
     exit(1)

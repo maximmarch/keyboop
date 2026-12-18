@@ -35,6 +35,24 @@ guard importedProfile.isCalibrated, importedProfile.activeThreshold == 0.65,
 }
 precondition(PredictiveLocalModel.ConfidenceProfileResolver.resolve(
     modelID: "gguf-" + qwen17Hash + "0", policyKind: .unifiedRanker, task: .nextWord).isConservativeFallback)
+let localRU = PredictiveLocalModel.ConfidenceProfileResolver.resolve(
+    modelID: "qwen3-0.6b-base", policyKind: .unifiedRanker, task: .nextWord, language: .ru)
+let legacyRU = PredictiveLocalModel.ConfidenceProfileResolver.resolve(
+    modelID: "qwen3-0.6b-base", policyKind: .legacy, task: .nextWord, language: .ru)
+precondition(localRU.activeThreshold == 0.65)
+precondition(legacyRU.candidateConfidence == legacyRU.confidence)
+precondition(importedProfile.candidateConfidence == importedProfile.confidence)
+let cold = PredictionRoutingSnapshot(enabled: true, usesExternalServer: false,
+    isManagedBuiltInLocalServer: false, modelID: "qwen3-0.6b-base", generation: 4)
+let externalRoute = PredictionRoutingSnapshot(enabled: true, usesExternalServer: true,
+    isManagedBuiltInLocalServer: false, modelID: nil, generation: 4)
+guard cold.needsLocalStart, !externalRoute.needsLocalStart else {
+    print("FAIL sleeping internal server must be restartable without authorizing a query"); exit(1)
+}
+guard localRU.candidateConfidence.accepts(log(0.40), completing: false, firstWord: true),
+      !localRU.confidence.accepts(log(0.40), completing: false, firstWord: true) else {
+    print("FAIL retain supporting model evidence for Russian next-word ranking"); exit(1)
+}
 let manager = PredictionRuntime(defaults: defaults, directory: temp)
 manager.selectedModelID = qwen17.id
 precondition(manager.selectedModelID == qwen17.id)

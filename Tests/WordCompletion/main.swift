@@ -249,6 +249,58 @@ precondition(chooseCompletion(before: "zetaeng", references: "", history: nil) =
              .dictionary(prefix: "zetaeng", suffix: "ine"))
 
 // Fast typing keeps only the untyped suffix, including a word boundary.
+precondition(PredictionDecision.Trigger.nextWord.automaticDelayMS < PredictionDecision.debounceMS)
+precondition(PredictionDecision.Trigger.completion(useContext: true).automaticDelayMS == PredictionDecision.debounceMS)
+precondition(PredictionDecision.Trigger.infill.automaticDelayMS == PredictionDecision.debounceMS)
+precondition(PredictionDecision.shouldPrepareIndexes(completion: true, next: false, paused: false, manual: false))
+precondition(PredictionDecision.shouldPrepareIndexes(completion: false, next: true, paused: false, manual: false))
+precondition(!PredictionDecision.shouldPrepareIndexes(completion: false, next: false, paused: false, manual: false))
+precondition(!PredictionDecision.shouldPrepareIndexes(completion: true, next: true, paused: true, manual: false))
+precondition(!PredictionDecision.shouldPrepareIndexes(completion: true, next: true, paused: false, manual: true))
+let letterTrigger = PredictionDecision.Trigger.completion(useContext: true)
+precondition(letterTrigger.settlingDelayMS(suffix: "й", manual: false) >= 75, "one-letter automatic ghost should wait for a pause")
+precondition(letterTrigger.settlingDelayMS(suffix: "ет", manual: false) == 0)
+precondition(letterTrigger.settlingDelayMS(suffix: "й", manual: true) == 0)
+precondition(PredictionDecision.Trigger.nextWord.settlingDelayMS(suffix: "я", manual: false) == 0)
+precondition(PredictionDecision.Trigger.infill.settlingDelayMS(suffix: "я", manual: false) == 0)
+do {
+    let request = WordCompletionRequest()
+    var count = 0
+    let result: Int? = request.readForWatch { report in
+        count += 1
+        if count == 1 { report("prediction.caret"); return nil }
+        return 42
+    }
+    precondition(result == 42 && count == 2, "a transient caret read must not drop a live suggestion")
+    count = 0
+    let missing: Int? = request.readForWatch { _ in count += 1; return nil }
+    precondition(missing == nil && count == 1, "no retry on loss of focus, secure input or selection")
+    count = 0
+    let invalid: Int? = request.readForWatch { report in count += 1; report("prediction.field"); return nil }
+    precondition(invalid == nil && count == 2, "bounded retry")
+    count = 0
+    let cancelled: Int? = request.readForWatch { report in
+        count += 1
+        report("prediction.caret")
+        request.cancel()
+        return nil
+    }
+    precondition(cancelled == nil && count == 1)
+}
+let pendingCompletion = WordCompletionRequest()
+precondition(!pendingCompletion.appendWithinWord(" "), "a boundary must also restart a debouncing lookup")
+pendingCompletion.markComputeStarted()
+precondition(!pendingCompletion.appendWithinWord(" "), "a word boundary must supersede stale in-flight work")
+precondition(pendingCompletion.typedAhead.isEmpty)
+precondition(pendingCompletion.appendWithinWord("т"), "within-word bursts stay coalesced")
+let evidenceProfile = PredictiveLocalModel.ConfidenceProfileResolver.resolve(
+    modelID: "qwen3-0.6b-base", policyKind: .unifiedRanker, task: .nextWord, language: .ru)
+precondition(evidenceProfile.candidateConfidence.accepts(log(0.081), completing: false, firstWord: true),
+             "allow weak first word into the guarded ranker")
+precondition(!evidenceProfile.candidateConfidence.accepts(log(0.03), completing: false, firstWord: true))
+precondition(!evidenceProfile.candidateConfidence.accepts(log(0.081), completing: false, firstWord: false))
+precondition(!evidenceProfile.confidence.accepts(log(0.081), completing: false, firstWord: true))
+
 let burst = WordCompletionRequest()
 for character in "жу в" { precondition(burst.appendTyped(String(character))) }
 precondition(burst.typedAhead == "жу в")
@@ -413,6 +465,27 @@ let composedPrefix = String(repeating: "🙂", count: 65)
 precondition(PredictiveLocalModel.stableContext(composedPrefix, caretPosition: 130).allSatisfy { $0 == "🙂" })
 
 let healed = PredictiveLocalModel.Input(before: "после согласова", contextWord: "согласова", completing: true)!
+do {
+    func input(_ before: String, _ word: String, model: String = "qwen3-0.6b-base",
+               policy: PredictiveLocalModel.PolicyKind = .unifiedRanker, completing: Bool = false,
+               language: PredictiveLocalModel.LanguageKind = .ru) -> PredictiveLocalModel.Input {
+        let profile = PredictiveLocalModel.ConfidenceProfileResolver.resolve(
+            modelID: model, policyKind: policy, task: completing ? .completion : .nextWord, language: language)
+        return PredictiveLocalModel.Input(before: before, contextWord: word, completing: completing,
+                                          confidence: profile.candidateConfidence)!
+    }
+    let brief = input("До скорой ", "скорой")
+    precondition(brief.prompt == "Здравствуйте! До скорой" && brief.replay == " ")
+    precondition(input("Хорошего ", "Хорошего").prompt == "Здравствуйте! Хорошего")
+    precondition(input("До скорой ", "скорой", policy: .legacy).prompt == "До скорой")
+    precondition(input("До скорой ", "скорой", model: "gemma-4-e2b-it").prompt == "До скорой")
+    precondition(input("До скорой ", "скорой", language: .mixed).prompt == "До скорой")
+    precondition(input("После релиза мы хотим обсудить все детали ", "детали").prompt == "После релиза мы хотим обсудить все детали")
+    precondition(input("По PR нужно ", "нужно").prompt == "По PR нужно")
+    precondition(input("Привет! Как ", "Как").prompt == "Привет! Как")
+    precondition(input("До скор", "скор", completing: true).prompt == "До")
+    modelChecks += 9
+}
 precondition(healed.prompt == "после" && healed.replay == " согласова" && healed.grammar.contains("\" согласова\""))
 precondition(PredictiveLocalModel.Input(before: "согла", contextWord: "другая", completing: true) == nil)
 precondition(PredictiveLocalModel.Input(before: "соГла", contextWord: "соГла", completing: true) == nil)

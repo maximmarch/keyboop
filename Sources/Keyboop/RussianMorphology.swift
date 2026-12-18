@@ -145,6 +145,7 @@ public enum MorphAgreementReason: String, Equatable, Hashable, Sendable {
     case auxInfinitiveMismatch
     case nounGenitiveChain
     case nounGenitiveMismatch
+    case transferObjectAgreement
 }
 
 public struct MorphAgreementFeatures: OptionSet, Equatable, Hashable, Sendable {
@@ -163,6 +164,7 @@ public struct MorphAgreementFeatures: OptionSet, Equatable, Hashable, Sendable {
     public static let prefixModificationBlocked = MorphAgreementFeatures(rawValue: 1 << 9)
     public static let auxInfinitive = MorphAgreementFeatures(rawValue: 1 << 10)
     public static let nounGenitiveChain = MorphAgreementFeatures(rawValue: 1 << 11)
+    public static let transferObject = MorphAgreementFeatures(rawValue: 1 << 12)
 }
 
 public struct MorphAgreementResult: Equatable, Sendable {
@@ -669,6 +671,12 @@ public struct RussianMorphology: Sendable {
             }
         }
 
+        if prefix.isEmpty, let w2, !candNounParses.isEmpty,
+           Self.isTransfer(verb: w2.parses, recipient: w1.parses, object: candNounParses) {
+            return MorphAgreementResult(score: 0.12, confidence: 0.8, isAmbiguous: candIsHomonymous,
+                reason: .transferObjectAgreement, features: features.union(.transferObject))
+        }
+
         // 6b. Priority 2c: Auxiliary / Modal + Infinitive vs Finite Verb (e.g. "будешь проходить", "хотел бы уточнить", "нужно проверить").
         let candHasInfn = candParses.contains { $0.pos == .infinitive }
         let candFiniteVerbs = candParses.filter { $0.pos == .verb && $0.verbMood != .imperative }
@@ -680,6 +688,14 @@ public struct RussianMorphology: Sendable {
                       w1.parses.allSatisfy({ $0.pos == .adverb || $0.pos == .particle }),
                       Self.isInfinitiveGovernor(w2.parses) {
                 auxToken = w2
+            } else if prefix.isEmpty, let w2, !w2.hadOpeningBoundary, trimmedContext.count >= 3,
+                      w2.key == "бы", ["вы", "ты"].contains(w1.key),
+                      let modal = extractContextToken(trimmedContext[trimmedContext.count - 3],
+                                                      isSentenceInitial: trimmedContext.count == 3),
+                      modal.parses.contains(where: { $0.pos == .verb && $0.lemma == "мочь" }) {
+                // In an inverted request the modal still governs the verb.
+                // A second finite verb must not get the usual subject bonus.
+                auxToken = modal
             } else {
                 auxToken = nil
             }
@@ -1068,6 +1084,52 @@ public struct RussianMorphology: Sendable {
 
     private static func hasNominativeSubject(_ parses: [MorphParse]) -> Bool {
         parses.contains { ($0.pos == .pronoun || $0.pos == .noun) && $0.cases.contains(.nomn) }
+    }
+
+    // These classes constrain a model's choice. They never generate a suggestion.
+    private static let requestActions: Set<String> = [
+        "узнать", "уточнить", "обсудить", "спросить", "предложить", "попросить",
+        "помочь", "подсказать", "объяснить", "рассказать", "проверить", "подтвердить",
+        "получить", "отправить", "прислать", "согласовать", "перенести", "заказать",
+    ]
+    private static let transferVerbs: Set<String> = [
+        "отправить", "отправлять", "прислать", "присылать", "передать", "передавать",
+        "направить", "направлять", "переслать", "пересылать", "выслать", "высылать",
+    ]
+    private static let transferObjects: Set<String> = [
+        "письмо", "сообщение", "документ", "ссылка", "файл", "фотография", "отчёт",
+        "ответ", "материал", "счёт", "договор", "копия", "приглашение", "заявка", "информация",
+    ]
+
+    func supportsCorrespondenceWord(_ word: String, before text: String) -> Bool {
+        guard isAvailable, Self.isRussianLowercaseWord(word), text.last == " " else { return false }
+        let line = String(text.suffix(160).reversed().prefix { !$0.isNewline }.reversed())
+        let tail = line.split(whereSeparator: \.isWhitespace).suffix(3).map { $0.lowercased() }
+        guard tail.count >= 2 else { return false }
+        let last = tail[tail.count - 1], previous = tail[tail.count - 2]
+        func hasVerb(_ form: String, lemma: String) -> Bool {
+            morphologicalAnalysis(for: form).contains { $0.pos == .verb && $0.lemma == lemma }
+        }
+        if Self.requestActions.contains(word) {
+            guard morphologicalAnalysis(for: word).contains(where: { $0.pos == .infinitive }) else { return false }
+            if last == "бы" { return hasVerb(previous, lemma: "хотеть") }
+            return tail.count == 3 && previous == "бы" && ["вы", "ты"].contains(last)
+                && hasVerb(tail[0], lemma: "мочь")
+        }
+        if ["о", "об"].contains(last), hasVerb(previous, lemma: "договориться") {
+            return morphologicalAnalysis(for: word).contains {
+                $0.pos == .noun && $0.cases.contains(.loct)
+                    && ["встреча", "перенос", "срок", "цена", "сотрудничество", "дата", "время"].contains($0.lemma)
+            }
+        }
+        return Self.isTransfer(verb: morphologicalAnalysis(for: previous), recipient: morphologicalAnalysis(for: last),
+                               object: morphologicalAnalysis(for: word))
+    }
+
+    private static func isTransfer(verb: [MorphParse], recipient: [MorphParse], object: [MorphParse]) -> Bool {
+        recipient.contains { $0.pos == .pronoun && $0.cases.contains(.datv) }
+            && verb.contains { ($0.pos == .verb || $0.pos == .infinitive) && transferVerbs.contains($0.lemma) }
+            && object.contains { $0.pos == .noun && $0.cases.contains(.accs) && transferObjects.contains($0.lemma) }
     }
 
     private static func isInfinitiveGovernor(_ parses: [MorphParse]) -> Bool {

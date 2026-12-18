@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Build offline Keyboop resources from the pinned dictionaries in THIRD_PARTY.md."""
+from __future__ import annotations
+
 import argparse
 from collections import Counter, defaultdict
 import gzip

@@ -49,6 +49,7 @@ final class PredictiveLocalModel {
     struct Confidence: Equatable, Hashable, Sendable {
         let completion: Double
         let nextWord: Double
+        var primeShortRussianContext = false
 
         static let baseline = Self(completion: 0.08, nextWord: 0.15)
         static let qwen3 = Self(completion: 0.16, nextWord: 0.15)
@@ -89,6 +90,15 @@ final class PredictiveLocalModel {
 
     /// Telemetry-safe description of the resolved confidence profile (contains zero user text).
     struct ActiveConfidenceProfile: Equatable, Hashable, Sendable {
+        // Keep corroborating evidence for the RU next-word ranker. Its final
+        // score still uses activeThreshold, including for model-only candidates.
+        var candidateConfidence: Confidence {
+            guard policyKind == .unifiedRanker, task == .nextWord, language == .ru,
+                  modelID == "qwen3-0.6b-base" else { return confidence }
+            // Below 0.22 the ranker requires external corroboration from
+            // bundled phrase counts or a verified grammatical construction.
+            return Confidence(completion: confidence.completion, nextWord: 0.075, primeShortRussianContext: true)
+        }
         let profileID: String
         let modelID: String?
         let policyKind: PolicyKind
@@ -212,7 +222,8 @@ final class PredictiveLocalModel {
     func predictScored(before: String, contextWord: String, completing: Bool, endpoint: URL, apiKey: String?, cacheScope: UUID? = nil,
                        request: WordCompletionRequest, deadline: DispatchTime, confidence: Confidence = .baseline,
                        receive: @escaping (ScoredEvent) -> Void) {
-        guard let input = Input(before: before, contextWord: contextWord, completing: completing) else {
+        guard let input = Input(before: before, contextWord: contextWord, completing: completing,
+                                confidence: confidence) else {
             receive(.finished(nil, nil))
             return
         }
@@ -327,7 +338,7 @@ final class PredictiveLocalModel {
         let contextWord: String
         let completing: Bool
 
-        init?(before: String, contextWord: String, completing: Bool) {
+        init?(before: String, contextWord: String, completing: Bool, confidence: Confidence = .baseline) {
             let key = WordCompletionIndex.key(contextWord)
             guard WordCompletionIndex.isWord(key) else { return nil }
             var left = before[...]
@@ -350,7 +361,15 @@ final class PredictiveLocalModel {
             let first = completing ? "\(alphabet){0,24}" : "word"
             // Only RU/EN letters, optionally one space, can reach the quoted literal.
             grammar = "root ::= \"\(required)\" \(first) (\" \" word){0,2}\nword ::= [A-Za-zА-Яа-яЁё]{1,32}"
-            prompt = left.isEmpty ? "\n" : String(left)
+            // The base model can switch language or register on a short fragment.
+            // Prime only the prompt, never the grammar, replay or editor text.
+            if confidence.primeShortRussianContext, !completing, !left.isEmpty, left.utf8.count <= 160,
+               left.split(separator: " ").count <= 6,
+               left.allSatisfy({ $0 == " " || ("А"..."я").contains($0) || $0 == "Ё" || $0 == "ё" }) {
+                prompt = "Здравствуйте! " + left
+            } else {
+                prompt = left.isEmpty ? "\n" : String(left)
+            }
             replay = required
             self.contextWord = contextWord
             self.completing = completing
@@ -500,6 +519,10 @@ final class PredictiveLocalModel {
                 parts.append(uppercaseSuffix ? key.uppercased() : String(word))
                 acceptedEnd = span.upperBound
                 offset = span.upperBound + 1
+                // Never let a strong second word hide a weak first word by
+                // averaging the probabilities of the whole phrase.
+                if confidence.primeShortRussianContext, !input.completing,
+                   parts.count == 1, meanLogProbability < log(0.22) { break }
             }
             let phrase = parts.joined(separator: " ")
             if phrase.count >= 2, phrase != visible {

@@ -1284,8 +1284,8 @@ enum V2AcceptanceMatcher {
 }
 
 /// Deterministic event-driven typing simulator modeling Keyboop's real WordCompletion behavior:
-/// - Full latency stack: debounce (120ms) + context prep + queue + generation + ranking + stabilization + display
-/// - 120ms debounce preserved during bursts (`WordCompletionRequest.appendTyped`, max 16 UTF-16 units)
+/// - Full latency stack: trigger delay + context prep + queue + generation + ranking + stabilization + display
+/// - Coalesce letters within a burst, restart at word boundaries.
 /// - Matching typing continuation (`PredictionPhrase.remaining`) without aborting or double-showing
 /// - Post-accept remainder display and immediate (`delayMS = 0`) next-word lookup
 /// - Rapid undo within `PredictionUsage.undoWindow` (2.0s), backspace cancellation, field switch, secure field
@@ -1560,7 +1560,7 @@ struct TypingSessionSimulator {
             }
             buffer.append(ch)
             let text = String(ch)
-            let absorbable = (text == " " || ch.isLetter) && !secureField
+            let absorbable = ch.isLetter && !secureField
                 && (active.typedAheadUTF16 + text.utf16.count <= 16)
             if absorbable {
                 active.typedAheadUTF16 += text.utf16.count
@@ -1604,7 +1604,9 @@ struct TypingSessionSimulator {
         // 3. Schedule a new automatic lookup if eligible.
         guard !secureField else { return }
         if ch == " " || ch == "\u{00A0}" {
-            scheduleLookup(trigger: .nextWord, delayMS: latencyStack.debounceMS, atMS: nowMS)
+            let delay = latencyStack.debounceMS == Double(PredictionDecision.debounceMS)
+                ? Double(PredictionDecision.Trigger.nextWord.automaticDelayMS) : latencyStack.debounceMS
+            scheduleLookup(trigger: .nextWord, delayMS: delay, atMS: nowMS)
         } else if ch.isLetter {
             scheduleLookup(trigger: .completion(useContext: true), delayMS: latencyStack.debounceMS, atMS: nowMS)
         }
@@ -2949,7 +2951,7 @@ enum PredictionV2Harness {
         let personal = useUnified ? causalHistory(for: position) : nil
 
         let speedInterval = speed.effectiveIntervalMS(completing: completing)
-        let remainingBudget = (speedInterval ?? .infinity) - Double(PredictionDecision.debounceMS)
+        let remainingBudget = (speedInterval ?? .infinity) - Double(trigger.automaticDelayMS)
         let stepBudget = min(modelBudgetMS, remainingBudget)
         let step = resolveStep(
             before: before, after: after, trigger: trigger,
@@ -2967,7 +2969,7 @@ enum PredictionV2Harness {
         // Single-position speed check: compares debounce + lookup against next-key interval.
         let lateForSpeed: Bool
         if let interval = speedInterval {
-            lateForSpeed = (Double(PredictionDecision.debounceMS) + lookupMS) >= interval
+            lateForSpeed = (Double(trigger.automaticDelayMS) + lookupMS) >= interval
         } else {
             lateForSpeed = false
         }
@@ -3304,7 +3306,7 @@ enum PredictionV2Harness {
                         policy: decisionPolicy,
                         completing: completing,
                         before: query.before
-                    ).confidence
+                    ).candidateConfidence
                 }
                 return cmp.queryForV2(
                     query, completing: completing, maxBudgetMS: budget,

@@ -1,6 +1,12 @@
 import Foundation
 
 let defaults = UserDefaults.standard
+defer {
+    let domain = ProcessInfo.processInfo.processName
+    if domain.hasPrefix("keyboop-exception-startup.") {
+        defaults.removePersistentDomain(forName: domain)
+    }
+}
 precondition(defaults.object(forKey: "didSeedExcExamples") == nil)
 var constructing = true
 var observed = false

@@ -171,6 +171,9 @@ struct PersonalPredictionHistory: Codable {
 
     private func winner(after context: [String], prefix: String, at time: Date) -> Evidence? {
         for length in [2, 1] where context.count >= length {
+            // A one-word row aggregates unrelated pairs. It cannot settle
+            // a missing or ambiguous pair without a typed prefix.
+            if prefix.isEmpty && length == 1 && context.count > 1 { break }
             let key = context.suffix(length).joined(separator: " ")
             guard let evidence = contexts[key] else { continue }
             if let result = Self.winner(in: evidence, prefix: prefix, excluding: prefix.isEmpty ? context.last : nil,

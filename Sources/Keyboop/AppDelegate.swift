@@ -155,6 +155,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: nil
         ) { _ in WeeklyActivity.shared.expireOldDays() }
+        PredictionBuild.current.configureOnce()
         PredictionRuntime.shared.setEnabled(AppSettings.shared.predictiveLocalModelEnabled)
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willSleepNotification, object: nil, queue: .main

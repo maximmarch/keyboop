@@ -336,8 +336,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleName</key>            <string>Keyboop</string>
     <key>CFBundleDisplayName</key>     <string>Keyboop</string>
     <key>CFBundleIdentifier</key>      <string>ru.keyboop.app</string>
-    <key>CFBundleVersion</key>         <string>0.6.2</string>
-    <key>CFBundleShortVersionString</key> <string>0.6.2</string>
+    <key>CFBundleVersion</key>         <string>0.6.11</string>
+    <key>CFBundleShortVersionString</key> <string>0.6.11</string>
     <!-- Штамп сборки: подставляется ниже (sed по __BUILD_STAMP__). Логируется при запуске, чтобы по
          логу было ВИДНО, какую именно сборку гоняем. Прецедент 21.07: диагностировали баг по логу
          процесса, стартовавшего на 11 минут РАНЬШЕ пересборки, — то есть по коду без свежих правок. -->
@@ -443,6 +443,9 @@ if [ "${KEYBOOP_RELEASE:-}" != "1" ]; then
     exit 2
   fi
   /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $DEV_BUNDLE_ID" "$APP/Contents/Info.plist"
+  if [ "$DEV_BUNDLE_ID" = "ru.keyboop.app.dev" ] && [ "${KEYBOOP_HYBRID_QWEN:-0}" = "1" ]; then
+    /usr/libexec/PlistBuddy -c "Add :KeyboopHybridQwen bool true" "$APP/Contents/Info.plist"
+  fi
   if [ "$DEV_BUNDLE_ID" = "ru.keyboop.app.stage46" ]; then
     PILOT_VERSION=0.6.4
     for key in CFBundleShortVersionString CFBundleVersion; do

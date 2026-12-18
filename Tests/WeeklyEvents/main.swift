@@ -93,6 +93,7 @@ check(weekly.events == [.reverted(1)] && undo._strikeCount("print") == 0,
       "explicit case restoration needs no extra learning")
 
 let completion = WordCompletion()
+check(completion.panelHasImmediateTransitions(), "inline suggestions hide without a window fade")
 func accept(_ suffix: String, infill: Bool = false) {
     weekly.reset()
     TextReplacer.left = infill ? "Hello " : "Sched"
@@ -196,7 +197,9 @@ func settled() {
 }
 editor("pres")
 check(ask(), "manual request is eligible")
+check(previews.defersAutomaticProofreading, "pending prediction protects the editor while the model starts")
 settled()
+check(previews.defersAutomaticProofreading, "an offered prediction must survive the automatic spelling timer")
 check(labels == ["entation  1/3"] && previews.currentSuffix == "entation" && TextReplacer.left == "pres",
       "explicit request displays ranked variants without inserting")
 ask()
@@ -211,6 +214,7 @@ check(labels.last == "entation  1/3", "circular order")
 var confirmed = false
 let consumed = previews.accept(.visiblePhrase, scope: nil, isEligible: allowed) { _ in confirmed = true }
 if consumed { waitFor { confirmed } }
+check(!previews.defersAutomaticProofreading, "settled acceptance releases the editor for automatic proofreading")
 check(consumed && confirmed && TextReplacer.left == "presentation " && !previews.lookupActive,
       "acceptance omits numbering and manual mode does not start a following lookup")
 editor("unused")
@@ -431,4 +435,45 @@ let englishName = totals()
 check(labels == ["Orion"] && englishName.shown == englishBefore.shown + 1
       && englishName.netSaved == englishBefore.netSaved - 1 && totals(.ru) == russianDate,
       "a mixed-language reply charges the same language as its display")
+
+// The next word passes the ranker on its own. Its lower-confidence
+// continuation should not withdraw that already visible first word.
+preferences.predictionReplyContextEnabled = false
+preferences.predictionReferencePreferences.replyContext = false
+preferences.predictionManualOnly = false
+preferences.predictiveLocalModelEnabled = true
+preferences.modelID = "qwen3-0.6b-base"
+TextReplacer.bundle = "fixture"
+let hybrid = WordCompletion(renderPreview: { labels.append($0); return true }, policyProvider: {
+    .localCurrent(environment: ["KEYBOOP_PREDICTION_POLICY_MODE": "hybrid-s2comp-s4next"])
+})
+hybrid.seedLexicon()
+func beginRussianStream() -> PreviewProtocol {
+    hybrid.invalidate()
+    editor("Если у вас остались ")
+    PreviewProtocol.current = nil
+    hybrid.schedule(.nextWord, useLocalModel: true, useInfill: false, isEligible: allowed)
+    waitFor { PreviewProtocol.current != nil }
+    let stream = PreviewProtocol.current!
+    stream.send(" вопросы", logprob: log(0.84))
+    stream.send(" по", logprob: log(0.28))
+    waitFor { hybrid.resultSettled }
+    check(hybrid.currentSuffix == "вопросы", "the confident first word is visible")
+    return stream
+}
+let protectedStream = beginRussianStream()
+TextReplacer.secure = true
+protectedStream.send("", last: true)
+waitFor { !hybrid.lookupActive }
+check(!hybrid.hasSuggestion, "a secure editor cannot keep a previously visible word")
+TextReplacer.secure = false
+let stream = beginRussianStream()
+stream.send("", last: true)
+RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+hybrid.flushWorker()
+check(hybrid.currentSuffix == "вопросы", "rejecting a weak extension retains the visible first word")
+var inserted = false
+let handled = hybrid.accept(.word, scope: nil, isEligible: allowed) { _ in inserted = true }
+if handled { waitFor { inserted } }
+check(handled && TextReplacer.left == "Если у вас остались вопросы ", "Tab still accepts the verified word alone")
 if failures > 0 { exit(1) }

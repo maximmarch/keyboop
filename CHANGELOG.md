@@ -55,6 +55,49 @@
 - Build the language picker from the selected ASR model. Keep private Chrome domains out of extension session storage and reject stale tab reports.
 - Verify native dependency versions and include their notices in packaged builds. Development installs use a separate app path and roll back on failure. Release builds can select their own Sparkle feed and public key.
 
+## 0.6.11 — Keyboop, local build — 2026-12-18
+
+- Панель скрывается без анимации. В случае временного сбоя при чтении поля или позиции курсора Keyboop один раз повторяет проверку.
+- Словарное или личное дополнение из одной буквы ждёт короткой паузы перед показом. Если уже набран пробел, поиск следующего слова начинается без этой паузы.
+- В Hybrid Qwen3 0.6B учитывает разницу вероятностей первых двух вариантов при проверке просьб, отправки документов и договорённостей. Остальные профили сохраняют свои пороги.
+
+## 0.6.10 — Keyboop, local build — 2026-12-18
+
+- При автоматическом вводе словари и морфология загружаются в фоне до первого запроса.
+- Пробел запускает отдельный поиск следующего слова через 65 мс вместо 120 мс, даже когда поиск дополнения предыдущего слова ещё идёт.
+- В Hybrid менее уверенные варианты Qwen3 0.6B учитываются только при точном совпадении с частотным сочетанием в русском словаре и достаточном контексте.
+
+## 0.6.9 — Keyboop, local build — 2026-12-18
+
+- Keep next-word learning specific to the available two-word context. Let repeated, unambiguous pairs stand on their own in Hybrid without resetting existing history.
+- Check a single Russian suggestion from Qwen3 0.6B against verb forms, case and vocabulary for requests and sending documents. Keep the usual checks on competing suggestions and timing.
+
+## 0.6.8 — Keyboop, local build — 2026-12-18
+
+- Preserve trailing punctuation during automatic SAGE corrections while typing. Keep internal corrections and explicit proofreading.
+- Keep an approved first word available for Tab when the model has low confidence in a longer continuation.
+- Prime short Russian next-word prompts for the built-in Qwen3 0.6B in Hybrid. Keep existing confidence thresholds and completion grammar.
+
+## 0.6.7 — Keyboop, local build — 2026-12-18
+
+- Let the bundled Qwen3 0.6B model wake on demand after a 15-second memory warning cooldown. Keep critical pressure protection.
+- Prevent automatic SAGE edits from interrupting pending or visible predictions.
+- Retry a pending automatic suggestion once after startup if the field, text and model are unchanged.
+- Allow a two-letter Russian ending backed by both frequency dictionaries at the start of a line even if macOS accepts the prefix as a complete word.
+
+## 0.6.6 — Keyboop, local build — 2026-12-18
+
+- Wake the managed prediction server on uncertain Russian input after idle unload. Retain server identity and generation checks.
+- Consider corroborated two-letter endings at the start of a line and use context to resolve competing word forms.
+- Rank supporting Qwen3 0.6B evidence alongside next-word dictionary candidates.
+- Use a caret-adjacent bubble when an inline word does not fit.
+
+## 0.6.5 — Keyboop, local build — 2026-12-18
+
+- Choose the Russian prediction algorithm in Models in the standard local Keyboop app. Keep the existing app identity, model library and dictionary.
+- Support an opt-in local build that selects Hybrid and Qwen3 0.6B Base once for an enabled managed model. Later selections persist.
+- Include the first-launch exception store fix from 0.6.4.
+
 ## 0.6.4 — Keyboop Pilot, local preview — 2026-12-18
 
 - Fix a crash when starting the input engine after macOS grants Accessibility access. First-launch exceptions are saved before the engine starts observing preference changes.

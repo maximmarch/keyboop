@@ -1,6 +1,6 @@
 import AppKit
 
-/// Mounted only in the isolated pilot build. A launch override always wins.
+/// Local Russian policy selector. A launch override always wins.
 final class PredictionPilotControls: NSStackView {
     private let defaults: UserDefaults
     private let environment: [String: String]

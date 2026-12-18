@@ -92,9 +92,21 @@ enum SageCorrectionText {
         return changed
     }
 
-    static func typingEdit(from original: String, to answer: String) -> TypingEdit? {
-        guard answer.utf16.count <= typingWindowLength,
-              let corrected = validated(answer, for: original),
+    // A pause is not a sentence boundary. Keep the user's ending while
+    // allowing spelling and punctuation corrections inside the fragment.
+    private static func preservingTypedEnding(_ original: String, answer: String) -> String {
+        let marks = ".,!?…:;"
+        let typed = original.trimmingCharacters(in: .whitespacesAndNewlines)
+        let proposed = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ending = typed.reversed().prefix { marks.contains($0) }
+        let added = proposed.reversed().prefix { marks.contains($0) }
+        return proposed.dropLast(added.count).trimmingCharacters(in: .whitespaces) + String(ending.reversed())
+    }
+
+    static func typingEdit(from original: String, to answer: String, mode: SageTypingMode = .confirmation) -> TypingEdit? {
+        guard mode != .off, answer.utf16.count <= typingWindowLength else { return nil }
+        let proposal = mode == .automatic ? preservingTypedEnding(original, answer: answer) : answer
+        guard let corrected = validated(proposal, for: original),
               preservesMeaningMarkers(original, corrected) else { return nil }
         // A typing correction should make local spelling or punctuation edits.
         let before = Array(original)

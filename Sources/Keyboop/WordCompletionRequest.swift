@@ -37,10 +37,25 @@ final class WordCompletionRequest {
     var typedAhead: String { lock.withLock { typed } }
     var computeStartUptime: TimeInterval? { lock.withLock { computeStarted } }
 
+    /// Retry a failed AX snapshot once on the worker. A missing focus, a
+    /// selection or secure input returns nil without a snapshot diagnostic.
+    func readForWatch<T>(_ read: ((String) -> Void) -> T?) -> T? {
+        guard !isCancelled else { return nil }
+        var transient = false
+        let value = read { transient = $0 == "prediction.caret" || $0 == "prediction.field" }
+        guard value == nil, transient, !isCancelled else { return value }
+        return read { _ in }
+    }
+
     func markComputeStarted(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         lock.withLock {
             if computeStarted == nil { computeStarted = uptime }
         }
+    }
+
+    /// A space changes the task, even if the previous lookup is still debouncing.
+    func appendWithinWord(_ text: String) -> Bool {
+        text != " " && appendTyped(text)
     }
 
     /// Additional physical input during this lookup. Bound stale work during long bursts.

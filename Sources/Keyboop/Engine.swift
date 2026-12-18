@@ -338,6 +338,7 @@ final class Engine: EventTapHandler {
                 self?.refreshContextSnapshot()
             }
             var suggestionPreferences = settings.wordSuggestionPreferences
+            wordCompletion.prepareIndexes(for: suggestionPreferences)
             var systemSpellingEnabled = settings.predictionSystemSpellingEnabled
             var infillEnabled = settings.predictionInfillEnabled
             var predictionPolicy = PredictionDecision.Policy.localCurrent()
@@ -364,6 +365,7 @@ final class Engine: EventTapHandler {
                     self.wordCompletion.resetInferenceContext()
                 }
                 if updated != suggestionPreferences || spellcheck != systemSpellingEnabled || policy != predictionPolicy {
+                    if updated != suggestionPreferences { self.wordCompletion.prepareIndexes(for: updated) }
                     suggestionPreferences = updated
                     systemSpellingEnabled = spellcheck
                     predictionPolicy = policy
@@ -1066,7 +1068,10 @@ final class Engine: EventTapHandler {
               key.isLetter || key.isNumber || key.isPunctuation || key == " ",
               canProofreadTyping() else { return }
         SageCorrectionCoordinator.shared.observeTyping(key, in: pid, at: eventTime, mode: sageTypingMode,
-            isEligible: { [weak self] in self?.canProofreadTyping() ?? false },
+            isEligible: { [weak self] in
+                guard let self, self.canProofreadTyping() else { return false }
+                return self.sageTypingMode != .automatic || !self.wordCompletion.defersAutomaticProofreading
+            },
             didApply: { [weak self] in
                 TextReplacer.Target.invalidateFocus()
                 self?.handleContextReset(at: ProcessInfo.processInfo.systemUptime)

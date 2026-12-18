@@ -44,7 +44,7 @@ struct WordCompletionIndex {
         self.languageWeights = languageWeights
     }
 
-    func suffix(for prefix: String, preferredWord: String? = nil) -> String? {
+    func suffix(for prefix: String, preferredWord: String? = nil, requireShortConsensus: Bool = false) -> String? {
         let normalized = prefix.precomposedStringWithCanonicalMapping
         let key = Self.key(normalized)
         let prefixLength = key.count
@@ -78,6 +78,13 @@ struct WordCompletionIndex {
             }
         }
 
+        if requireShortConsensus {
+            guard !exact, primary.hasLead, corroborating.hasLead,
+                  let best = primary.best, best == corroborating.best,
+                  words[best].count == prefixLength + 2 else { return nil }
+            let tail = words[best].dropFirst(prefixLength)
+            return uppercase ? tail.uppercased() : String(tail)
+        }
         var confident = primary.hasLead
         // A second corpus can break a close tie between inflected forms, or reveal that
         // each corpus favours a different word. Require coverage of competing forms.

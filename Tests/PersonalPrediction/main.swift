@@ -12,6 +12,32 @@ first.record(heard("макет", after: ["завтра", "пришлю"]))
 precondition(first.nextWord(after: ["завтра", "пришлю"], at: now) == "макет")
 precondition(first.nextWord(after: ["пришлю"], at: now) == nil)
 
+// The one-word row is a rollup of unrelated pairs. It cannot settle a
+// missing, weak, or conflicting two-word context.
+var requests = PersonalPredictionHistory()
+for _ in 0..<9 { requests.record(heard("вы", after: ["могли", "бы"])) }
+precondition(requests.nextWord(after: ["могли", "бы"], at: now) == "вы")
+precondition(requests.nextWord(after: ["хотел", "бы"], at: now) == nil, "cross-context rollup")
+requests.record(heard("узнать", after: ["хотел", "бы"]))
+precondition(requests.nextWord(after: ["хотел", "бы"], at: now) == nil)
+requests.record(heard("узнать", after: ["хотел", "бы"]))
+precondition(requests.nextWord(after: ["хотел", "бы"], at: now) == "узнать")
+for _ in 0..<2 { requests.record(heard("уточнить", after: ["хотел", "бы"])) }
+precondition(requests.nextWord(after: ["хотел", "бы"], at: now) == nil)
+let restoredRequests = try JSONDecoder().decode(PersonalPredictionHistory.self, from: JSONEncoder().encode(requests))
+precondition(restoredRequests.nextWord(after: ["хотел", "бы"], at: now) == nil)
+precondition(restoredRequests.nextWord(after: ["бы"], at: now) == "вы")
+precondition(preservesContextAfterMerge())
+
+func preservesContextAfterMerge() -> Bool {
+    var one = PersonalPredictionHistory()
+    for _ in 0..<3 { one.record(heard("макет", after: ["утром", "пришлю"])) }
+    let merged = PersonalPredictionHistory.combined([one, first])
+    return merged.nextWord(after: ["вечером", "пришлю"], at: now) == nil
+        && merged.nextWord(after: ["пришлю"], at: now) == "макет"
+        && merged.completion(for: "мак", after: ["вечером", "пришлю"], at: now) == "ет"
+}
+
 var second = PersonalPredictionHistory()
 for _ in 0..<3 {
     second.record(heard("смету", after: ["сегодня", "пришлю"]))

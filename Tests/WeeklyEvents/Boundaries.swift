@@ -46,6 +46,9 @@ final class ExceptionStore {
     func addLearned(_ word: String) { learned.insert(word) }
 }
 final class AppSettings {
+    struct SuggestionPreferences {
+        let completion, next, manual, paused: Bool
+    }
     static let shared = AppSettings()
     var predictionReplyContextEnabled = false, predictionReplyOCREnabled = false
     var nextWordEnabled = false, wordCompletionEnabled = true
@@ -53,7 +56,9 @@ final class AppSettings {
     var predictionAdaptiveLength = false, predictionAppStyleEnabled = false
     var predictionInfillEnabled = false, predictionGapPilotEnabled = false
     var hasPredictionRequest = true
-    let predictionSystemSpellingEnabled = false, predictiveLocalModelEnabled = false
+    let predictionSystemSpellingEnabled = false
+    var predictiveLocalModelEnabled = false
+    var modelID: String?
     var predictionReferencePreferences = PredictionReferenceIndex.Preferences(useField: false, glossary: "")
 }
 struct PersonalDictionary {
@@ -91,6 +96,7 @@ enum ReplyMessageReader {
     }
 }
 struct PredictionRoutingSnapshot: Equatable, Hashable, Sendable {
+    var needsLocalStart: Bool { false } // The intercepted test endpoint is always ready.
     let enabled: Bool
     let usesExternalServer: Bool
     let isManagedBuiltInLocalServer: Bool
@@ -113,15 +119,18 @@ struct PredictionRuntime {
             enabled: AppSettings.shared.predictiveLocalModelEnabled,
             usesExternalServer: false,
             isManagedBuiltInLocalServer: true,
-            modelID: nil,
+            modelID: AppSettings.shared.modelID,
             generation: 0
         )
     }
     func isConnectionCurrent(_ endpoint: Endpoint) -> Bool { true }
+    func prepareForPrediction(ifCurrent snapshot: PredictionRoutingSnapshot) -> Bool {
+        fatalError("Unexpected startup for the ready test endpoint")
+    }
     func infillConnection() -> Endpoint? { fatalError() }
     func connection() -> Endpoint? {
         precondition(!Thread.isMainThread)
-        return Endpoint(apiKey: "test", baseURL: URL(string: "http://127.0.0.1:19111")!, modelID: nil)
+        return Endpoint(apiKey: "test", baseURL: URL(string: "http://127.0.0.1:19111")!, modelID: AppSettings.shared.modelID)
     }
 }
 // Intercept all traffic in the model's private session. Emit each stream
@@ -142,9 +151,9 @@ final class PreviewProtocol: URLProtocol {
         }
     }
     override func stopLoading() {}
-    func send(_ content: String, last: Bool = false) {
+    func send(_ content: String, last: Bool = false, logprob: Double = -0.05) {
         let event: [String: Any] = ["stop": last, "stop_type": "eos", "content": content,
-                                    "completion_probabilities": [["logprob": -0.05]]]
+                                    "completion_probabilities": [["logprob": logprob]]]
         var line = Data("data: ".utf8)
         line.append(try! JSONSerialization.data(withJSONObject: event))
         line.append(Data("\n\n".utf8))

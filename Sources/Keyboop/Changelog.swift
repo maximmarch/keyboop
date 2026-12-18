@@ -123,6 +123,83 @@ enum Changelog {
                 "You can keep dictating with an existing model. When its row offers Update, Keyboop checks the new package and removes the old copy only after the switch succeeds.",
                 "The streaming packages for both GigaAM models process speech in 640 ms chunks and finish the last words when you release the key. Multilingual v2 also offers a Russian + English setting for mixed-language dictation."
             ]),
+        Release(version: "0.6.11",
+            ru: [
+                "Панель подсказки скрывается без анимации. При временном сбое чтения позиции курсора Keyboop проверяет поле ещё раз.",
+                "Автоматические дополнения из одной буквы по словарю и истории ждут короткой паузы, чтобы не мелькать перед пробелом.",
+                "При выборе следующего слова Hybrid дополнительно проверяет форму слова и уверенность Qwen3 0.6B в просьбах и договорённостях."
+            ],
+            en: [
+                "Suggestions hide without fading. Keyboop retries a temporary caret read failure once.",
+                "Single-letter dictionary and history completions wait briefly to avoid flashing just before a space.",
+                "Hybrid checks grammar and Qwen3 0.6B token confidence when suggesting the next word in Russian requests and arrangements."
+            ]),
+        Release(version: "0.6.10",
+            ru: [
+                "При автоматическом вводе Keyboop заранее загружает словари в фоне.",
+                "После пробела поиск следующего слова начинается через 65 мс вместо 120 мс, даже если поиск предыдущего слова ещё идёт.",
+                "Hybrid сверяет дополнительные варианты Qwen3 0.6B с частыми сочетаниями в русском словаре."
+            ],
+            en: [
+                "Keyboop prepares dictionaries in the background when automatic suggestions are enabled.",
+                "A space starts a new next-word lookup after 65 ms instead of 120 ms, even when the previous lookup is still running.",
+                "Hybrid checks additional Qwen3 0.6B suggestions against frequent word pairs in the Russian dictionary."
+            ]),
+        Release(version: "0.6.9",
+            ru: [
+                "Keyboop различает «могли бы» и «хотел бы». Если доступны два предыдущих слова, личная подсказка должна подходить к обоим.",
+                "В Hybrid повторяющиеся личные сочетания могут появляться без поддержки словаря. Сбрасывать историю не нужно.",
+                "Для просьб и сообщений об отправке документов Hybrid дополнительно проверяет слова, которые предлагает Qwen3 0.6B."
+            ],
+            en: [
+                "Personal suggestions now match both preceding words when available.",
+                "Hybrid can suggest repeated personal phrases without a dictionary match. Your existing history is preserved.",
+                "Hybrid checks the word proposed by Qwen3 0.6B against Russian grammar and vocabulary for requests and sending documents."
+            ]),
+        Release(version: "0.6.8",
+            ru: [
+                "Во время набора SAGE сохраняет ваши знаки в конце фразы. Пауза больше не добавляет точку. Опечатки и пропущенные запятые внутри фразы по-прежнему исправляются.",
+                "Если продолжение оказалось слабым, уже показанное слово остаётся доступным по Tab.",
+                "Для коротких русских фраз Hybrid задаёт встроенной Qwen3 0.6B контекст переписки при выборе следующего слова."
+            ],
+            en: [
+                "SAGE preserves the punctuation at the end of a phrase while you type. It can still fix spelling and missing commas within the phrase.",
+                "A low-confidence extension no longer removes a word you can already accept with Tab.",
+                "Hybrid gives the built-in Qwen3 0.6B model a conversational context for next-word suggestions on short Russian phrases."
+            ]),
+        Release(version: "0.6.7",
+            ru: [
+                "После предупреждения о памяти Hybrid может снова запустить Qwen3 0.6B через 15 секунд. При критической нехватке памяти модель остаётся выключенной.",
+                "После запуска модели Keyboop повторно проверяет подсказку, если вы ещё не изменили текст.",
+                "Автоправка SAGE не меняет текст, пока Keyboop ищет или показывает подсказку.",
+                "В начале строки Keyboop может дополнить «Прив» до «Привет» даже с включённым системным словарём."
+            ],
+            en: [
+                "Hybrid can wake Qwen3 0.6B 15 seconds after a memory warning. The model stays off under critical memory pressure.",
+                "Keyboop checks the suggestion again when the model starts if the text is unchanged.",
+                "Automatic SAGE edits pause while a suggestion is pending or visible.",
+                "At the start of a line, Keyboop can complete «Прив» to «Привет» even with system spelling enabled."
+            ]),
+        Release(version: "0.6.6",
+            ru: [
+                "После паузы Hybrid снова запускает встроенную модель, когда для подсказки нужен контекст.",
+                "В начале строки Keyboop может дописать две буквы. Внутри фразы он учитывает контекст при выборе между формами слова.",
+                "Если продолжение не помещается в строке, подсказка появляется над курсором или под ним."
+            ],
+            en: [
+                "Hybrid wakes the built-in model after an idle period when a suggestion needs context.",
+                "Keyboop can complete two-letter endings at the start of a line and use context to choose between Russian word forms.",
+                "When a suggestion does not fit on the line, it appears above or below the caret."
+            ]),
+        Release(version: "0.6.5",
+            ru: [
+                "В локальной сборке выберите Hybrid в разделе «Модели». Он дополняет русские слова и подбирает следующее слово по контексту.",
+                "Исправили сбой при первом запуске после выдачи универсального доступа."
+            ],
+            en: [
+                "In local builds, choose Hybrid in Models for Russian word completion and context-aware next-word suggestions.",
+                "Fixed a first-launch crash after granting Accessibility access."
+            ]),
         Release(version: "0.6.2",
             ru: [
                 "В «Предиктивном вводе» можно выбрать общую папку для своих Mac. Глоссарии объединяются по словам, удаления и настройки подсказок переносятся между устройствами.",

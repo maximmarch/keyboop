@@ -69,4 +69,5 @@ enum CaretLocator {
                                viewport: CGRect?, selectedMarker: CFTypeRef? = nil) -> Geometry? { Geometry() }
     static func flipToCocoa(_ rect: CGRect) -> CGRect { fatalError() }
     static func inlineFrame(caret: CGRect, label: NSTextField) -> CGRect { fatalError() }
+    static func suggestionBubble(caret: CGRect, size: CGSize, visible: CGRect) -> CGRect? { fatalError() }
 }

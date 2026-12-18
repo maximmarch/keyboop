@@ -70,6 +70,10 @@ struct SystemWordQuery: Hashable {
             return decision
         case let .confident(item):
             guard item.source == .dictionary else { return decision }
+            // macOS accepts some abbreviations as complete words. Only the
+            // line-initial, non-exact consensus path can override that result.
+            if mode == .completion, finding == .complete, item.prefix == word,
+               item.shortEndingConfirmedByBothCorpora { return decision }
             if finding == .likelyTypo || (mode == .completion && finding == .complete) {
                 return .forbid(.spellcheck)
             }

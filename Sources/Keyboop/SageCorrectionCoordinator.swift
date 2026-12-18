@@ -64,7 +64,7 @@ final class SageCorrectionCoordinator {
             self.runningTypingID = nil
             guard isEligible(), AppSettings.shared.sageTypingMode == mode,
                   case let .success(answer) = result,
-                  let edit = SageCorrectionText.typingEdit(from: target.text, to: answer) else {
+                  let edit = SageCorrectionText.typingEdit(from: target.text, to: answer, mode: mode) else {
                 self.cancelTyping()
                 return
             }

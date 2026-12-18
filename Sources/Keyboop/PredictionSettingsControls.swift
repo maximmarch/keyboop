@@ -3,7 +3,7 @@ import AppKit
 /// Updates the controls in place so a progress notification never removes the active field editor.
 final class PredictionModelControls: NSStackView {
     private let runtime = PredictionRuntime.shared
-    private let pilot = Bundle.main.bundleIdentifier == "ru.keyboop.app.stage46" ? PredictionPilotControls() : nil
+    private let pilot = PredictionBuild.current.showsPolicy ? PredictionPilotControls() : nil
     private let source = NSPopUpButton(frame: .zero, pullsDown: false)
     private let model = NSPopUpButton(frame: .zero, pullsDown: false)
     private let status = WrappingLabel(string: "")

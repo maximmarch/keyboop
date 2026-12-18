@@ -2,6 +2,17 @@ import ApplicationServices
 import AppKit
 
 enum CaretLocator {
+    static func suggestionBubble(caret: CGRect, size: CGSize, visible: CGRect) -> CGRect? {
+        guard size.width > 0, size.height > 0, size.width <= visible.width,
+              visible.intersects(caret.insetBy(dx: -1, dy: 0)) else { return nil }
+        let x = min(max(caret.minX, visible.minX), visible.maxX - size.width)
+        for y in [caret.maxY + 3, caret.minY - size.height - 3] {
+            let frame = CGRect(origin: CGPoint(x: x, y: y), size: size)
+            if visible.contains(frame) { return frame }
+        }
+        return nil
+    }
+
     enum Source: String {
         case selectedRange, selectedMarker, nextCharacter, previousCharacter, visibleRun
 

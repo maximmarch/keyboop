@@ -13,6 +13,10 @@ enum PredictionDecision {
     static let debounceMS = 120
     static let modelBudgetMS = 650
 
+    static func shouldPrepareIndexes(completion: Bool, next: Bool, paused: Bool, manual: Bool) -> Bool {
+        (completion || next) && !paused && !manual
+    }
+
     enum UncertaintyAction: String, Equatable, Hashable, CaseIterable {
         case silent
         case waitForLetters
@@ -210,7 +214,7 @@ enum PredictionDecision {
         /// External/custom servers (even on 127.0.0.1) MUST set this to false and `usesExternalServer = true`.
         var isManagedBuiltInLocalServer: Bool = true
         var usesExternalServer: Bool = false
-        var pilotSafety: Bool = Bundle.main.bundleIdentifier == "ru.keyboop.app.stage46"
+        var pilotSafety: Bool = PredictionBuild.current.hasSafetyFilters
 
         /// Experimental expanded model routing is allowed ONLY for the managed built-in local server.
         var allowsExpandedModelRouting: Bool {
@@ -263,13 +267,16 @@ enum PredictionDecision {
         let suffix: String
         let source: Source
         let corroborated: Bool
+        let shortEndingConfirmedByBothCorpora: Bool
         let manualAlternatives: [String]
 
-        init(prefix: String, suffix: String, source: Source, corroborated: Bool, manualAlternatives: [String] = []) {
+        init(prefix: String, suffix: String, source: Source, corroborated: Bool,
+             shortEndingConfirmedByBothCorpora: Bool = false, manualAlternatives: [String] = []) {
             self.prefix = prefix
             self.suffix = suffix
             self.source = source
             self.corroborated = corroborated
+            self.shortEndingConfirmedByBothCorpora = shortEndingConfirmedByBothCorpora
             self.manualAlternatives = manualAlternatives
         }
     }
@@ -363,6 +370,19 @@ enum PredictionDecision {
         case completion(useContext: Bool)
         case nextWord
         case infill
+
+        var automaticDelayMS: Int {
+            if case .nextWord = self { return 65 }
+            return PredictionDecision.debounceMS
+        }
+
+        // A final letter often arrives while the user is pressing the space
+        // that starts a new lookup. Only settle that short automatic preview.
+        func settlingDelayMS(suffix: String, manual: Bool) -> Int {
+            guard !manual, case .completion = self, suffix.count == 1,
+                  suffix.first?.isLetter == true else { return 0 }
+            return 95
+        }
 
         var isInfill: Bool {
             if case .infill = self { return true }
@@ -1089,6 +1109,16 @@ enum PredictionDecision {
                                  rejected: candidates.first?.suffix)
         }
         guard suffix.count >= policy.minCompletionSuffixLength else {
+            // With preceding words the model can resolve case and number.
+            // At a fresh line accept a short tail only if both corpora agree.
+            if policy.minCompletionSuffixLength == 3, suffix.count == 2, prefix.count >= 4,
+               (preceding.isEmpty && startsAtFieldStart || preceding.last?.isNewline == true),
+               WordCompletionIndex.Language(word: prefix) == .ru,
+               index.suffix(for: prefix, requireShortConsensus: true) == suffix {
+                return .confident(ConfidentSuggestion(prefix: prefix, suffix: suffix,
+                                                      source: .dictionary, corroborated: true,
+                                                      shortEndingConfirmedByBothCorpora: true))
+            }
             return makeUncertain(reason: .shortSuffix, rejected: suffix)
         }
         if let confidentPreferred,
@@ -1105,6 +1135,15 @@ enum PredictionDecision {
             let leadOK = first.primaryWeight > 0 && (
                 second.primaryWeight == 0 || Double(first.primaryWeight) >= Double(second.primaryWeight) * policy.minCompletionLeadRatio
             )
+            // A frequent inflection alone is poor evidence for the case required
+            // by a sentence. Defer near siblings only on managed Russian input.
+            if useContext, preceding.contains(where: { $0.isLetter }), !contextCorroborates,
+               policy.uncertaintyAction == .queryLocalModel, guards.allowsExpandedModelRouting,
+               WordCompletionIndex.Language(word: prefix) == .ru,
+               first.word.commonPrefix(with: second.word).count >= first.word.count - 2,
+               Double(first.primaryWeight) < 4 * Double(second.primaryWeight) {
+                return makeUncertain(reason: .ambiguousCompletion, rejected: suffix)
+            }
             if leadOK || (first.primaryWeight > 0 && (auxCorroborates || contextCorroborates)) {
                 return .confident(ConfidentSuggestion(
                     prefix: prefix, suffix: suffix, source: .dictionary,
@@ -1527,13 +1566,13 @@ enum PredictionDecision {
 
             let lookup = next()?.lookup(before: before, startsAtFieldStart: startsAtFieldStart) ?? .empty
             let personalHistory = personal()
-            let personalMatch: String?
-            if before.last == " ", before.dropLast().last?.isWhitespace == false, let personalHistory {
-                let context = PersonalPredictionObservation.context(before: before, startsAtFieldStart: startsAtFieldStart)
-                personalMatch = personalHistory.nextWord(after: context)
+            let personalContext: [String]
+            if before.last == " ", before.dropLast().last?.isWhitespace == false, personalHistory != nil {
+                personalContext = PersonalPredictionObservation.context(before: before, startsAtFieldStart: startsAtFieldStart)
             } else {
-                personalMatch = nil
+                personalContext = []
             }
+            let personalMatch = personalHistory?.nextWord(after: personalContext)
 
             if lookup.isEmpty && personalMatch == nil && modelCandidate == nil && contextWord == nil {
                 return forbid(.ineligible)
@@ -1558,7 +1597,9 @@ enum PredictionDecision {
                     fullForm: personalMatch,
                     task: .nextWord,
                     sources: [.learnedHistory],
-                    historyScore: 0.85
+                    // Only a repeated, unambiguous pair can reach the
+                    // calibrated history-only evidence floor (1 × 0.40).
+                    historyScore: personalContext.count == 2 ? 1.0 : 0.85
                 ))
             }
 
@@ -1720,5 +1761,31 @@ enum PredictionDecision {
             dictionaryCompletion: dictionaryCompletion, morphology: morphology,
             policy: policy, guards: guards
         ).choice
+    }
+}
+
+/// A preset can only be requested when packaging a local development build.
+struct PredictionBuild {
+    static let current = PredictionBuild(
+        bundleID: Bundle.main.bundleIdentifier,
+        hybridQwen: Bundle.main.object(forInfoDictionaryKey: "KeyboopHybridQwen") as? Bool == true
+    )
+    let bundleID: String?
+    let hybridQwen: Bool
+    private var isLocal: Bool { bundleID == "ru.keyboop.app.dev" }
+    private var isolated: Bool { bundleID == "ru.keyboop.app.stage46" }
+    var showsPolicy: Bool { isolated || isLocal }
+    var hasSafetyFilters: Bool { isolated || (isLocal && hybridQwen) }
+
+    // Only switch an already enabled, managed model. Never enable an external
+    // endpoint or change a user's choice on subsequent application launches.
+    func configureOnce(_ defaults: UserDefaults = .standard) {
+        let applied = "keyboop.local.didConfigureHybridQwen065"
+        guard isLocal, hybridQwen, !defaults.bool(forKey: applied),
+              defaults.bool(forKey: "predictiveLocalModelEnabled"),
+              defaults.object(forKey: "predictionExternalServer") as? Bool == false else { return }
+        defaults.set("hybrid-s2comp-s4next", forKey: PredictionDecision.Policy.localModeDefaultsKey)
+        defaults.set("qwen3-0.6b-base", forKey: "predictionModelID")
+        defaults.set(true, forKey: applied)
     }
 }
