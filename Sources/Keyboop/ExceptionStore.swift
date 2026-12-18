@@ -47,6 +47,11 @@ final class ExceptionStore {
         appModes = (d.dictionary(forKey: appModesKey) as? [String: String]) ?? [:]
         appLayouts = (d.dictionary(forKey: appLayoutsKey) as? [String: String]) ?? [:]
         seededApps = Set((d.array(forKey: seededAppsKey) as? [String]) ?? [])
+    }
+
+    // UserDefaults notifies observers synchronously. They can read shared, so
+    // publish the singleton before writing any first-launch preferences.
+    func applyInitialDefaults() {
         // ПОСЕВ ИСКЛЮЧЕНИЙ ПО УМОЛЧАНИЮ: «вк», «тг», «vk».
         //
         // Это НАСТОЯЩИЕ исключения пользователя, а не украшение (решение автора, 04.08.2026). Раньше
@@ -63,8 +68,8 @@ final class ExceptionStore {
         // Удалил — не вернём: у каждого посева свой флаг, и повторно он не выполняется.
         if !d.bool(forKey: "didSeedExcExamples") {
             ignored.formUnion(["вк", "тг", "vk"])
-            d.set(true, forKey: "didSeedExcExamples")
             d.set(Array(ignored), forKey: ignoredKey)
+            d.set(true, forKey: "didSeedExcExamples")
         }
         // Догоняющий посев для тех, кто поставил приложение ДО появления латинского «vk» в списке:
         // первый флаг у них давно стоит, и без этого шага они остались бы вообще без защиты, ведь из
@@ -72,8 +77,8 @@ final class ExceptionStore {
         // «тг» тем, кто их осознанно удалил, мы не имеем права.
         if !d.bool(forKey: "didSeedExcVkLatin") {
             ignored.insert("vk")
-            d.set(true, forKey: "didSeedExcVkLatin")
             d.set(Array(ignored), forKey: ignoredKey)
+            d.set(true, forKey: "didSeedExcVkLatin")
         }
         // РАЗОВАЯ ОТМЕНА ПОСЕВА: Spotlight больше не в «не конвертировать» (05.08.2026).
         //
@@ -86,8 +91,8 @@ final class ExceptionStore {
         // Spotlight'у что-то своё (например «мягкий»), его выбор трогать нельзя.
         if !d.bool(forKey: "didUnseedExcSpotlight") {
             if appModes["com.apple.Spotlight"] == "off" { appModes.removeValue(forKey: "com.apple.Spotlight") }
-            d.set(true, forKey: "didUnseedExcSpotlight")
             d.set(appModes, forKey: appModesKey)
+            d.set(true, forKey: "didUnseedExcSpotlight")
         }
     }
 

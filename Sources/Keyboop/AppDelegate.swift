@@ -188,6 +188,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         VoiceDictionary.configureFuzzyLanguageGuard(isReady: fuzzyWordsReady) { w in
             languageData.wordsRu.contains(w) || languageData.wordsEn.contains(w)
         }
+        ExceptionStore.shared.applyInitialDefaults()
         engine = Engine()
         PredictionSync.shared.start()
         WebsiteContextProvider.shared.start()

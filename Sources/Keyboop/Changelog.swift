@@ -62,7 +62,24 @@ enum Changelog {
         codename(for: version).map { "\(version) · \($0)" } ?? version
     }
 
-    static let releases: [Release] = [
+    private static let pilotNotes: [Release] = {
+        guard Bundle.main.bundleIdentifier == "ru.keyboop.app.stage46" else { return [] }
+        return [
+            Release(version: "0.6.4",
+                    ru: ["Исправили сбой первого запуска после выдачи доступа к управлению компьютером."],
+                    en: ["Fixed a first-launch crash after granting Accessibility access."]),
+            Release(version: "0.6.3",
+            ru: [
+                "В Keyboop Pilot откройте «Модели» и выберите Hybrid для русского. Он сочетает завершение слов и подбор следующего слова по контексту.",
+                "Можно сравнить Qwen3 0.6B и 1.7B. При смене алгоритма или модели начинается отдельный замер в разделе «Польза подсказок»."
+            ],
+            en: [
+                "In Keyboop Pilot, open Models and select Hybrid for Russian word completion and context-aware next-word suggestions.",
+                "Compare Qwen3 0.6B and 1.7B. Changing the algorithm or model starts a new measurement in Suggestion usage."
+            ])]
+    }()
+
+    static let releases: [Release] = pilotNotes + [
         Release(version: nil,
             ru: [
                 "Назначьте сочетание для вызова подсказок и повторяйте его для выбора варианта. Можно отключить автоматический показ или поставить подсказки на паузу на 15 минут.",

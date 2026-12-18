@@ -75,6 +75,10 @@ if __name__ == "__main__":
     plist = plistlib.loads((args.app / "Contents/Info.plist").read_bytes())
     if plist["CFBundleIdentifier"] != "ru.keyboop.app.stage46":
         raise ValueError("Stage 4.6 pilot bundle required")
+    if (plist["CFBundleVersion"], plist["CFBundleShortVersionString"]) != ("0.6.4", "0.6.4"):
+        raise ValueError("Expected Keyboop Pilot 0.6.4")
+    if plist.get("CFBundleDisplayName") != "Keyboop Pilot" or plist.get("SUFeedURL"):
+        raise ValueError("Expected the isolated pilot name and no release feed")
     subprocess.run(["codesign", "--verify", "--deep", "--strict", str(args.app)], check=True)
     if not (args.app / "Contents/Helpers/llama/llama-server").is_file():
         raise ValueError("Bundled llama-server required")

@@ -55,6 +55,16 @@
 - Build the language picker from the selected ASR model. Keep private Chrome domains out of extension session storage and reject stale tab reports.
 - Verify native dependency versions and include their notices in packaged builds. Development installs use a separate app path and roll back on failure. Release builds can select their own Sparkle feed and public key.
 
+## 0.6.4 — Keyboop Pilot, local preview — 2026-12-18
+
+- Fix a crash when starting the input engine after macOS grants Accessibility access. First-launch exceptions are saved before the engine starts observing preference changes.
+
+## 0.6.3 — Keyboop Pilot, local preview — 2026-12-18
+
+- Choose Hybrid for Russian typing in Models. Hybrid uses weighted dictionary completion and ranks next-word suggestions by context.
+- Compare Qwen3 0.6B and 1.7B. Suggestion usage separates measurement periods when the model or algorithm changes.
+- Keep pilot settings, prediction history, dictionary, model files and usage data separate from the main installation. The pilot uses its own app name and has no release feed.
+
 ## 0.6.2 — 2026-11-22
 
 - Sync predictive typing glossaries and five preferences through a user-selected shared folder. Concurrent word additions merge, and deletions propagate across Macs.

@@ -43,6 +43,7 @@ run ./script/test-clipboard-transfer.sh
 run ./Tests/BrowserContext/run.sh
 run node --test Tests/BrowserContext/background.test.cjs
 run ./Tests/SettingsPolicies/run.sh
+run bash Tests/ExceptionStartup/run.sh
 run ./Tests/SettingsModes/run.sh
 run ./Tests/WeeklyActivity/run.sh
 run ./Tests/WeeklyEvents/run.sh

@@ -443,6 +443,15 @@ if [ "${KEYBOOP_RELEASE:-}" != "1" ]; then
     exit 2
   fi
   /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $DEV_BUNDLE_ID" "$APP/Contents/Info.plist"
+  if [ "$DEV_BUNDLE_ID" = "ru.keyboop.app.stage46" ]; then
+    PILOT_VERSION=0.6.4
+    for key in CFBundleShortVersionString CFBundleVersion; do
+      /usr/libexec/PlistBuddy -c "Set :$key $PILOT_VERSION" "$APP/Contents/Info.plist"
+    done
+    for key in CFBundleDisplayName CFBundleName; do
+      /usr/libexec/PlistBuddy -c "Set :$key Keyboop Pilot" "$APP/Contents/Info.plist"
+    done
+  fi
   /usr/libexec/PlistBuddy -c "Delete :SUFeedURL" "$APP/Contents/Info.plist" 2>/dev/null || true
   /usr/libexec/PlistBuddy -c "Delete :MDItemKeywords" "$APP/Contents/Info.plist" 2>/dev/null || true
   echo "  dev: bundle id → $DEV_BUNDLE_ID (TCC, UserDefaults и Application Support изолированы от боевой), SUFeedURL + Spotlight-ключи сняты"
