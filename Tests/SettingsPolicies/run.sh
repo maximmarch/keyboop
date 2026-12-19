@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-xcrun swiftc -swift-version 5 -module-cache-path "$work/modules" Sources/Keyboop/{ModelDownloadSelection,VoiceHotkeyDiagnostic}.swift \
+xcrun swiftc -swift-version 5 -module-cache-path "$work/modules" Sources/Keyboop/{LoginItemPolicy,ModelDownloadSelection,VoiceHotkeyDiagnostic}.swift \
     Tests/SettingsPolicies/main.swift -o "$work/hotkey"
 "$work/hotkey"
 frameworks="$PWD/vendor/sparkle"

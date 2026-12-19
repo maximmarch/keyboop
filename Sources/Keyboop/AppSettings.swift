@@ -51,7 +51,7 @@ extension Notification.Name {
 }
 
 /// Настройки в UserDefaults.
-final class AppSettings {
+final class AppSettings: LoginItemPreferences {
     static let shared = AppSettings()
     static let productionBundleID = "ru.keyboop.app"
 
@@ -1067,11 +1067,12 @@ final class AppSettings {
 
     var launchAtLogin: Bool {
         get {
+            guard LoginItemPolicy.current.canManage else { return false }
             if #available(macOS 13.0, *) { return SMAppService.mainApp.status == .enabled }
             return false
         }
         set {
-            guard #available(macOS 13.0, *) else { return }
+            guard #available(macOS 13.0, *), LoginItemPolicy.current.canManage else { return }
             do {
                 if newValue {
                     if SMAppService.mainApp.status != .enabled { try SMAppService.mainApp.register() }

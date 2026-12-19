@@ -3136,7 +3136,7 @@ final class DetailVC: NSViewController {
                 // приложение выглядит, а не что оно делает. «Как в системе» по умолчанию.
                 controlRow(L10n.t("gen.theme"), themeSeg, help: L10n.t("gen.themeHelp"), key: "gen.theme"),
                 switchRow(L10n.t("switch.login"), nil, settings.launchAtLogin, #selector(toggleLogin),
-                          key: "switch.login")
+                          enabled: LoginItemPolicy.current.canManage, key: "switch.login")
             ]),
             group(6),
             sectionTitle(L10n.t("gen.icon")),

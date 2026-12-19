@@ -1,4 +1,46 @@
 import CoreGraphics
+import Foundation
+
+final class LoginSettings: LoginItemPreferences {
+    var didLoginSeed = false
+    var registrations = 0
+    var launchAtLogin = false {
+        didSet { if launchAtLogin { registrations += 1 } }
+    }
+}
+
+func loginPolicy(_ path: String, _ id: String? = "ru.keyboop.app.dev") -> LoginItemPolicy {
+    LoginItemPolicy(bundleURL: URL(fileURLWithPath: path), identifier: id)
+}
+
+let installed = loginPolicy("/Applications/Keyboop.app")
+precondition(installed.canManage)
+precondition(loginPolicy("/Applications/Keyboop.app", "ru.keyboop.app").canManage)
+precondition(loginPolicy("/Applications/Keyboop Dev.app").canManage)
+precondition(loginPolicy(NSHomeDirectory() + "/Applications/Keyboop.app").canManage)
+let prefs = LoginSettings()
+for policy in [
+    loginPolicy("/private/tmp/keyboop-build.123/Keyboop.app"),
+    loginPolicy("/tmp/Applications/Keyboop.app"),
+    loginPolicy("/Applications/Build/Keyboop.app"),
+    loginPolicy("/Applications/Keyboop.app", "ru.keyboop.app.stage46"),
+    loginPolicy("/Applications/Keyboop.app", nil),
+    loginPolicy("/Applications/Keyboop 0.6.3.app")
+] {
+    precondition(!policy.canManage)
+    policy.seedIfNeeded(prefs)
+    precondition(!prefs.didLoginSeed && prefs.registrations == 0)
+}
+installed.seedIfNeeded(prefs)
+precondition(prefs.didLoginSeed && prefs.registrations == 1)
+prefs.launchAtLogin = false
+installed.seedIfNeeded(prefs)
+precondition(!prefs.launchAtLogin && prefs.registrations == 1)
+let existing = LoginSettings()
+existing.launchAtLogin = true
+installed.seedIfNeeded(existing)
+precondition(existing.didLoginSeed && existing.registrations == 1)
+print("PASS login item restricted to installations, seeded once and respects opt-out")
 
 func test(_ mode: String, _ key: Int, _ flags: CGEventFlags, _ isDown: Bool,
           _ pressed: Int, _ held: CGEventFlags, _ expected: Bool?) {

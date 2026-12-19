@@ -312,23 +312,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // а не был разбросан между строками прогрева.
         CrashNote.scanAtLaunch()
 
-        // Самый первый запуск: включаем автозапуск при входе в систему (дефолт-вкл).
-        //
-        // ⚠️ 11.08.2026, аудит умолчаний: этого оказалось мало. Автозапуск включался ТОЛЬКО на первом
-        // запуске, а у тех, кто ставил Keyboop до появления этой строки, он так и остался выключенным:
-        // человек перезагружает мак, переключателя раскладки нет, и понять почему невозможно.
-        // Поэтому разово включаем его и им тоже, ровно один раз (`didLoginSeed`). Тем, кто ВЫКЛЮЧИЛ
-        // автозапуск осознанно, мы его не вернём: галка в системе снята, но наш маркер уже стоит.
-        if !AppSettings.shared.didLoginSeed {
-            AppSettings.shared.didLoginSeed = true
-            if !AppSettings.shared.launchAtLogin {
-                AppSettings.shared.launchAtLogin = true
-                kbLog("умолчания: автозапуск при входе включён разово (он был выключен)")
-            }
-        }
+        // Временная копия не должна менять автозапуск или расходовать разовую настройку установленной.
+        LoginItemPolicy.current.seedIfNeeded(AppSettings.shared)
         if !AppSettings.shared.didInitialSetup {
             AppSettings.shared.didInitialSetup = true
-            AppSettings.shared.launchAtLogin = true
             // Дефолт диктовки для НОВЫХ пользователей — «переключение» (нажал-старт / нажал-стоп),
             // выставляем ЯВНО только на первом запуске. Существующих юзеров не трогаем: read-дефолт
             // voiceHoldMode остаётся "hold", так что у тех, кто его не менял, поведение не меняется.

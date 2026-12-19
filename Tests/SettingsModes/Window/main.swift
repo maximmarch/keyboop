@@ -294,6 +294,13 @@ for (lang, dark) in [("ru", false), ("en", true), ("ru", true), ("en", false)] {
     settle()
     check(settings.predictionRequestKeyCode == -1 && !settings.predictionManualOnly, "clear request shortcut")
     settings.wordCompletionEnabled = false
+    let general = view.tree.compactMap { $0 as? SidebarRow }.first {
+        $0.label.stringValue == L10n.t(SettingsSection.general.l10nKey)
+    }!
+    general.performClick(nil)
+    settle()
+    let login = view.find("switch.login")?.tree.compactMap { $0 as? NSSwitch }.first
+    check(login?.isEnabled == false && login?.state == .off, "temporary app cannot enable launch at login")
     for section in [SettingsSection.personalization, .privacy] {
         let button = view.tree.compactMap { $0 as? SidebarRow }.first { $0.label.stringValue == L10n.t(section.l10nKey) }!
         button.performClick(nil)
